@@ -1,0 +1,4 @@
+description: Regenerate the v202610150 database dump on iso9, which had been generated from the master schema.
+change-type: patch
+destination-branches: [iso9]
+sections: {}
