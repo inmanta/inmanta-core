@@ -13,8 +13,6 @@ sections:
     options of the `project.yml` file are ignored and can be removed; use the `pip` section to configure package indexes
     and pre-releases. A relative `downloadpath` in the `project.yml` file is resolved relative to the project directory,
     where `inmanta project download` used to resolve it relative to the current working directory. Module test suites
-    need pytest-inmanta 5 or newer. Code that uses the Python API of inmanta-core is affected by these removals: the
-    `inmanta.module.ModuleV1`, `ModuleV1Metadata`, `InstallMode`, `INSTALL_OPTS`, `ModuleRepoType` and `ModuleRepoInfo`
-    names; `ModuleGeneration.V1`; the `modulepath`, `repo` and `install_mode` fields of `inmanta.module.ProjectMetadata`;
-    the `modulepath` and `install_mode` properties and the `module_v2_source_configured` method of
-    `inmanta.module.Project`; and the `allow_v1` parameter of `Project.get_module` and `Project.load_module`.
+    need pytest-inmanta 5 or newer. The `inmanta.module.ModuleV1`, `ModuleV1Metadata`, `InstallMode`, `INSTALL_OPTS`,
+    `ModuleRepoType` and `ModuleRepoInfo` names, `ModuleGeneration.V1` and the V1-related fields, properties and
+    parameters of `Project` and `ProjectMetadata` are removed from the Python API.
