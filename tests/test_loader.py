@@ -41,7 +41,7 @@ from inmanta import const, env, loader
 from inmanta.data.model import InmantaModule, ModuleFileMetadata, ModuleSourceMetadata
 from inmanta.env import PipConfig
 from inmanta.loader import ModuleSource, SourceNotFoundException
-from inmanta.module import ModuleV2, Project
+from inmanta.module import ModuleV2, ModuleV2Source, Project
 from inmanta.resources import Id
 
 
@@ -448,8 +448,8 @@ def test():
 @fixture(scope="function")
 def module_path(tmpdir):
     """
-    Remark: Don't use this fixture in combination with instances of the Project class
-            or the CodeLoader class as it would reset the config of the PluginModuleFinder.
+    Remark: Don't use this fixture in combination with instances of the CodeLoader class as it would reset the config of
+            the PluginModuleFinder.
     """
     loader.PluginModuleFinder.configure_module_finder(modulepaths=[str(tmpdir)])
     yield str(tmpdir)
@@ -523,7 +523,7 @@ def test_plugin_module_finder(
         mod = module_to_reload
     else:
         mod = importlib.import_module(python_module)
-    assert mod.where == "libs" if prefer_finder else "venv"
+    assert mod.where == ("libs" if prefer_finder else "venv")
 
 
 def test_code_loader_prefer_finder(tmpdir: py.path.local, deactive_venv) -> None:
@@ -646,6 +646,24 @@ def test_module_loader(module_path: str, capsys, projects_dir: str):
 
     with pytest.raises(ImportError):
         from inmanta_plugins.tests import doesnotexist  # NOQA
+
+
+def test_module_v2_source_path_for_finder_module(module_path: str, projects_dir: str) -> None:
+    """
+    Verify that ModuleV2Source.path_for leaves out a package that the PluginModuleFinder serves: it is not an installed
+    module.
+    """
+    shutil.copytree(os.path.join(projects_dir, "plugin_module_finder", "submodule"), os.path.join(module_path, "submodule"))
+
+    module_info: Optional[tuple[Optional[str], importlib.abc.Loader]] = env.process_env.get_module_file(
+        "inmanta_plugins.submodule"
+    )
+    assert module_info is not None
+    path, module_loader = module_info
+    assert path is not None
+    assert isinstance(module_loader, loader.PluginModuleLoader)
+
+    assert ModuleV2Source().path_for("submodule") is None
 
 
 def test_module_unload(module_path: str, projects_dir: str) -> None:

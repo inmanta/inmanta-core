@@ -419,6 +419,7 @@ a = exp::Test(name="my_test_resource", agent="agent")
 
     codemanager = CodeManager()
     module_install_specs = await codemanager.get_code(environment=uuid.UUID(environment), model_version=1, agent_name="agent")
+    assert sorted(spec.module_name for spec in module_install_specs) == ["exp", "std"]
 
     # The project sets no constraints. The agents still pin the package installed modules of the model version.
     module_pins = "\n".join(
@@ -451,6 +452,7 @@ a = exp::Test(name="my_test_resource", agent="agent")
     assert result.result["versions"][1]["total"] == 1
 
     module_install_specs = await codemanager.get_code(environment=uuid.UUID(environment), model_version=2, agent_name="agent")
+    assert sorted(spec.module_name for spec in module_install_specs) == ["exp", "std"]
     for module_install_spec in module_install_specs:
         assert module_install_spec.blueprint.constraints == "\n".join([*constraints, module_pins])
 

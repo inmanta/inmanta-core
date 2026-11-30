@@ -1693,9 +1693,8 @@ class Project(ModuleLike[ProjectMetadata]):
         bypass_module_cache: bool = False,
     ) -> "Module":
         """
-        Get a module instance for a given module name. Caches modules by top level name for later access. The install parameters
-        allow to install the module if it has not been installed yet. If both install parameters are False, the module is
-        expected to be preinstalled.
+        Get a module instance for a given module name. Caches modules by top level name for later access. The module must be
+        installed in the project's environment.
 
         :param full_module_name: The full name of the module. If this is a submodule, the corresponding top level module is
             used.
@@ -1778,8 +1777,7 @@ class Project(ModuleLike[ProjectMetadata]):
 
     def load_module(self, module_name: str) -> "Module":
         """
-        Get a module instance for a given module name. The install parameters allow to install the module if it has not been
-        installed yet. If both install parameters are False, the module is expected to be preinstalled.
+        Get a module instance for a given module name. The module must be installed in the project's environment.
 
         :param module_name: The name of the module.
         """

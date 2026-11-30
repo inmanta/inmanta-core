@@ -83,6 +83,12 @@ T = TypeVar("T")
 
 LOGGER = logging.getLogger(__name__)
 
+# The pyproject.toml of a test module whose files are registered directly with the server
+MODULE_PYPROJECT_TOML: bytes = b"""[build-system]
+requires = ["setuptools>=70.1"]
+build-backend = "setuptools.build_meta"
+"""
+
 if TYPE_CHECKING:
     from conftest import CompileRunnerMock
 
@@ -1057,7 +1063,7 @@ def make_editable_inmanta_module(
     files: list[tuple[str, bytes]] = [
         *((path, source.encode()) for path, source in python_files.items()),
         (const.SETUP_CFG_FILE, setup_cfg),
-        (const.PYPROJECT_TOML_FILE, const.MODULE_PYPROJECT_TOML),
+        (const.PYPROJECT_TOML_FILE, MODULE_PYPROJECT_TOML),
     ]
 
     return EditableModuleInstall(
@@ -1330,7 +1336,7 @@ async def make_inmanta_module(
     setup_cfg: bytes = f"[metadata]\nname = {const.MODULE_PKG_NAME_PREFIX}{name}\nversion = 1.0.0\n".encode()
     files_in_module: list[ModuleFileMetadata] = [
         ModuleFileMetadata(path=const.SETUP_CFG_FILE, hash_value=await upload(setup_cfg)),
-        ModuleFileMetadata(path=const.PYPROJECT_TOML_FILE, hash_value=await upload(const.MODULE_PYPROJECT_TOML)),
+        ModuleFileMetadata(path=const.PYPROJECT_TOML_FILE, hash_value=await upload(MODULE_PYPROJECT_TOML)),
     ]
     for path, content in python_files.items():
         files_in_module.append(ModuleFileMetadata(path=path, hash_value=await upload(content.encode())))

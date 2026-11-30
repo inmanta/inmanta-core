@@ -339,7 +339,8 @@ def test_create_dev_build_of_pre_tagged_module(tmpdir, modules_v2_dir: str, expl
 
 def test_build_v1_module_rejected(tmpdir) -> None:
     """
-    Verify that `inmanta module build` refuses to build a V1 module.
+    Verify that `inmanta module build` refuses to build a V1 module: a directory with a module.yml and no setup.cfg is not
+    recognised as a module.
     """
     module_dir = os.path.join(tmpdir, "v1module")
     os.makedirs(os.path.join(module_dir, "model"))

@@ -267,7 +267,7 @@ import {main_module}
 value = {main_module}::test_module_value
 value = {expected_value}
             """.strip(),
-            # set autostd=False because no v2 std exists at the time of writing
+            # the snippet doesn't use std
             autostd=False,
             install_project=False,
         )

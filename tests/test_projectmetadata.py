@@ -58,24 +58,10 @@ def test_relation_precedence_policy_parsing(
             ProjectMetadata(name="test", relation_precedence_policy=[precedence_rule])
 
 
-def test_no_module_path(tmp_path, caplog):
-    with caplog.at_level(logging.WARNING):
-        with (tmp_path / "project.yml").open("w") as fh:
-            fh.write("""
-    name: testproject
-    downloadpath: libs
-    pip:
-        index_url: https://pypi.org/simple
-    """)
-
-        Project(tmp_path, autostd=False)
-    assert_no_warning(caplog)
-
-
-def test_v1_module_settings_ignored(tmp_path):
+def test_v1_module_settings_ignored(tmp_path, caplog):
     """
     Verify that a project.yml with the modulepath, repo and install_mode settings of V1 modules still parses. These
-    settings are ignored.
+    settings are ignored, without a warning.
     """
     with (tmp_path / "project.yml").open("w") as fh:
         fh.write("""
@@ -90,7 +76,9 @@ def test_v1_module_settings_ignored(tmp_path):
         index_url: https://pypi.org/simple
     """)
 
-    project = Project(tmp_path, autostd=False)
+    with caplog.at_level(logging.WARNING):
+        project = Project(tmp_path, autostd=False)
+    assert_no_warning(caplog)
     assert project.metadata.name == "testproject"
     assert project.metadata.downloadpath == "libs"
     for setting in ("modulepath", "repo", "install_mode"):
