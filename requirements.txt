@@ -48,7 +48,7 @@ Sphinx-Substitution-Extensions==2026.10.9
 SQLAlchemy==2.1.9
 strawberry-graphql==0.341.3
 strawberry-sqlalchemy-mapper==0.9.0
-texttable==1.7.3
+texttable==1.7.4
 time-machine==3.6.0
 toml==0.10.2
 tornado==6.6.1
