@@ -561,9 +561,14 @@ def custom_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, 
     A custom json encoder that knows how to encode other types commonly used by Inmanta, including compiler Unknown values.
     """
     from inmanta.execute.util import Unknown
+    from inmanta.references import Reference
 
     if isinstance(o, Unknown):
         return const.UNKNOWN_STRING
+
+    if isinstance(o, Reference):
+        # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
+        raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
 
     return api_boundary_json_encoder(o, tz_aware)
 

@@ -17,9 +17,10 @@ Contact: code@inmanta.com
 """
 
 import datetime
+import graphlib
 import logging
 import uuid
-from collections import abc, defaultdict
+from collections import abc
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Literal, Optional, cast
 
@@ -35,10 +36,10 @@ from inmanta import const, data
 from inmanta.const import ResourceState
 from inmanta.data import APILIMIT, AVAILABLE_VERSIONS_TO_KEEP, InvalidSort, ResourcePersistentState, RowLockMode
 from inmanta.data.dataview import DesiredStateVersionView
-from inmanta.data.sqlalchemy import AgentModules, ConfigurationModelModules, InmantaModule
+from inmanta.data.sqlalchemy import AgentModules, ConfigurationModelModules, InmantaModule, ModulePin
 from inmanta.dto.agent import AgentName
 from inmanta.dto.code import InmantaModule as InmantaModuleDTO
-from inmanta.dto.code import InmantaModuleName, InmantaModuleVersion
+from inmanta.dto.code import InmantaModuleName
 from inmanta.dto.desiredstate import DesiredStateVersion, PromoteTriggerMethod
 from inmanta.dto.diff import ResourceDiff
 from inmanta.dto.pip import PipConfig
@@ -77,67 +78,50 @@ PERFORM_CLEANUP: bool = True
 # Kill switch for cleanup, for use when working with historical data
 
 
-class CrossResourceSetDependencyError(Exception):
-    def __init__(self, resource_id1: ResourceIdStr, resource_id2: ResourceIdStr) -> None:
+class DependencyCycleError(Exception):
+    """
+    Raised when the requires relationships of a model version contain a cycle.
+    """
+
+    def __init__(self, cycle: abc.Sequence[ResourceIdStr]) -> None:
         """
-        Raised when a cross-resource set dependency was detected between the resource with id
-        resource_id1 and resource_id2.
+        :param cycle: The ids of the resources that form the cycle. The first and the last element are the same resource.
         """
-        self.resource_id1 = resource_id1
-        self.resource_id2 = resource_id2
+        self.cycle = cycle
         super().__init__(self.get_error_message())
 
     def get_error_message(self) -> str:
-        return (
-            f"A dependency exists between resources {self.resource_id1} and {self.resource_id2}, but they belong to"
-            f" different resource sets."
-        )
+        return f"The requires relationships of the resources contain a cycle: {' -> '.join(self.cycle)}"
 
 
-class ResourceSetValidator:
-    def __init__(self, resources: abc.Collection[ResourceDTO]) -> None:
-        self.resources = resources
-        self.rid_to_resource_set = {res.resource_id: res.resource_set for res in self.resources}
+class RequiresCycleDetector:
+    """
+    Detects cycles in a graph of requires relationships between resources.
+    """
 
-    def _is_cross_resource_set_dependency(self, res: ResourceDTO, rid_dependency: ResourceIdStr) -> bool:
+    def __init__(self, requires: abc.Mapping[ResourceIdStr, abc.Iterable[ResourceIdStr]]) -> None:
         """
-        Return True iff the dependency between resource res and the resource with id rid_dependency is a cross-resource set
-        dependency.
+        :param requires: Maps the id of a resource to the ids of the resources it requires.
         """
-        if res.resource_set is None:
-            # Resource is in shared resource set.
-            return False
-        if rid_dependency not in self.rid_to_resource_set:
-            # A partial compile was done and we have a dependency on a resource in another resource set
-            # that is not part of the partial compile.
-            return True
-        resource_set_dep = self.rid_to_resource_set[rid_dependency]
-        if resource_set_dep is None:
-            # Dependency towards shared resource set.
-            return False
-        return res.resource_set != resource_set_dep
+        self.requires = requires
 
-    def ensure_no_cross_resource_set_dependencies(self) -> None:
+    @classmethod
+    def from_resources(cls, resources: abc.Collection[ResourceDTO]) -> "RequiresCycleDetector":
         """
-        This method raises a CrossResourceSetDependencyError when a resource in self.resources that belongs to a non-shared
-        resource set has a dependency (requires/provides) on another resource that belongs to a different non-shared resource
-        set.
+        Create a RequiresCycleDetector for the requires relationships of the given resources. The requires attribute of
+        these resources must contain resource ids, not resource version ids.
         """
-        for res in self.resources:
-            for req in res.attributes.get("requires", []):
-                if self._is_cross_resource_set_dependency(res, req):
-                    raise CrossResourceSetDependencyError(res.resource_id, req)
+        return cls({res.resource_id: res.attributes.get("requires", []) for res in resources})
 
-    def has_cross_resource_set_dependency(self) -> bool:
+    def ensure_no_cycle(self) -> None:
         """
-        Return True iff a cross resource set dependency exists between the resources in self.resources.
+        Raise a DependencyCycleError when the requires relationships contain a cycle.
         """
         try:
-            self.ensure_no_cross_resource_set_dependencies()
-        except CrossResourceSetDependencyError:
-            return True
-        else:
-            return False
+            graphlib.TopologicalSorter(self.requires).prepare()
+        except graphlib.CycleError as e:
+            # The TopologicalSorter reports the cycle in the opposite direction of the requires relationships
+            raise DependencyCycleError(cycle=list(reversed(e.args[1])))
 
 
 class PartialUpdateMerger:
@@ -276,12 +260,6 @@ class PartialUpdateMerger:
                     f"{data.ResourceSet.get_printable_name_for_resource_set(matching_resource_old_model.resource_set)} "
                     f"to {data.ResourceSet.get_printable_name_for_resource_set(res.resource_set)}."
                 )
-
-        resource_set_validator = ResourceSetValidator(new_updated_and_shared_resources.values())
-        try:
-            resource_set_validator.ensure_no_cross_resource_set_dependencies()
-        except CrossResourceSetDependencyError as e:
-            raise BadRequest(e.get_error_message())
 
     def _merge_shared_resources(self, shared_resources_new: dict[ResourceIdStr, ResourceDTO]) -> Optional[list[ResourceDTO]]:
         """
@@ -641,66 +619,47 @@ class OrchestrationService(protocol.ServerSlice):
 
         return rid_to_resource
 
-    def _get_skipped_for_undeployable(
-        self, resources: abc.Sequence[ResourceDTO], undeployable_ids: abc.Sequence[ResourceIdStr]
-    ) -> abc.Sequence[ResourceIdStr]:
-        """
-        Return the resources that are skipped_for_undeployable given the full set of resources and
-        the resource ids of the resources that are undeployable.
-
-        :param resources: All resources in the model.
-        :param undeployable_ids: The ids of the resource that are undeployable.
-        """
-        # Build up provides tree
-        provides_tree: dict[ResourceIdStr, list[ResourceIdStr]] = defaultdict(list)
-        for r in resources:
-            if "requires" in r.attributes:
-                for req in r.attributes["requires"]:
-                    req_id = Id.parse_id(req)
-                    provides_tree[req_id.resource_str()].append(r.resource_id)
-        # Find skipped for undeployables
-        work = list(undeployable_ids)
-        skippeable: set[ResourceIdStr] = set()
-        while len(work) > 0:
-            current = work.pop()
-            if current in skippeable:
-                continue
-            skippeable.add(current)
-            work.extend(provides_tree[current])
-        return list(skippeable - set(undeployable_ids))
-
     async def _check_version_info(
         self,
-        modules_version_in_current_export: Mapping[InmantaModuleName, InmantaModuleDTO],
-        registered_modules_version: Mapping[InmantaModuleName, InmantaModuleVersion],
+        modules_in_current_export: Mapping[InmantaModuleName, InmantaModuleDTO],
+        registered_modules: Mapping[InmantaModuleName, ModulePin],
     ) -> None:
         """
-        Make sure that modules used in this partial version are either new modules, or that the version
-        being used is the same as the registered version for the base compile.
+        Make sure that every module used in this partial version is either new, or has the same version and extras as
+        in the base compile.
 
 
-        :param modules_version_in_current_export: Inmanta modules used to deploy resources in
-            the current export.
-        :param registered_modules_version: All Inmanta module versions used in the base compile.
-        :raises BadRequest: Some module version in the current export differs from its
-            registered counterpart.
+        :param modules_in_current_export: The inmanta modules that the current export uses, keyed by name. This includes
+            the modules that no agent loads.
+        :param registered_modules: The version and extras of each Inmanta module used in the base compile.
+        :raises BadRequest: A module in the current export has a different version or different extras than in the base
+            compile.
         """
 
-        for inmanta_module_name, module_data in modules_version_in_current_export.items():
+        for inmanta_module_name, module_data in modules_in_current_export.items():
 
-            if inmanta_module_name not in registered_modules_version:
+            if inmanta_module_name not in registered_modules:
                 # This didn't exist in the previous version: nothing
                 # to check, we always allow new modules registration.
                 continue
 
-            registered_version = registered_modules_version[inmanta_module_name]
-            module_version = module_data.version
-            if registered_version != module_version:
+            registered_module = registered_modules[inmanta_module_name]
+            if registered_module.version != module_data.version:
                 raise BadRequest(
                     f"Cannot perform partial export because the source code for module {inmanta_module_name} in this "
                     "partial version is different from the currently registered source code. Consider running a full "
                     "export instead. Alternatively, if you are sure the new code is compatible and want to forcefully "
                     "update, you can bypass this version check with the `--allow-handler-code-update` CLI option."
+                )
+            if list(registered_module.extras) != module_data.extras:
+                extras: str = ", ".join(module_data.extras) or "none"
+                registered_extras: str = ", ".join(registered_module.extras) or "none"
+                raise BadRequest(
+                    f"Cannot perform partial export because the extras of module {inmanta_module_name} in this partial "
+                    f"version ({extras}) are different from the currently registered ones ({registered_extras}). "
+                    "Consider running a full export instead. Alternatively, if you are sure the new dependencies are "
+                    "compatible and want to forcefully update, you can bypass this check with the "
+                    "`--allow-handler-code-update` CLI option."
                 )
 
     async def _register_agent_code(
@@ -720,8 +679,8 @@ class OrchestrationService(protocol.ServerSlice):
         Use the `module_version_info` dict to populate the relevant tables
         ConfigurationModelModules, AgentModules, InmantaModule and ModuleFiles.
 
-        The `module_version_info` map contains inmanta modules used by resources that are
-        being exported in this version.
+        The `module_version_info` map contains every inmanta module this version uses, including the modules that no agent
+        loads.
 
         For partial compiles, this method makes sure that:
             - the version of modules in this partial export is the same as the one used in the base version.
@@ -733,37 +692,27 @@ class OrchestrationService(protocol.ServerSlice):
         :param partial_base_version: In case of a partial compile, base version it is based on.
         :param version: Configuration model version.
         :param environment: Environment this compile belongs to.
-        :param module_version_info: Inmanta module information about inmanta modules that are used by
-            resources exported in this version.
+        :param module_version_info: The inmanta modules that this version uses, keyed by name.
         :param allow_handler_code_update: In case of a partial compile, this flag will disable the check
             for source code consistency between the base version and the current partial version.
         :param connection: DB connection expected to be managed by the caller method.
         """
-        modules_to_register: dict[InmantaModuleName, InmantaModuleDTO] = {
-            inmanta_module_name: inmanta_module
-            for inmanta_module_name, inmanta_module in module_version_info.items()
-            # An editable install module is used no matter what: it is installed on every
-            # agent of this version. A package install module is installed with pip on the agents
-            # that load it.
-            if inmanta_module.editable_install or inmanta_module.load_module_on_agents
-        }
-
         if partial_base_version is not None and not allow_handler_code_update:
             await self._check_version_info(
-                modules_version_in_current_export=modules_to_register,
-                registered_modules_version=await ConfigurationModelModules.get_module_versions(
+                modules_in_current_export=module_version_info,
+                registered_modules=await ConfigurationModelModules.get_module_pins(
                     model_version=partial_base_version, environment=environment, connection=connection
                 ),
             )
 
-        await InmantaModule.register_modules(environment=environment, modules=modules_to_register, connection=connection)
+        await InmantaModule.register_modules(environment=environment, modules=module_version_info, connection=connection)
         # For a partial compile, the two registration phases below carry the registrations of the base version
         # forward, so that the modules that are not part of the current export stay registered (e.g. to repair
         # resources that weren't part of this partial export).
         await ConfigurationModelModules.register_modules_for_version(
             model_version=version,
             environment=environment,
-            module_versions={module_name: module.version for module_name, module in modules_to_register.items()},
+            modules=module_version_info,
             base_version=partial_base_version,
             connection=connection,
         )
@@ -771,11 +720,50 @@ class OrchestrationService(protocol.ServerSlice):
             model_version=version,
             environment=environment,
             load_on_agents={
-                module_name: set(module.load_module_on_agents) for module_name, module in modules_to_register.items()
+                module_name: set(module.load_module_on_agents) for module_name, module in module_version_info.items()
             },
             base_version=partial_base_version,
             connection=connection,
         )
+
+    async def _ensure_no_dangling_requires(
+        self,
+        env_id: uuid.UUID,
+        base_version: int,
+        version: int,
+        written_resource_sets: abc.Set[uuid.UUID],
+        *,
+        connection: asyncpg.connection.Connection,
+    ) -> None:
+        """
+        Raise a BadRequest when the given version, created by a partial export, has a resource that requires a resource that
+        was removed by that partial export.
+
+        :param env_id: The environment of the versions.
+        :param base_version: The version of the configuration model that the given version is based on.
+        :param version: The version of the configuration model created by the partial export.
+        :param written_resource_sets: The ids of the resource sets of the given version that were written by the partial
+                                      export.
+        :param connection: The connection to use.
+        """
+        dangling_requires: dict[ResourceIdStr, set[ResourceIdStr]] = await data.ResourceSet.get_requires_on_removed_resources(
+            environment=env_id,
+            base_version=base_version,
+            version=version,
+            resource_set_ids=written_resource_sets,
+            connection=connection,
+        )
+        if dangling_requires:
+            requires_description = ", ".join(
+                f"{dependent} -> {dependency}"
+                for dependent in sorted(dangling_requires)
+                for dependency in sorted(dangling_requires[dependent])
+            )
+            raise BadRequest(
+                "The partial export removes resources that are referenced by other resources using the requires relationship."
+                " Include the resource sets of these resources in the partial export or drop these requires"
+                f" relationships first: {requires_description}"
+            )
 
     async def _put_version(
         self,
@@ -784,7 +772,6 @@ class OrchestrationService(protocol.ServerSlice):
         rid_to_resource: Mapping[ResourceIdStr, ResourceDTO],
         unknowns: abc.Sequence[data.UnknownParameter],
         version_info: JsonType | None = None,
-        resource_sets: dict[ResourceIdStr, str | None] | None = None,
         partial_base_version: int | None = None,
         removed_resource_sets: list[str] | None = None,
         pip_config: PipConfig | None = None,
@@ -819,25 +806,18 @@ class OrchestrationService(protocol.ServerSlice):
               partial compile, this means it is assumed to be valid with respect to all absolute constraints that apply to
               partial compiles. Constraints that are relative to the base version will be verified by this method.
             * When a partial compile was done, all resources in rid_to_resource must meet the constraints of a partial compile.
-            * The resource sets defined in the removed_resource_sets argument must not overlap with the resource sets present
-              in the resource_sets argument.
+            * The resource sets defined in the removed_resource_sets argument must not overlap with the resource sets of the
+              resources in rid_to_resource.
+            * In case of a full export: The requires relationships of the resources in rid_to_resource must not contain a
+                                        cycle.
 
-        When a partial compile is done, the undeployable and skipped_for_undeployable resources of a configurationmodel are
-        copied from the old version to the new version. This operation is safe because the only resources missing from
-        rid_to_resource are resources that belong to an unchanged, non-shared resource set. Those resources can only have
-        cross resource set dependencies in a non-shared resource set and the latter resource set cannot be changed by a partial
-        compile.
-
-        Validations done by this method:
-            * In case of a full export: Checks whether this version has any requires-provides across resource sets and
-                                        sets the is_suitable_for_partial_compiles field appropriately, indicating whether
-                                        this version is eligible to be used as a base version for a future partial compile.
-            * In case of a partial export: Verifies that no resources moved resource sets.
+        Validations done by this method in case of a partial export:
+            * Verifies that no resource removed by this partial export is required by a resource in a resource set that is
+              not part of this partial export and that the requires relationships of the new version don't contain a cycle.
+            * Verifies that the resulting model doesn't contain the same resource in more than one resource set,
+              i.e. the resource was already present in a resource set and the partial export adds it to another resource set.
         """
         is_partial_update = partial_base_version is not None
-
-        if resource_sets is None:
-            resource_sets = {}
 
         if removed_resource_sets is None:
             removed_resource_sets = []
@@ -850,24 +830,8 @@ class OrchestrationService(protocol.ServerSlice):
         if version <= 0:
             raise BadRequest(f"The version number used ({version}) is not positive")
 
-        for r in rid_to_resource.values():
-            # Populate resource_sets with the shared set
-            if r.resource_set is None:
-                resource_sets[r.resource_id] = None
-
-        for rid_name in resource_sets.keys():
-            try:
-                Id.parse_id(rid_name)
-            except Exception as e:
-                raise BadRequest("Invalid resource id in resource set: %s" % str(e))
-
         started = datetime.datetime.now().astimezone()
 
-        resource_set_validator = ResourceSetValidator(rid_to_resource.values())
-        undeployable_ids: abc.Sequence[ResourceIdStr] = [
-            res.resource_id for res in rid_to_resource.values() if res.is_undefined
-        ]
-        updated_resource_sets_no_shared: abc.Set[str] = {sr for sr in resource_sets.values() if sr is not None}
         deleted_resource_sets_as_set: abc.Set[str] = set(removed_resource_sets)
         async with connection.transaction():
             try:
@@ -881,14 +845,8 @@ class OrchestrationService(protocol.ServerSlice):
                         # with all the resources that belong to a resource set that was not updated.
                         total=len(rid_to_resource),
                         version_info=version_info,
-                        undeployable=undeployable_ids,
-                        skipped_for_undeployable=sorted(
-                            self._get_skipped_for_undeployable(list(rid_to_resource.values()), undeployable_ids)
-                        ),
                         partial_base=partial_base_version,
                         pip_config=pip_config,
-                        updated_resource_sets=updated_resource_sets_no_shared,
-                        deleted_resource_sets=deleted_resource_sets_as_set,
                         connection=connection,
                         project_constraints=project_constraints,
                     )
@@ -899,12 +857,7 @@ class OrchestrationService(protocol.ServerSlice):
                         date=datetime.datetime.now().astimezone(),
                         total=len(rid_to_resource),
                         version_info=version_info,
-                        undeployable=undeployable_ids,
-                        skipped_for_undeployable=sorted(
-                            self._get_skipped_for_undeployable(list(rid_to_resource.values()), undeployable_ids)
-                        ),
                         pip_config=pip_config,
-                        is_suitable_for_partial_compiles=not resource_set_validator.has_cross_resource_set_dependency(),
                         project_constraints=project_constraints,
                     )
                     await cm.insert(connection=connection)
@@ -923,6 +876,32 @@ class OrchestrationService(protocol.ServerSlice):
                 )
             except data.InvalidResourceSetMigration as e:
                 raise BadRequest(e.message)
+            if is_partial_update:
+                # Make mypy happy
+                assert partial_base_version is not None
+                await self._ensure_no_dangling_requires(
+                    env_id=env.id,
+                    base_version=partial_base_version,
+                    version=version,
+                    written_resource_sets=written_resource_sets,
+                    connection=connection,
+                )
+                # The base version is acyclic, because a full compile is required after an upgrade of the server and the
+                # server checks the entire model of a full compile for cycles. As such, only the requires that don't exist
+                # in the base version can introduce a cycle.
+                requires_that_can_form_cycle: dict[ResourceIdStr, set[ResourceIdStr]] = (
+                    await data.ResourceSet.get_requires_that_can_form_cycle(
+                        environment=env.id,
+                        base_version=partial_base_version,
+                        version=version,
+                        resource_set_ids=written_resource_sets,
+                        connection=connection,
+                    )
+                )
+                try:
+                    RequiresCycleDetector(requires_that_can_form_cycle).ensure_no_cycle()
+                except DependencyCycleError as e:
+                    raise BadRequest(e.get_error_message())
             # A listener failure aborts the export. A listener maintains data derived from these resources, so it has
             # to be committed with them or not at all. The failure is reported as a ServerError rather than left to
             # surface as a bare 500, so that the exporter is told which extension took the export down.
@@ -1045,6 +1024,10 @@ class OrchestrationService(protocol.ServerSlice):
             resource_state=resource_state,
             resource_sets=resource_sets,
         )
+        try:
+            RequiresCycleDetector.from_resources(rid_to_resource.values()).ensure_no_cycle()
+        except DependencyCycleError as e:
+            raise BadRequest(e.get_error_message())
 
         async with data.Resource.get_connection() as con:
             # We don't allow connection reuse here, because the last line in this block can't tolerate a transaction
@@ -1058,7 +1041,6 @@ class OrchestrationService(protocol.ServerSlice):
                     rid_to_resource,
                     unknowns_objs,
                     version_info,
-                    resource_sets,
                     pip_config=pip_config,
                     connection=con,
                     module_version_info=module_version_info or {},
@@ -1142,23 +1124,6 @@ class OrchestrationService(protocol.ServerSlice):
                 base_model = current_versions[0]
                 base_version: int = base_model.version
                 base_constraints: str | None = base_model.project_constraints
-                if not base_model.is_suitable_for_partial_compiles:
-                    resource_set_validator = ResourceSetValidator(
-                        await data.Resource.get_resources_for_version_as_dto(env.id, base_version)
-                    )
-                    try:
-                        resource_set_validator.ensure_no_cross_resource_set_dependencies()
-                    except CrossResourceSetDependencyError as e:
-                        raise BadRequest(
-                            f"Base version {base_version} is not suitable for a partial compile. {e.get_error_message()}"
-                        )
-                    else:
-                        # This should never happen
-                        LOGGER.warning(
-                            "Base version %d was marked as not suitable for partial compiles, but no cross resource set"
-                            " dependencies were found.",
-                            base_version,
-                        )
 
                 rid_to_resource: dict[ResourceIdStr, ResourceDTO] = self._create_dto_resources_from_api_resources(
                     env_id=env.id,
@@ -1190,7 +1155,6 @@ class OrchestrationService(protocol.ServerSlice):
                     merged_resources,
                     merged_unknowns,
                     version_info,
-                    resource_sets,
                     partial_base_version=base_version,
                     removed_resource_sets=removed_resource_sets,
                     pip_config=pip_config,
