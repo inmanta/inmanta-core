@@ -5430,7 +5430,7 @@ class ResourceSet(BaseDocument):
         """
         # The CTEs are materialized and use set differences, so that each of them is evaluated only once. Otherwise, the
         # planner may re-evaluate them for every resource set of the new version when the table statistics are outdated.
-        removed_query = """
+        removed_resources_query = """
             WITH replaced_resource_sets AS MATERIALIZED (
                 -- The resource sets that were updated or deleted by the partial export
                 SELECT base_rscm.resource_set
@@ -5457,7 +5457,7 @@ class ResourceSet(BaseDocument):
         """
         # The removed resources are passed as an array parameter, so that the membership test is a hashed filter on each
         # requires relationship. A join is not used, because the planner can't estimate the size of the new version.
-        requires_query = """
+        requires_to_deleted_resources_query = """
             SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
             FROM public.resource_set_configuration_model AS rscm
             INNER JOIN public.resource AS r
@@ -5473,7 +5473,7 @@ class ResourceSet(BaseDocument):
         """
         with pyformance.timer("sql.get_requires_on_removed_resources").time():
             removed = await cls._fetch_query(
-                removed_query,
+                removed_resources_query,
                 cls._get_value(environment),
                 cls._get_value(version),
                 cls._get_value(base_version),
@@ -5483,7 +5483,7 @@ class ResourceSet(BaseDocument):
             if not removed:
                 return {}
             records = await cls._fetch_query(
-                requires_query,
+                requires_to_deleted_resources_query,
                 cls._get_value(environment),
                 cls._get_value(version),
                 cls._get_value(list(resource_set_ids)),
