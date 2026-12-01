@@ -31,7 +31,8 @@ from inmanta.data import get_session, get_session_factory, model
 from inmanta.deploy import state
 from sqlakeyset import Marker, Page, unserialize_bookmark
 from sqlakeyset.asyncio import select_page
-from sqlalchemy import Boolean, Row, Select, SQLColumnExpression, UnaryExpression, and_, func, not_, select
+from sqlalchemy import Boolean, Row, Select, SQLColumnExpression, UnaryExpression, and_, func, not_, select, true
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapper, query_expression, with_expression
 from strawberry import relay, scalars
@@ -91,9 +92,7 @@ There are 4 important building blocks that we have to take into account:
                 order_by: typing.Optional[Sequence[EnvironmentOrder]] = strawberry.UNSET,
             ) -> CustomListConnection[Environment]:
                 stmt = select(models.Environment)
-                stmt = add_filter_and_sort(
-                    stmt, EnvironmentOrder.default_order(), [filter] if is_provided(filter) else [], order_by
-                )
+                stmt = add_filter_and_sort(stmt, EnvironmentOrder, [filter] if is_provided(filter) else [], order_by)
                 return await get_connection(
                     stmt, info=info, model="Environment", first=first, after=after, last=last, before=before
                 )
@@ -141,13 +140,8 @@ There are 4 important building blocks that we have to take into account:
         ```
             @strawberry.input
             class EnvironmentOrder(StrawberryOrder):
-                @property
-                def model(self) -> type[models.Base]:
-                    return models.Environment
-
-                @property
-                def key_to_model(self) -> dict[str, type[models.Base]]:
-                    return {"id": self.model, "name": self.model}
+                key_to_column = {"id": models.Environment.id, "name": models.Environment.name}
+                default_order = {"id": models.Environment.id.asc()}
         ```
         This class determines what fields we allow our users to sort the results.
 
@@ -187,6 +181,12 @@ class CustomListConnection(relay.ListConnection[NodeType]):
     """
 
     total_count: int | None = field(description="Total number of results for this connection")
+
+
+@strawberry.type
+class ModelVersionResourceIds:
+    model_version: int = strawberry.field(description="The model version the resources are returned in.")
+    resource_ids: list[str] = strawberry.field(description="The ids of the resources.")
 
 
 def _build_docstring_param_cache() -> dict[str, dict[str, str]]:
@@ -540,45 +540,27 @@ class StrawberryOrder:
 
     key: str
     order: str = "asc"
+    # The columns clients can sort on, by key. Set by each subclass.
+    key_to_column: typing.ClassVar[Mapping[str, SQLColumnExpression[typing.Any]]] = {}
+    # The sorting for each key the client doesn't sort on, needed for paging with sqlakeyset. Set by each subclass.
+    default_order: typing.ClassVar[Mapping[str, UnaryExpression[typing.Any]]]
 
     @classmethod
-    def default_order(cls) -> dict[str, UnaryExpression[typing.Any]]:
+    def get_order_by(cls, order: "StrawberryOrder") -> UnaryExpression[typing.Any]:
         """
-        The default order of this strawberry class.
-        Required for each subclass of StrawberryOrder.
-        Necessary for paging with sqlakeyset.
+        Returns an Expression to sort on the key and direction of the given order, using the sort keys of this class.
         """
-        raise NotImplementedError()
-
-    @property
-    def model(self) -> type[models.Base]:
-        """
-        The base model of the query. To be overridden by subclasses.
-        """
-        return models.Base
-
-    @property
-    def key_to_model(self) -> dict[str, type[models.Base]]:
-        """
-        The allowed keys and respective model to sort on.
-        """
-        return {}
-
-    def get_order_by(self) -> UnaryExpression[typing.Any]:
-        """
-        Returns an Expression to use while sorting.
-        """
-        snake_case_key = to_snake_case(self.key)
-        if snake_case_key not in self.key_to_model.keys():
+        snake_case_key = to_snake_case(order.key)
+        if snake_case_key not in cls.key_to_column.keys():
             raise Exception(
-                f"Invalid sort key provided expected one of {self.key_to_model.keys()} instead got {snake_case_key}."
+                f"Invalid sort key provided expected one of {cls.key_to_column.keys()} instead got {snake_case_key}."
             )
-        column: SQLColumnExpression[typing.Any] = getattr(self.key_to_model[snake_case_key], snake_case_key)
-        if self.order == "asc":
+        column = cls.key_to_column[snake_case_key]
+        if order.order == "asc":
             return column.asc()
-        elif self.order == "desc":
+        elif order.order == "desc":
             return column.desc()
-        raise Exception(f"Invalid sort order provided expected asc or desc, got {self.order}.")
+        raise Exception(f"Invalid sort order provided expected asc or desc, got {order.order}.")
 
 
 def get_expert_mode(root: "CoreEnvironmentMixin") -> bool:
@@ -674,18 +656,8 @@ class CoreEnvironmentFilter(StrawberryFilter):
 
 @strawberry.input
 class EnvironmentOrder(StrawberryOrder):
-
-    @classmethod
-    def default_order(cls) -> dict[str, UnaryExpression[typing.Any]]:
-        return {"id": models.Environment.id.asc()}
-
-    @property
-    def model(self) -> type[models.Base]:
-        return models.Environment
-
-    @property
-    def key_to_model(self) -> dict[str, type[models.Base]]:
-        return {"id": self.model, "name": self.model}
+    key_to_column = {"id": models.Environment.id, "name": models.Environment.name}
+    default_order = {"id": models.Environment.id.asc()}
 
 
 class CoreNotificationMixin:
@@ -703,18 +675,10 @@ class CoreNotificationFilter(StrawberryFilter):
     cleared: typing.Optional[bool] = strawberry.UNSET
 
 
+@strawberry.input
 class NotificationOrder(StrawberryOrder):
-    @classmethod
-    def default_order(cls) -> dict[str, UnaryExpression[typing.Any]]:
-        return {"environment": models.Notification.environment.asc(), "id": models.Notification.id.asc()}
-
-    @property
-    def model(self) -> type[models.Base]:
-        return models.Notification
-
-    @property
-    def key_to_model(self) -> dict[str, type[models.Base]]:
-        return {"created": self.model}
+    key_to_column = {"created": models.Notification.created}
+    default_order = {"environment": models.Notification.environment.asc(), "id": models.Notification.id.asc()}
 
 
 def get_requires_length(root: "CoreResourceMixin") -> int:
@@ -775,15 +739,30 @@ class ResourceFilterABC(StrawberryFilter):
         """
         return False
 
-    def apply_filter_fast_count[*Ts](self, stmt: Select[*Ts]) -> Select[*Ts] | None:
+    def apply_filter_fast_mode[*Ts](self, stmt: Select[*Ts]) -> Select[*Ts] | None:
         """
-        Apply this component's filter to the optimized total count query. Concretely, any filters added here must only
-        access ResourcePersistentState and version pinning to any version other than the latest for each resource is not
-        allowed. Returns None if this component has one or more filters that are not compatible with the optimized
-        mode.
+        If possible, apply this component's filter to a statement on resource identity and latest status only
+        (ResourcePersistentState), without including intent (Resource, ResourceSet) or versions (Configurationmodel).
+        Return None if one or more of its filters cannot be expressed on it. When applied, it must keep exactly the
+        resources `apply_filter` keeps.
 
-        The default implementation should suffice for most components. It disables the optimized query when at least one
-        filter is present.
+        The statement has one row per resource. ResourcePersistentState only tracks the latest available version of each
+        resource, so a historical version cannot be selected this way: a component that selects one must return None.
+
+        If an extension doesn't apply its filters, it should return `stmt` itself (never a copy).
+
+        The default implementation should suffice for most components. It returns None when at least one of this
+        component's filters is present.
+
+        Guidelines for the filters added here:
+        - Only add WHERE clauses, or joins that match at most one row per ResourcePersistentState row. Subqueries may
+          read any table.
+        - To match on the version each resource is taken at, use `CoreResourceFilter.latest_scheduled_version()` with
+          `isOrphan: false` and `CoreResourceFilter.latest_available_version()` otherwise.
+
+        These are just guidelines to keep this statement as fast as possible, however, it is the responsibility of the
+        developer to know when to break them if the performance of this statement becomes significantly better than the
+        regular `apply_filter` for a given scenario.
         """
         own_fields = {f.name for f in dataclasses.fields(self)} - {f.name for f in dataclasses.fields(ResourceFilterABC)}
         if any(is_provided(getattr(self, name)) for name in own_fields) or self.handles_version():
@@ -841,16 +820,27 @@ class CoreResourceFilter(ResourceFilterABC):
         return is_provided(self.is_orphan) or is_provided(self.model_version)
 
     @classmethod
-    def _latest_scheduled_version_subquery(cls, environment: uuid.UUID) -> SQLColumnExpression[int | None]:
+    def latest_scheduled_version(cls, environment: uuid.UUID) -> SQLColumnExpression[int | None]:
         """
         The latest model version the scheduler has processed for `environment`, as a scalar expression to be used inside
         a larger statement. It is NULL if the scheduler has not processed any version yet.
+
+        This is the version selected when we include the `isOrphan: false` filter.
         """
         return (
             select(models.Scheduler.last_processed_model_version)
             .where(models.Scheduler.environment == environment)
             .scalar_subquery()
         )
+
+    @classmethod
+    def latest_available_version(cls, environment: uuid.UUID) -> SQLColumnExpression[int | None]:
+        """
+        The model version each resource is taken at when no filter pins one: the latest scheduled version
+        if the resource is still managed, or otherwise the last version it appeared in.
+        The expression reads `ResourcePersistentState`, so the statement it is used in has to select from that table.
+        """
+        return func.coalesce(models.ResourcePersistentState.orphaned_after, cls.latest_scheduled_version(environment))
 
     def _apply_filter_rps[*Ts](
         self, stmt: Select[*Ts]
@@ -875,10 +865,13 @@ class CoreResourceFilter(ResourceFilterABC):
             stmt = stmt.filter(models.ResourcePersistentState.environment == self.environment)
         if is_provided(self.is_deploying):
             stmt = stmt.filter(models.ResourcePersistentState.is_deploying == self.is_deploying)
-        if is_provided(self.is_orphan):
-            # Filter to only orphaned / non-orphaned via is_orphan hybrid property (backed by orphaned_after).
-            # An additional filter on the model version is added by the version selection in apply_filter().
-            stmt = stmt.filter(models.ResourcePersistentState.is_orphan.is_(self.is_orphan))
+        # We filter on the column rather than the is_orphan property: PostgreSQL estimates the column's IS [NOT] NULL from its
+        # statistics, but guesses half the rows for the CASE the property compiles to.
+        # An additional filter on the model version is added by the version selection in apply_filter().
+        if self.is_orphan is True:
+            stmt = stmt.where(models.ResourcePersistentState.orphaned_after.is_not(None))
+        elif self.is_orphan is False:
+            stmt = stmt.where(models.ResourcePersistentState.orphaned_after.is_(None))
         return stmt
 
     def apply_filter[*Ts](self, stmt: Select[*Ts]) -> Select[*Ts]:
@@ -898,7 +891,7 @@ class CoreResourceFilter(ResourceFilterABC):
                 model_version = models.ResourcePersistentState.orphaned_after
             elif self.is_orphan is False:
                 # 1 version: latest scheduled version
-                model_version = self._latest_scheduled_version_subquery(self.environment)
+                model_version = self.latest_scheduled_version(self.environment)
             else:
                 assert is_provided(self.is_orphan), "mismatch between handles_version() and apply_filter() implementation"
                 typing.assert_never(self.is_orphan)
@@ -907,10 +900,10 @@ class CoreResourceFilter(ResourceFilterABC):
 
         return stmt
 
-    def apply_filter_fast_count[*Ts](self, stmt: Select[*Ts]) -> Select[*Ts] | None:
+    def apply_filter_fast_mode[*Ts](self, stmt: Select[*Ts]) -> Select[*Ts] | None:
         # `purged` is the only core filter on the `Resource` table (`attributes`), and a pinned modelVersion is a
         # historical snapshot whose membership ResourcePersistentState does not track: neither can be expressed here.
-        # `isOrphan` still allows for the optimized count, since the filter can be applied on the rps table, and
+        # `isOrphan` still allows for the fast mode, since the filter can be applied on the rps table, and
         # the associated version filter does not trim any more resources from the result.
         if is_provided(self.purged) or is_provided(self.model_version):
             return None
@@ -924,39 +917,21 @@ class CoreResourceFilter(ResourceFilterABC):
 
         Should be called iff no single version filter is added, i.e. iff all filters return False for `handles_version()`.
         """
-        return stmt.where(
-            models.Configurationmodel.version
-            == func.coalesce(models.ResourcePersistentState.orphaned_after, cls._latest_scheduled_version_subquery(environment))
-        )
+        return stmt.where(models.Configurationmodel.version == cls.latest_available_version(environment))
 
 
+@strawberry.input
 class ResourceOrder(StrawberryOrder):
-
-    @classmethod
-    def default_order(cls) -> dict[str, UnaryExpression[typing.Any]]:
-        return {
-            "resource_id": models.ResourcePersistentState.resource_id.asc(),
-        }
-
-    @property
-    def model(self) -> type[models.Base]:
-        return models.Resource
-
-    @property
-    def rps_model(self) -> type[models.Base]:
-        return models.ResourcePersistentState
-
-    @property
-    def key_to_model(self) -> dict[str, type[models.Base]]:
-        return {
-            "agent": self.rps_model,
-            "resource_type": self.rps_model,
-            "resource_id_value": self.rps_model,
-            "blocked": self.rps_model,
-            "compliance": self.rps_model,
-            "last_handler_run": self.rps_model,
-            "is_deploying": self.rps_model,
-        }
+    key_to_column = {
+        "agent": models.ResourcePersistentState.agent,
+        "resource_type": models.ResourcePersistentState.resource_type,
+        "resource_id_value": models.ResourcePersistentState.resource_id_value,
+        "blocked": models.ResourcePersistentState.blocked,
+        "compliance": models.ResourcePersistentState.compliance,
+        "last_handler_run": models.ResourcePersistentState.last_handler_run,
+        "is_deploying": models.ResourcePersistentState.is_deploying,
+    }
+    default_order = {"resource_id": models.ResourcePersistentState.resource_id.asc()}
 
 
 @mapper.type(models.ResourcePersistentState)
@@ -984,7 +959,7 @@ class ComposedResourceSummary:
 
 def add_filter_and_sort[*Ts](
     stmt: Select[*Ts],
-    default_sorting: dict[str, UnaryExpression[typing.Any]],
+    order_type: type[StrawberryOrder],
     filter: Sequence[StrawberryFilter] = (),
     order_by: typing.Optional[Sequence[StrawberryOrder]] = strawberry.UNSET,
 ) -> Select[*Ts]:
@@ -992,10 +967,11 @@ def add_filter_and_sort[*Ts](
     Adds filter and sorting to the given statement.
 
     :param stmt: the query to add the filter and sorting to.
-    :param default_sorting: the sorting to apply for each key not already covered by `order_by`.
-    :param filter: the filter components to apply. A single query can have several components: the `resources` query
-        composes core and extension filters, while the other queries pass a single (or no) filter.
-    :param order_by: the sorting requested by the user, taking precedence over `default_sorting` for the same key.
+    :param order_type: the sort keys of the queried type and its default sorting, applied for each key not already
+        covered by `order_by`.
+    :param filter: the filter components to apply: a single query can compose core and extension components. The
+        `resources` query applies its own with `apply_resource_filters` instead.
+    :param order_by: the sorting requested by the user, taking precedence over the default sorting for the same key.
     """
     for filter_component in filter:
         stmt = filter_component.apply_filter(stmt)
@@ -1004,12 +980,56 @@ def add_filter_and_sort[*Ts](
         for order in order_by:
             if order.key in order_expressions:
                 raise Exception(f"Sorting key appears multiple times in orderBy: {order.key}")
-            order_expressions[order.key] = order.get_order_by()
-    for default_key, order_expression in default_sorting.items():
+            order_expressions[order.key] = order_type.get_order_by(order)
+    for default_key, order_expression in order_type.default_order.items():
         if default_key not in order_expressions:
             order_expressions[default_key] = order_expression
     stmt = stmt.order_by(*order_expressions.values())
     return stmt
+
+
+def apply_resource_filters[*Ts](stmt: Select[*Ts], filter_components: Sequence[ResourceFilterABC]) -> Select[*Ts]:
+    """
+    Attempts to apply each component's fast filter, when appropriate. Falls back to the normal filter application.
+
+    This is a resource-specific optimization of the generic filtering in `add_filter_and_sort`. When this function is
+    used to apply the filters, `add_filter_and_sort` must be called without filters.
+    """
+    core_filter = next(component for component in filter_components if isinstance(component, CoreResourceFilter))
+    extension_filters = [component for component in filter_components if not isinstance(component, CoreResourceFilter)]
+    all_ids_stmt = select(func.array_agg(models.ResourcePersistentState.resource_id))
+    ids_stmt = all_ids_stmt
+    fast_mode_possible = True
+    for extension_filter in extension_filters:
+        # The fast mode only has the latest version of each resource, so an extension that selects the version can't use it
+        filtered_ids_stmt = None if extension_filter.handles_version() else extension_filter.apply_filter_fast_mode(ids_stmt)
+        if filtered_ids_stmt is None:
+            fast_mode_possible = False
+            break
+        ids_stmt = filtered_ids_stmt
+
+    # Go for the fast mode only if it is possible and only if the extensions actually have a filter to apply.
+    matching_ids_stmt = (
+        core_filter.apply_filter_fast_mode(ids_stmt) if fast_mode_possible and ids_stmt is not all_ids_stmt else None
+    )
+    if matching_ids_stmt is None:
+        for component in filter_components:
+            stmt = component.apply_filter(stmt)
+        return stmt
+
+    # The ids are checked against a hash table, built once. Here are the reasons we shaped the query like this:
+    # - `IS true` keeps the IN a filter. PostgreSQL turns a plain IN into a join, which it may estimate at a single
+    #   resource. It then probes every resource set of the version for each match: that is why the extensions' own
+    #   filters are slow.
+    # - PostgreSQL only hashes a subquery while it estimates that its rows fit in work_mem x hash_mem_multiplier, and
+    #   otherwise checks every resource against all of them. It assumes an array built by a subquery holds 10 elements,
+    #   so the unnest of the array_agg is always hashed. That hash table has no memory limit.
+    # - correlate(None) keeps the subquery independent of the outer statement.
+    matching_ids = select(func.unnest(matching_ids_stmt.correlate(None).scalar_subquery()))
+    stmt = stmt.where(models.ResourcePersistentState.resource_id.in_(matching_ids).is_(true()))
+    # Core's environment and version filters still apply: the subquery only returns ids. Extensions are not allowed to
+    # select versions in fast mode.
+    return core_filter.apply_filter(stmt)
 
 
 def encode_cursor(cursor: str) -> str:
@@ -1439,6 +1459,66 @@ def get_schema(
     )
     resource_model, Resource, resource_filter_components, ResourceFilter = compose_contributable_model(RESOURCE_CONTRIBUTABLE)
 
+    def select_resources(
+        info: Info, filter: CoreResourceFilter, order_by: typing.Optional[Sequence[StrawberryOrder]]
+    ) -> tuple[Select[models.Base], list[ResourceFilterABC]]:
+        """
+        Build the statement of the resources that match the filter, in the requested order and without paging. Also
+        return the core and extension components of the filter.
+        """
+        stmt = (
+            select(resource_model)
+            .join(
+                models.ResourcePersistentState,
+                and_(
+                    models.Resource.resource_id == models.ResourcePersistentState.resource_id,
+                    models.Resource.environment == models.ResourcePersistentState.environment,
+                ),
+            )
+            .join(
+                models.ResourceSetConfigurationModel,
+                and_(
+                    models.ResourceSetConfigurationModel.environment == models.Resource.environment,
+                    models.ResourceSetConfigurationModel.resource_set == models.Resource.resource_set,
+                ),
+            )
+            .join(
+                # Join Configurationmodel so that the version handler can select a model version. The join conditions
+                # here ensure that it trickles down to the resources.
+                models.Configurationmodel,
+                and_(
+                    models.Configurationmodel.environment == models.ResourcePersistentState.environment,
+                    models.Configurationmodel.version == models.ResourceSetConfigurationModel.model,
+                ),
+            )
+        )
+
+        # Decompose the composed ResourceFilter into one instance per component (core + each extension). Every
+        # resource filter component is a ResourceFilterABC, and at most one may take over version selection
+        # Core does it by default.
+        resource_filter_instances = cast(
+            list[ResourceFilterABC], decompose_and_validate_filter(filter, resource_filter_components)
+        )
+        version_handler: ResourceFilterABC | None = None
+        for filter_instance in resource_filter_instances:
+            if filter_instance.handles_version():
+                if version_handler is not None:
+                    # TODO: we should try to be more informative
+                    raise ValueError(
+                        "Multiple filter components tried to control version selection; at most one may: "
+                        "an extension (via handles_version), or core (via isOrphan / modelVersion)."
+                    )
+                version_handler = filter_instance
+
+        # At most one component owns version selection; fall back to latest version for each resource
+        if version_handler is None:
+            stmt = CoreResourceFilter.filter_latest_available_version(stmt, environment=filter.environment)
+
+        stmt = populate_extension_columns(stmt, models.Resource, resource_model, info)
+        stmt = apply_resource_filters(stmt, resource_filter_instances)
+        stmt = add_filter_and_sort(stmt, ResourceOrder, filter=(), order_by=order_by)
+        return stmt, resource_filter_instances
+
     @strawberry.type
     class Query:
         @strawberry.field(description="Fetches a paginated list of environments")
@@ -1457,7 +1537,7 @@ def get_schema(
             stmt = select(environment_model)
             stmt = populate_extension_columns(stmt, models.Environment, environment_model, info)
             filters = decompose_and_validate_filter(filter, environment_filter_components)
-            stmt = add_filter_and_sort(stmt, EnvironmentOrder.default_order(), filters, order_by)
+            stmt = add_filter_and_sort(stmt, EnvironmentOrder, filters, order_by)
             return await get_connection(
                 stmt, info=info, model="Environment", first=first, after=after, last=last, before=before
             )
@@ -1471,12 +1551,12 @@ def get_schema(
             after: typing.Optional[str] = strawberry.UNSET,
             last: typing.Optional[int] = strawberry.UNSET,
             before: typing.Optional[str] = strawberry.UNSET,
-            order_by: typing.Optional[Sequence[NotificationOrder]] = strawberry.UNSET,
+            order_by: typing.Optional[Sequence[StrawberryOrder]] = strawberry.UNSET,
         ) -> CustomListConnection[Notification]:
             stmt = select(notification_model)
             stmt = populate_extension_columns(stmt, models.Notification, notification_model, info)
             filters = decompose_and_validate_filter(filter, notification_filter_components)
-            stmt = add_filter_and_sort(stmt, NotificationOrder.default_order(), filters, order_by)
+            stmt = add_filter_and_sort(stmt, NotificationOrder, filters, order_by)
             return await get_connection(
                 stmt, info=info, model="Notification", first=first, after=after, last=last, before=before
             )
@@ -1490,58 +1570,9 @@ def get_schema(
             after: typing.Optional[str] = strawberry.UNSET,
             last: typing.Optional[int] = strawberry.UNSET,
             before: typing.Optional[str] = strawberry.UNSET,
-            order_by: typing.Optional[Sequence[ResourceOrder]] = strawberry.UNSET,
+            order_by: typing.Optional[Sequence[StrawberryOrder]] = strawberry.UNSET,
         ) -> CustomListConnection[Resource]:
-            stmt = (
-                select(resource_model)
-                .join(
-                    models.ResourcePersistentState,
-                    and_(
-                        models.Resource.resource_id == models.ResourcePersistentState.resource_id,
-                        models.Resource.environment == models.ResourcePersistentState.environment,
-                    ),
-                )
-                .join(
-                    models.ResourceSetConfigurationModel,
-                    and_(
-                        models.ResourceSetConfigurationModel.environment == models.Resource.environment,
-                        models.ResourceSetConfigurationModel.resource_set == models.Resource.resource_set,
-                    ),
-                )
-                .join(
-                    # Join Configurationmodel so that the version handler can select a model version. The join conditions
-                    # here ensure that it trickles down to the resoruces.
-                    models.Configurationmodel,
-                    and_(
-                        models.Configurationmodel.environment == models.ResourcePersistentState.environment,
-                        models.Configurationmodel.version == models.ResourceSetConfigurationModel.model,
-                    ),
-                )
-            )
-
-            # Decompose the composed ResourceFilter into one instance per component (core + each extension). Every
-            # resource filter component is a ResourceFilterABC, and at most one may take over version selection
-            # Core does it by default.
-            resource_filter_instances = cast(
-                list[ResourceFilterABC], decompose_and_validate_filter(filter, resource_filter_components)
-            )
-            version_handler: ResourceFilterABC | None = None
-            for filter_instance in resource_filter_instances:
-                if filter_instance.handles_version():
-                    if version_handler is not None:
-                        # TODO: we should try to be more informative
-                        raise ValueError(
-                            "Multiple filter components tried to control version selection; at most one may: "
-                            "an extension (via handles_version), or core (via isOrphan / modelVersion)."
-                        )
-                    version_handler = filter_instance
-
-            # At most one component owns version selection; fall back to latest version for each resource
-            if version_handler is None:
-                stmt = CoreResourceFilter.filter_latest_available_version(stmt, environment=filter.environment)
-
-            stmt = populate_extension_columns(stmt, models.Resource, resource_model, info)
-            stmt = add_filter_and_sort(stmt, ResourceOrder.default_order(), resource_filter_instances, order_by)
+            stmt, resource_filter_instances = select_resources(info, filter, order_by)
 
             # Try to build the optimized count statement: ResourcePersistentState holds exactly one row per
             # resource, so any request that only filters on ResourcePersistentState fields can be counted without
@@ -1551,11 +1582,38 @@ def get_schema(
                 if count_stmt is None:
                     # A component before this one could not express its filters on ResourcePersistentState alone
                     break
-                count_stmt = filter_instance.apply_filter_fast_count(count_stmt)
+                count_stmt = filter_instance.apply_filter_fast_mode(count_stmt)
 
             return await get_connection(
                 stmt, info=info, model="Resource", first=first, after=after, last=last, before=before, count_stmt=count_stmt
             )
+
+        @strawberry.field(
+            description="Fetches the ids of all resources that match the filter, grouped by the model version they are"
+            " returned in. Unlike `resources`, it does not page its results."
+        )
+        async def resource_ids_by_model_version(
+            self,
+            info: Info,
+            filter: typing.Annotated[CoreResourceFilter, strawberry.argument(graphql_type=ResourceFilter)],
+        ) -> list[ModelVersionResourceIds]:
+            stmt, _ = select_resources(info, filter, order_by=strawberry.UNSET)
+            resource_id = models.ResourcePersistentState.resource_id
+            ids_stmt = (
+                stmt.with_only_columns(
+                    models.Configurationmodel.version,
+                    func.array_agg(aggregate_order_by(resource_id, resource_id)),
+                    maintain_column_froms=True,
+                )
+                .group_by(models.Configurationmodel.version)
+                # Remove the sorting on `resource_id` that stmt inherits from `select_resources`
+                # PostgreSQL would reject it once the rows are grouped by version.
+                .order_by(None)
+                .order_by(models.Configurationmodel.version)
+            )
+            async with get_session() as session:
+                rows = await session.execute(ids_stmt)
+            return [ModelVersionResourceIds(model_version=version, resource_ids=list(ids)) for version, ids in rows]
 
         @strawberry.field(description="Fetches a summary of the state of all resources in a specific environment")
         async def resource_summary(self, info: Info, environment: str) -> ComposedResourceSummary:
