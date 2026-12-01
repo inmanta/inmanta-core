@@ -58,7 +58,7 @@ if TYPE_CHECKING:
 
 # These live in inmanta.util so that low level code, in particular the DTOs, can encode itself without depending on the
 # protocol layer. Kept importable here because that is where they have always been part of the API.
-custom_json_encoder = util.custom_json_encoder
+custom_json_encoder = util.protocol_json_encoder
 json_encode = util.json_encode
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
