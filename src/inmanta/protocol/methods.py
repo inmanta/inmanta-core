@@ -484,7 +484,7 @@ def put_version(
     """
     Store a new version of the configuration model
 
-    The version number must be obtained through the reserve_version call
+    The version number must be obtained through the reserve_version call.
 
     :param tid: The id of the environment
     :param version: The version of the configuration model
@@ -498,7 +498,7 @@ def put_version(
     :param module_version_info: Map of (module name, module version) to InmantaModule
     :param project_constraints: String of all the constraints set at the project level (if any) to be enforced during agent
         code install
-
+    :raises BadRequest: When the requires relationships of the resources contain a cycle.
     """
 
 
@@ -579,18 +579,6 @@ def dryrun_report(tid: uuid.UUID, id: uuid.UUID):
 
     :param tid: The id of the environment
     :param id: The version dryrun to report
-    """
-
-
-@method(path="/dryrun/<id>", operation="PUT", agent_server=True, arg_options=ENV_OPTS, client_types=[const.ClientType.agent])
-def dryrun_update(tid: uuid.UUID, id: uuid.UUID, resource: str, changes: dict):
-    """
-    Store dryrun results at the server
-
-    :param tid: The id of the environment
-    :param id: The version dryrun to report
-    :param resource: The id of the resource
-    :param changes: The required changes
     """
 
 
