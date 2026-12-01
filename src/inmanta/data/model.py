@@ -33,14 +33,14 @@ from inmanta.dto.auth import RoleAssignmentsPerEnvironment as RoleAssignmentsPer
 from inmanta.dto.auth import Token as Token
 from inmanta.dto.auth import User as User
 from inmanta.dto.auth import UserWithRoles as UserWithRoles
-from inmanta.dto.code import ExecutorModuleSource as ExecutorModuleSource
+from inmanta.dto.code import VALID_EXTRA_NAME as VALID_EXTRA_NAME
 from inmanta.dto.code import InmantaModule as InmantaModule
 from inmanta.dto.code import InmantaModuleName as InmantaModuleName
 from inmanta.dto.code import InmantaModuleVersion as InmantaModuleVersion
 from inmanta.dto.code import LoadOnAgents as LoadOnAgents
+from inmanta.dto.code import ModuleFileMetadata as ModuleFileMetadata
 from inmanta.dto.code import ModuleSource as ModuleSource
 from inmanta.dto.code import ModuleSourceMetadata as ModuleSourceMetadata
-from inmanta.dto.code import Source as Source
 from inmanta.dto.compile import CompileData as CompileData
 from inmanta.dto.compile import CompileDetails as CompileDetails
 from inmanta.dto.compile import CompileReport as CompileReport
@@ -60,6 +60,7 @@ from inmanta.dto.discovery import DiscoveredResourceInput as DiscoveredResourceI
 from inmanta.dto.discovery import DiscoveredResourceOutput as DiscoveredResourceOutput
 from inmanta.dto.discovery import ResourceId as ResourceId
 from inmanta.dto.dryrun import DryRun as DryRun
+from inmanta.dto.dryrun import DryRunIdentity as DryRunIdentity
 from inmanta.dto.dryrun import DryRunReport as DryRunReport
 from inmanta.dto.environment import Environment as Environment
 from inmanta.dto.environment import EnvironmentMetricsResult as EnvironmentMetricsResult

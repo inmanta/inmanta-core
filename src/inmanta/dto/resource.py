@@ -30,13 +30,26 @@ from asyncpg import Record
 from pydantic import ConfigDict, field_validator
 
 import inmanta
-from inmanta import const, resources, util
+from inmanta import const, references, resources, util
 from inmanta.deploy.state import Blocked, Compliance, HandlerResult
 from inmanta.types import BaseModel as BaseModel
 from inmanta.types import JsonType
 from inmanta.types import ResourceIdStr as ResourceIdStr
 from inmanta.types import ResourceType as ResourceType
 from inmanta.types import ResourceVersionIdStr as ResourceVersionIdStr
+
+
+def _without_references(value: object) -> object:
+    """The value with every reference replaced by None, also the ones nested in lists and dicts"""
+    match value:
+        case references.Reference():
+            return None
+        case list():
+            return [_without_references(v) for v in value]
+        case dict():
+            return {k: _without_references(v) for k, v in value.items()}
+        case _:
+            return value
 
 
 class AttributeStateChange(BaseModel):
@@ -51,8 +64,10 @@ class AttributeStateChange(BaseModel):
     @classmethod
     def check_serializable(cls, v: Optional[object]) -> Optional[object]:
         """
-        Verify whether the value is serializable (https://github.com/inmanta/inmanta-core/issues/3470)
+        Verify whether the value is serializable (https://github.com/inmanta/inmanta-core/issues/3470). A reference, e.g. a
+        lazy reference the handler didn't resolve, is reported as None.
         """
+        v = _without_references(v)
         try:
             util.json_encode(v)
         except TypeError:
