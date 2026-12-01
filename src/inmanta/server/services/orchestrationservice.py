@@ -17,11 +17,12 @@ Contact: code@inmanta.com
 """
 
 import datetime
+import graphlib
 import logging
 import uuid
-from collections import abc, defaultdict
+from collections import abc
 from collections.abc import Mapping, Sequence
-from typing import Literal, Optional, cast
+from typing import TYPE_CHECKING, Literal, Optional, cast
 
 import asyncpg
 import asyncpg.connection
@@ -29,6 +30,7 @@ import asyncpg.exceptions
 import pydantic
 
 import inmanta.exceptions
+import inmanta.graphql.exceptions
 import inmanta.util
 from inmanta import const, data
 from inmanta.const import ResourceState
@@ -36,18 +38,19 @@ from inmanta.data import APILIMIT, AVAILABLE_VERSIONS_TO_KEEP, InvalidSort, Reso
 from inmanta.data.dataview import DesiredStateVersionView
 from inmanta.data.model import AgentName, DesiredStateVersion
 from inmanta.data.model import InmantaModule as InmantaModuleDTO
-from inmanta.data.model import InmantaModuleName, InmantaModuleVersion, PipConfig, PromoteTriggerMethod
+from inmanta.data.model import InmantaModuleName, PipConfig, PromoteTriggerMethod
 from inmanta.data.model import Resource as ResourceDTO
 from inmanta.data.model import ResourceDiff, ResourceMinimal, SchedulerStatusReport
-from inmanta.data.sqlalchemy import AgentModules, InmantaModule
+from inmanta.data.sqlalchemy import AgentModules, ConfigurationModelModules, InmantaModule, ModulePin
 from inmanta.protocol import handle, methods, methods_v2
 from inmanta.protocol.common import ReturnValue, attach_warnings
-from inmanta.protocol.exceptions import BadRequest, BaseHttpException, Conflict, NotFound, ServerError
+from inmanta.protocol.exceptions import BadRequest, BaseHttpException, Conflict, NotFound, ServerError, ServiceUnavailable
 from inmanta.resources import Id
 from inmanta.server import (
     SLICE_AGENT_MANAGER,
     SLICE_AUTOSTARTED_AGENT_MANAGER,
     SLICE_DATABASE,
+    SLICE_GRAPHQL,
     SLICE_ORCHESTRATION,
     SLICE_RESOURCE,
     SLICE_TRANSPORT,
@@ -56,8 +59,12 @@ from inmanta.server import (
 from inmanta.server import config as opt
 from inmanta.server import diff, protocol
 from inmanta.server.services import resourceservice
+from inmanta.server.services.model_version_listener import ModelVersionListener
 from inmanta.server.validate_filter import InvalidFilter
 from inmanta.types import Apireturn, JsonType, PrimitiveTypes, ResourceIdStr, ResourceVersionIdStr, ReturnTupple
+
+if TYPE_CHECKING:
+    from inmanta.graphql.graphql import GraphQLSlice
 
 LOGGER = logging.getLogger(__name__)
 PLOGGER = logging.getLogger("performance")
@@ -67,67 +74,50 @@ PERFORM_CLEANUP: bool = True
 # Kill switch for cleanup, for use when working with historical data
 
 
-class CrossResourceSetDependencyError(Exception):
-    def __init__(self, resource_id1: ResourceIdStr, resource_id2: ResourceIdStr) -> None:
+class DependencyCycleError(Exception):
+    """
+    Raised when the requires relationships of a model version contain a cycle.
+    """
+
+    def __init__(self, cycle: abc.Sequence[ResourceIdStr]) -> None:
         """
-        Raised when a cross-resource set dependency was detected between the resource with id
-        resource_id1 and resource_id2.
+        :param cycle: The ids of the resources that form the cycle. The first and the last element are the same resource.
         """
-        self.resource_id1 = resource_id1
-        self.resource_id2 = resource_id2
+        self.cycle = cycle
         super().__init__(self.get_error_message())
 
     def get_error_message(self) -> str:
-        return (
-            f"A dependency exists between resources {self.resource_id1} and {self.resource_id2}, but they belong to"
-            f" different resource sets."
-        )
+        return f"The requires relationships of the resources contain a cycle: {' -> '.join(self.cycle)}"
 
 
-class ResourceSetValidator:
-    def __init__(self, resources: abc.Collection[ResourceDTO]) -> None:
-        self.resources = resources
-        self.rid_to_resource_set = {res.resource_id: res.resource_set for res in self.resources}
+class RequiresCycleDetector:
+    """
+    Detects cycles in a graph of requires relationships between resources.
+    """
 
-    def _is_cross_resource_set_dependency(self, res: ResourceDTO, rid_dependency: ResourceIdStr) -> bool:
+    def __init__(self, requires: abc.Mapping[ResourceIdStr, abc.Iterable[ResourceIdStr]]) -> None:
         """
-        Return True iff the dependency between resource res and the resource with id rid_dependency is a cross-resource set
-        dependency.
+        :param requires: Maps the id of a resource to the ids of the resources it requires.
         """
-        if res.resource_set is None:
-            # Resource is in shared resource set.
-            return False
-        if rid_dependency not in self.rid_to_resource_set:
-            # A partial compile was done and we have a dependency on a resource in another resource set
-            # that is not part of the partial compile.
-            return True
-        resource_set_dep = self.rid_to_resource_set[rid_dependency]
-        if resource_set_dep is None:
-            # Dependency towards shared resource set.
-            return False
-        return res.resource_set != resource_set_dep
+        self.requires = requires
 
-    def ensure_no_cross_resource_set_dependencies(self) -> None:
+    @classmethod
+    def from_resources(cls, resources: abc.Collection[ResourceDTO]) -> "RequiresCycleDetector":
         """
-        This method raises a CrossResourceSetDependencyError when a resource in self.resources that belongs to a non-shared
-        resource set has a dependency (requires/provides) on another resource that belongs to a different non-shared resource
-        set.
+        Create a RequiresCycleDetector for the requires relationships of the given resources. The requires attribute of
+        these resources must contain resource ids, not resource version ids.
         """
-        for res in self.resources:
-            for req in res.attributes.get("requires", []):
-                if self._is_cross_resource_set_dependency(res, req):
-                    raise CrossResourceSetDependencyError(res.resource_id, req)
+        return cls({res.resource_id: res.attributes.get("requires", []) for res in resources})
 
-    def has_cross_resource_set_dependency(self) -> bool:
+    def ensure_no_cycle(self) -> None:
         """
-        Return True iff a cross resource set dependency exists between the resources in self.resources.
+        Raise a DependencyCycleError when the requires relationships contain a cycle.
         """
         try:
-            self.ensure_no_cross_resource_set_dependencies()
-        except CrossResourceSetDependencyError:
-            return True
-        else:
-            return False
+            graphlib.TopologicalSorter(self.requires).prepare()
+        except graphlib.CycleError as e:
+            # The TopologicalSorter reports the cycle in the opposite direction of the requires relationships
+            raise DependencyCycleError(cycle=list(reversed(e.args[1])))
 
 
 class PartialUpdateMerger:
@@ -267,12 +257,6 @@ class PartialUpdateMerger:
                     f"to {data.ResourceSet.get_printable_name_for_resource_set(res.resource_set)}."
                 )
 
-        resource_set_validator = ResourceSetValidator(new_updated_and_shared_resources.values())
-        try:
-            resource_set_validator.ensure_no_cross_resource_set_dependencies()
-        except CrossResourceSetDependencyError as e:
-            raise BadRequest(e.get_error_message())
-
     def _merge_shared_resources(self, shared_resources_new: dict[ResourceIdStr, ResourceDTO]) -> Optional[list[ResourceDTO]]:
         """
         Merge the set of shared resources present in the old version of the model together with the set of shared resources
@@ -378,12 +362,24 @@ class OrchestrationService(protocol.ServerSlice):
     agentmanager_service: "agentmanager.AgentManager"
     autostarted_agent_manager: "agentmanager.AutostartedAgentManager"
     resource_service: "resourceservice.ResourceService"
+    graphql_service: "GraphQLSlice"
 
     def __init__(self) -> None:
         super().__init__(SLICE_ORCHESTRATION)
+        self.model_version_listeners: list[ModelVersionListener] = []
+
+    def register_model_version_listener(self, listener: ModelVersionListener) -> None:
+        """
+        Register a listener to be notified of the resource sets a model version was written with, in the transaction
+        that writes them.
+
+        Registration itself performs no database access, so an extension may do it from either prestart or start,
+        whichever suits the way it builds its listener.
+        """
+        self.model_version_listeners.append(listener)
 
     def get_dependencies(self) -> list[str]:
-        return [SLICE_RESOURCE, SLICE_AGENT_MANAGER, SLICE_DATABASE]
+        return [SLICE_RESOURCE, SLICE_AGENT_MANAGER, SLICE_DATABASE, SLICE_GRAPHQL]
 
     def get_depended_by(self) -> list[str]:
         return [SLICE_TRANSPORT]
@@ -395,6 +391,7 @@ class OrchestrationService(protocol.ServerSlice):
             agentmanager.AutostartedAgentManager, server.get_slice(SLICE_AUTOSTARTED_AGENT_MANAGER)
         )
         self.resource_service = cast("resourceservice.ResourceService", server.get_slice(SLICE_RESOURCE))
+        self.graphql_service = cast("GraphQLSlice", server.get_slice(SLICE_GRAPHQL))
 
     async def start(self) -> None:
         if PERFORM_CLEANUP:
@@ -618,66 +615,47 @@ class OrchestrationService(protocol.ServerSlice):
 
         return rid_to_resource
 
-    def _get_skipped_for_undeployable(
-        self, resources: abc.Sequence[ResourceDTO], undeployable_ids: abc.Sequence[ResourceIdStr]
-    ) -> abc.Sequence[ResourceIdStr]:
-        """
-        Return the resources that are skipped_for_undeployable given the full set of resources and
-        the resource ids of the resources that are undeployable.
-
-        :param resources: All resources in the model.
-        :param undeployable_ids: The ids of the resource that are undeployable.
-        """
-        # Build up provides tree
-        provides_tree: dict[ResourceIdStr, list[ResourceIdStr]] = defaultdict(list)
-        for r in resources:
-            if "requires" in r.attributes:
-                for req in r.attributes["requires"]:
-                    req_id = Id.parse_id(req)
-                    provides_tree[req_id.resource_str()].append(r.resource_id)
-        # Find skipped for undeployables
-        work = list(undeployable_ids)
-        skippeable: set[ResourceIdStr] = set()
-        while len(work) > 0:
-            current = work.pop()
-            if current in skippeable:
-                continue
-            skippeable.add(current)
-            work.extend(provides_tree[current])
-        return list(skippeable - set(undeployable_ids))
-
     async def _check_version_info(
         self,
-        modules_version_in_current_export: Mapping[InmantaModuleName, InmantaModuleDTO],
-        registered_modules_version: Mapping[InmantaModuleName, InmantaModuleVersion],
+        modules_in_current_export: Mapping[InmantaModuleName, InmantaModuleDTO],
+        registered_modules: Mapping[InmantaModuleName, ModulePin],
     ) -> None:
         """
-        Make sure that modules used in this partial version are either new modules, or that the version
-        being used is the same as the registered version for the base compile.
+        Make sure that every module used in this partial version is either new, or has the same version and extras as
+        in the base compile.
 
 
-        :param modules_version_in_current_export: Inmanta modules used to deploy resources in
-            the current export.
-        :param registered_modules_version: All Inmanta module versions used in the base compile.
-        :raises BadRequest: Some module version in the current export differs from its
-            registered counterpart.
+        :param modules_in_current_export: The inmanta modules that the current export uses, keyed by name. This includes
+            the modules that no agent loads.
+        :param registered_modules: The version and extras of each Inmanta module used in the base compile.
+        :raises BadRequest: A module in the current export has a different version or different extras than in the base
+            compile.
         """
 
-        for inmanta_module_name, module_data in modules_version_in_current_export.items():
+        for inmanta_module_name, module_data in modules_in_current_export.items():
 
-            if inmanta_module_name not in registered_modules_version:
+            if inmanta_module_name not in registered_modules:
                 # This didn't exist in the previous version: nothing
                 # to check, we always allow new modules registration.
                 continue
 
-            registered_version = registered_modules_version[inmanta_module_name]
-            module_version = module_data.version
-            if registered_version != module_version:
+            registered_module = registered_modules[inmanta_module_name]
+            if registered_module.version != module_data.version:
                 raise BadRequest(
                     f"Cannot perform partial export because the source code for module {inmanta_module_name} in this "
                     "partial version is different from the currently registered source code. Consider running a full "
                     "export instead. Alternatively, if you are sure the new code is compatible and want to forcefully "
                     "update, you can bypass this version check with the `--allow-handler-code-update` CLI option."
+                )
+            if list(registered_module.extras) != module_data.extras:
+                extras: str = ", ".join(module_data.extras) or "none"
+                registered_extras: str = ", ".join(registered_module.extras) or "none"
+                raise BadRequest(
+                    f"Cannot perform partial export because the extras of module {inmanta_module_name} in this partial "
+                    f"version ({extras}) are different from the currently registered ones ({registered_extras}). "
+                    "Consider running a full export instead. Alternatively, if you are sure the new dependencies are "
+                    "compatible and want to forcefully update, you can bypass this check with the "
+                    "`--allow-handler-code-update` CLI option."
                 )
 
     async def _register_agent_code(
@@ -693,12 +671,12 @@ class OrchestrationService(protocol.ServerSlice):
         """
         Helper method for the _put_version method.
 
-        Register the relevant inmanta modules for all agents that need them for this version.
+        Register the inmanta modules that this version uses, as well as which agents load them.
         Use the `module_version_info` dict to populate the relevant tables
-        AgentModules, InmantaModule and ModuleFiles.
+        ConfigurationModelModules, AgentModules, InmantaModule and ModuleFiles.
 
-        The `module_version_info` map contains inmanta modules used by resources that are
-        being exported in this version.
+        The `module_version_info` map contains every inmanta module this version uses, including the modules that no agent
+        loads.
 
         For partial compiles, this method makes sure that:
             - the version of modules in this partial export is the same as the one used in the base version.
@@ -710,51 +688,78 @@ class OrchestrationService(protocol.ServerSlice):
         :param partial_base_version: In case of a partial compile, base version it is based on.
         :param version: Configuration model version.
         :param environment: Environment this compile belongs to.
-        :param module_version_info: Inmanta module information about inmanta modules that are used by
-            resources exported in this version.
+        :param module_version_info: The inmanta modules that this version uses, keyed by name.
         :param allow_handler_code_update: In case of a partial compile, this flag will disable the check
             for source code consistency between the base version and the current partial version.
         :param connection: DB connection expected to be managed by the caller method.
         """
-
-        modules_to_register: dict[InmantaModuleName, InmantaModuleDTO] = {
-            module_name: inmanta_module
-            for module_name, inmanta_module in module_version_info.items()
-            if inmanta_module.for_agents
-        }
-        module_usage_info: dict[InmantaModuleName, tuple[InmantaModuleVersion, set[AgentName]]] = {}
-
-        if partial_base_version is not None:
-            module_usage_info = await AgentModules.get_registered_modules_data(
-                model_version=partial_base_version, environment=environment, connection=connection
+        if partial_base_version is not None and not allow_handler_code_update:
+            await self._check_version_info(
+                modules_in_current_export=module_version_info,
+                registered_modules=await ConfigurationModelModules.get_module_pins(
+                    model_version=partial_base_version, environment=environment, connection=connection
+                ),
             )
 
-            if not allow_handler_code_update:
-                await self._check_version_info(
-                    modules_version_in_current_export=modules_to_register,
-                    registered_modules_version={
-                        module_name: module_data[0] for module_name, module_data in module_usage_info.items()
-                    },
-                )
-
-        for module_name, module in modules_to_register.items():
-            current_module_version = module.version
-            current_module_agent_set = set(module.for_agents)
-
-            if module_name in module_usage_info:
-                # This module was previously known: make sure we register agents
-                # that were already using it before in this model version
-                current_module_agent_set.update(module_usage_info[module_name][1])
-
-            module_usage_info[module_name] = (current_module_version, current_module_agent_set)
-
-        await InmantaModule.register_modules(environment=environment, modules=modules_to_register, connection=connection)
+        await InmantaModule.register_modules(environment=environment, modules=module_version_info, connection=connection)
+        # For a partial compile, the two registration phases below carry the registrations of the base version
+        # forward, so that the modules that are not part of the current export stay registered (e.g. to repair
+        # resources that weren't part of this partial export).
+        await ConfigurationModelModules.register_modules_for_version(
+            model_version=version,
+            environment=environment,
+            modules=module_version_info,
+            base_version=partial_base_version,
+            connection=connection,
+        )
         await AgentModules.register_modules_for_agents(
             model_version=version,
             environment=environment,
-            module_usage_info=module_usage_info,
+            load_on_agents={
+                module_name: set(module.load_module_on_agents) for module_name, module in module_version_info.items()
+            },
+            base_version=partial_base_version,
             connection=connection,
         )
+
+    async def _ensure_no_dangling_requires(
+        self,
+        env_id: uuid.UUID,
+        base_version: int,
+        version: int,
+        written_resource_sets: abc.Set[uuid.UUID],
+        *,
+        connection: asyncpg.connection.Connection,
+    ) -> None:
+        """
+        Raise a BadRequest when the given version, created by a partial export, has a resource that requires a resource that
+        was removed by that partial export.
+
+        :param env_id: The environment of the versions.
+        :param base_version: The version of the configuration model that the given version is based on.
+        :param version: The version of the configuration model created by the partial export.
+        :param written_resource_sets: The ids of the resource sets of the given version that were written by the partial
+                                      export.
+        :param connection: The connection to use.
+        """
+        dangling_requires: dict[ResourceIdStr, set[ResourceIdStr]] = await data.ResourceSet.get_requires_on_removed_resources(
+            environment=env_id,
+            base_version=base_version,
+            version=version,
+            resource_set_ids=written_resource_sets,
+            connection=connection,
+        )
+        if dangling_requires:
+            requires_description = ", ".join(
+                f"{dependent} -> {dependency}"
+                for dependent in sorted(dangling_requires)
+                for dependency in sorted(dangling_requires[dependent])
+            )
+            raise BadRequest(
+                "The partial export removes resources that are referenced by other resources using the requires relationship."
+                " Include the resource sets of these resources in the partial export or drop these requires"
+                f" relationships first: {requires_description}"
+            )
 
     async def _put_version(
         self,
@@ -763,7 +768,6 @@ class OrchestrationService(protocol.ServerSlice):
         rid_to_resource: Mapping[ResourceIdStr, ResourceDTO],
         unknowns: abc.Sequence[data.UnknownParameter],
         version_info: JsonType | None = None,
-        resource_sets: dict[ResourceIdStr, str | None] | None = None,
         partial_base_version: int | None = None,
         removed_resource_sets: list[str] | None = None,
         pip_config: PipConfig | None = None,
@@ -798,25 +802,18 @@ class OrchestrationService(protocol.ServerSlice):
               partial compile, this means it is assumed to be valid with respect to all absolute constraints that apply to
               partial compiles. Constraints that are relative to the base version will be verified by this method.
             * When a partial compile was done, all resources in rid_to_resource must meet the constraints of a partial compile.
-            * The resource sets defined in the removed_resource_sets argument must not overlap with the resource sets present
-              in the resource_sets argument.
+            * The resource sets defined in the removed_resource_sets argument must not overlap with the resource sets of the
+              resources in rid_to_resource.
+            * In case of a full export: The requires relationships of the resources in rid_to_resource must not contain a
+                                        cycle.
 
-        When a partial compile is done, the undeployable and skipped_for_undeployable resources of a configurationmodel are
-        copied from the old version to the new version. This operation is safe because the only resources missing from
-        rid_to_resource are resources that belong to an unchanged, non-shared resource set. Those resources can only have
-        cross resource set dependencies in a non-shared resource set and the latter resource set cannot be changed by a partial
-        compile.
-
-        Validations done by this method:
-            * In case of a full export: Checks whether this version has any requires-provides across resource sets and
-                                        sets the is_suitable_for_partial_compiles field appropriately, indicating whether
-                                        this version is eligible to be used as a base version for a future partial compile.
-            * In case of a partial export: Verifies that no resources moved resource sets.
+        Validations done by this method in case of a partial export:
+            * Verifies that no resource removed by this partial export is required by a resource in a resource set that is
+              not part of this partial export and that the requires relationships of the new version don't contain a cycle.
+            * Verifies that the resulting model doesn't contain the same resource in more than one resource set,
+              i.e. the resource was already present in a resource set and the partial export adds it to another resource set.
         """
         is_partial_update = partial_base_version is not None
-
-        if resource_sets is None:
-            resource_sets = {}
 
         if removed_resource_sets is None:
             removed_resource_sets = []
@@ -829,24 +826,8 @@ class OrchestrationService(protocol.ServerSlice):
         if version <= 0:
             raise BadRequest(f"The version number used ({version}) is not positive")
 
-        for r in rid_to_resource.values():
-            # Populate resource_sets with the shared set
-            if r.resource_set is None:
-                resource_sets[r.resource_id] = None
-
-        for rid_name in resource_sets.keys():
-            try:
-                Id.parse_id(rid_name)
-            except Exception as e:
-                raise BadRequest("Invalid resource id in resource set: %s" % str(e))
-
         started = datetime.datetime.now().astimezone()
 
-        resource_set_validator = ResourceSetValidator(rid_to_resource.values())
-        undeployable_ids: abc.Sequence[ResourceIdStr] = [
-            res.resource_id for res in rid_to_resource.values() if res.is_undefined
-        ]
-        updated_resource_sets_no_shared: abc.Set[str] = {sr for sr in resource_sets.values() if sr is not None}
         deleted_resource_sets_as_set: abc.Set[str] = set(removed_resource_sets)
         async with connection.transaction():
             try:
@@ -860,14 +841,8 @@ class OrchestrationService(protocol.ServerSlice):
                         # with all the resources that belong to a resource set that was not updated.
                         total=len(rid_to_resource),
                         version_info=version_info,
-                        undeployable=undeployable_ids,
-                        skipped_for_undeployable=sorted(
-                            self._get_skipped_for_undeployable(list(rid_to_resource.values()), undeployable_ids)
-                        ),
                         partial_base=partial_base_version,
                         pip_config=pip_config,
-                        updated_resource_sets=updated_resource_sets_no_shared,
-                        deleted_resource_sets=deleted_resource_sets_as_set,
                         connection=connection,
                         project_constraints=project_constraints,
                     )
@@ -878,12 +853,7 @@ class OrchestrationService(protocol.ServerSlice):
                         date=datetime.datetime.now().astimezone(),
                         total=len(rid_to_resource),
                         version_info=version_info,
-                        undeployable=undeployable_ids,
-                        skipped_for_undeployable=sorted(
-                            self._get_skipped_for_undeployable(list(rid_to_resource.values()), undeployable_ids)
-                        ),
                         pip_config=pip_config,
-                        is_suitable_for_partial_compiles=not resource_set_validator.has_cross_resource_set_dependency(),
                         project_constraints=project_constraints,
                     )
                     await cm.insert(connection=connection)
@@ -892,7 +862,7 @@ class OrchestrationService(protocol.ServerSlice):
 
             all_ids: set[Id] = {Id.parse_id(rid, version) for rid in rid_to_resource.keys()}
             try:
-                await data.ResourceSet.insert_sets_and_resources(
+                written_resource_sets = await data.ResourceSet.insert_sets_and_resources(
                     environment=env.id,
                     updated_resources=list(rid_to_resource.values()),
                     target_version=version,
@@ -902,13 +872,49 @@ class OrchestrationService(protocol.ServerSlice):
                 )
             except data.InvalidResourceSetMigration as e:
                 raise BadRequest(e.message)
+            if is_partial_update:
+                # Make mypy happy
+                assert partial_base_version is not None
+                await self._ensure_no_dangling_requires(
+                    env_id=env.id,
+                    base_version=partial_base_version,
+                    version=version,
+                    written_resource_sets=written_resource_sets,
+                    connection=connection,
+                )
+                # The base version is acyclic, because a full compile is required after an upgrade of the server and the
+                # server checks the entire model of a full compile for cycles. As such, only the requires that don't exist
+                # in the base version can introduce a cycle.
+                requires_that_can_form_cycle: dict[ResourceIdStr, set[ResourceIdStr]] = (
+                    await data.ResourceSet.get_requires_that_can_form_cycle(
+                        environment=env.id,
+                        base_version=partial_base_version,
+                        version=version,
+                        resource_set_ids=written_resource_sets,
+                        connection=connection,
+                    )
+                )
+                try:
+                    RequiresCycleDetector(requires_that_can_form_cycle).ensure_no_cycle()
+                except DependencyCycleError as e:
+                    raise BadRequest(e.get_error_message())
+            # A listener failure aborts the export. A listener maintains data derived from these resources, so it has
+            # to be committed with them or not at all. The failure is reported as a ServerError rather than left to
+            # surface as a bare 500, so that the exporter is told which extension took the export down.
+            for listener in self.model_version_listeners:
+                try:
+                    await listener.notify_new_model_version(env.id, version, written_resource_sets, connection=connection)
+                except Exception as e:
+                    raise ServerError(
+                        f"Model version listener {type(listener).__name__} failed for version {version} of"
+                        f" environment {env.id}, the export is aborted"
+                    ) from e
             await cm.recalculate_total(connection=connection)
             await data.UnknownParameter.insert_many(unknowns, connection=connection)
 
-            all_agents: set[str] = {res.agent for res in rid_to_resource.values()}
-            all_agents.add(const.AGENT_SCHEDULER_ID)
+            agents_in_version: set[AgentName] = {res.agent for res in rid_to_resource.values()}
 
-            for agent in all_agents:
+            for agent in agents_in_version | {const.AGENT_SCHEDULER_ID}:
                 await self.agentmanager_service.ensure_agent_registered(env, agent, connection=connection)
 
             await self._register_agent_code(
@@ -1014,6 +1020,10 @@ class OrchestrationService(protocol.ServerSlice):
             resource_state=resource_state,
             resource_sets=resource_sets,
         )
+        try:
+            RequiresCycleDetector.from_resources(rid_to_resource.values()).ensure_no_cycle()
+        except DependencyCycleError as e:
+            raise BadRequest(e.get_error_message())
 
         async with data.Resource.get_connection() as con:
             # We don't allow connection reuse here, because the last line in this block can't tolerate a transaction
@@ -1027,7 +1037,6 @@ class OrchestrationService(protocol.ServerSlice):
                     rid_to_resource,
                     unknowns_objs,
                     version_info,
-                    resource_sets,
                     pip_config=pip_config,
                     connection=con,
                     module_version_info=module_version_info or {},
@@ -1111,23 +1120,6 @@ class OrchestrationService(protocol.ServerSlice):
                 base_model = current_versions[0]
                 base_version: int = base_model.version
                 base_constraints: str | None = base_model.project_constraints
-                if not base_model.is_suitable_for_partial_compiles:
-                    resource_set_validator = ResourceSetValidator(
-                        await data.Resource.get_resources_for_version_as_dto(env.id, base_version)
-                    )
-                    try:
-                        resource_set_validator.ensure_no_cross_resource_set_dependencies()
-                    except CrossResourceSetDependencyError as e:
-                        raise BadRequest(
-                            f"Base version {base_version} is not suitable for a partial compile. {e.get_error_message()}"
-                        )
-                    else:
-                        # This should never happen
-                        LOGGER.warning(
-                            "Base version %d was marked as not suitable for partial compiles, but no cross resource set"
-                            " dependencies were found.",
-                            base_version,
-                        )
 
                 rid_to_resource: dict[ResourceIdStr, ResourceDTO] = self._create_dto_resources_from_api_resources(
                     env_id=env.id,
@@ -1159,7 +1151,6 @@ class OrchestrationService(protocol.ServerSlice):
                     merged_resources,
                     merged_unknowns,
                     version_info,
-                    resource_sets,
                     partial_base_version=base_version,
                     removed_resource_sets=removed_resource_sets,
                     pip_config=pip_config,
@@ -1241,6 +1232,8 @@ class OrchestrationService(protocol.ServerSlice):
         agent_trigger_method: const.AgentTriggerMethod = const.AgentTriggerMethod.push_full_deploy,
         agents: Optional[list[str]] = None,
     ) -> Apireturn:
+        if env.halted:
+            raise Conflict(f"The environment {env.name} ({env.id}) is halted")
         warnings: list[str] = []
 
         # get latest version
@@ -1271,7 +1264,7 @@ class OrchestrationService(protocol.ServerSlice):
 
         client = self.agentmanager_service.get_agent_client(env.id)
         if not client:
-            return attach_warnings(404, {"message": "Scheduler could not be reached"}, warnings)
+            return attach_warnings(503, {"message": "Scheduler could not be reached"}, warnings)
 
         incremental_deploy = agent_trigger_method is const.AgentTriggerMethod.push_incremental_deploy
 
@@ -1290,26 +1283,26 @@ class OrchestrationService(protocol.ServerSlice):
         filter: Optional[Mapping[str, object]] = None,
         agent_trigger_method: const.AgentTriggerMethod = const.AgentTriggerMethod.push_full_deploy,
     ) -> ReturnValue[list[ResourceIdStr]]:
-        # Imported here to avoid a module-level import cycle between the orchestration service and the graphql schema.
-        # `filter` is the value produced by graphql-core coercion of the request body (keyed by GraphQL field names).
-        from inmanta.graphql.schema import resolve_resource_ids
-
-        # A deploy always acts on the current desired state (the scheduler's last processed version), so a historical
-        # snapshot (`modelVersion`) or orphaned resources (`isOrphan: true`) may not be selected.
-        if filter is not None:
-            if filter.get("modelVersion") is not None:
-                raise BadRequest("Cannot deploy a specific model version: 'modelVersion' is not allowed for deploy.")
-            if filter.get("isOrphan") is True:
-                raise BadRequest("Cannot deploy orphaned resources: the 'isOrphan' filter must be omitted or set to false.")
-
-        resource_ids: list[ResourceIdStr] = sorted(await resolve_resource_ids(filter or {}, env.id))
-
-        await self.autostarted_agent_manager._ensure_scheduler(env.id)
-        client = self.agentmanager_service.get_agent_client(env.id)
-        if not client:
-            raise NotFound("The scheduler for this environment could not be reached")
+        if env.halted:
+            raise Conflict(f"The environment {env.name} ({env.id}) is halted")
+        try:
+            resource_ids: list[ResourceIdStr] = list(
+                await self.graphql_service.filter_resources_for_deploy(env.id, filter if filter is not None else {})
+            )
+        except inmanta.graphql.exceptions.InvalidFilter as e:
+            raise BadRequest(str(e))
+        except inmanta.graphql.exceptions.GraphQLExecutionError as e:
+            # The query is built from the filter this request carries, so a rejected query typically means a rejected filter.
+            # Unfortunately, a db related server-side failure currently surfaces the same way due to our inability to
+            # distinguish the two.
+            raise BadRequest(f"Failed to resolve the resources matching the filter: {e}") from e
 
         if resource_ids:
+            await self.autostarted_agent_manager._ensure_scheduler(env.id)
+            client = self.agentmanager_service.get_agent_client(env.id)
+            if not client:
+                raise ServiceUnavailable("The scheduler for this environment could not be reached")
+
             incremental_deploy = agent_trigger_method is const.AgentTriggerMethod.push_incremental_deploy
             self.add_background_task(client.trigger(env.id, None, incremental_deploy, resources=resource_ids))
 
@@ -1388,7 +1381,7 @@ class OrchestrationService(protocol.ServerSlice):
         env: data.Environment,
     ) -> SchedulerStatusReport:
         if env.halted:
-            raise NotFound(message=f"No scheduler is running for environment {env.id}, because the environment is halted.")
+            raise Conflict(message=f"No scheduler is running for environment {env.id}, because the environment is halted.")
         try:
             await self.autostarted_agent_manager._ensure_scheduler(env.id)
         except inmanta.exceptions.EnvironmentNotFound:
@@ -1399,7 +1392,7 @@ class OrchestrationService(protocol.ServerSlice):
             client = self.agentmanager_service.get_agent_client(env.id)
 
             if client is None:
-                raise NotFound(message=f"No scheduler is running for environment {env.id}.")
+                raise ServiceUnavailable(message=f"No scheduler is running for environment {env.id}.")
 
             status = await client.trigger_get_status(env.id)
 

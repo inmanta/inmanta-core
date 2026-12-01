@@ -16,7 +16,9 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import asyncio
 import atexit
+import functools
 import json
 import logging
 import os
@@ -35,6 +37,8 @@ import pytest
 import inmanta.util
 from inmanta import const
 from inmanta.app import CompileSummaryReporter
+from inmanta.server.services.databaseservice import SingletonLock
+from utils import retry_limited
 
 LOGGER = logging.getLogger(__name__)
 
@@ -83,6 +87,7 @@ def get_command(
             f.write(f"password={dbpass}\n")
         f.write("[server]\n")
         f.write(f"enabled_extensions={', '.join(server_extensions)}\n")
+        f.write(f"bind-port={inmanta.util.get_free_tcp_port()}\n")
 
     args = [sys.executable, "-m", "inmanta.app"]
     if stdout_log_level:
@@ -373,6 +378,59 @@ def test_startup_failure(tmpdir, postgres_db, database_name):
     assert code == 4
 
 
+async def get_pid_holding_singleton_lock(postgresql_client) -> typing.Optional[int]:
+    """
+    Return the pid of the PostgreSQL backend that holds the Inmanta singleton lock or None when no backend holds it.
+    """
+    return await postgresql_client.fetchval(
+        """
+        SELECT pid
+        FROM pg_locks
+        WHERE locktype = 'advisory' AND granted AND (classid::bigint << 32) + objid::bigint = $1
+        """,
+        SingletonLock.LOCK_KEY,
+    )
+
+
+@pytest.mark.slowtest
+async def test_exit_code_when_singleton_lock_is_lost(tmpdir, postgres_db, database_name, postgresql_client, hard_clean_db_post):
+    """
+    A server that shuts down because it lost the database singleton lock terminates with a non-zero exit code.
+    """
+    args, log_dir = get_command(
+        tmpdir,
+        dbport=postgres_db.port,
+        dbname=database_name,
+        dbhost=postgres_db.host,
+        dbuser=postgres_db.user,
+        dbpass=postgres_db.password,
+        log_file="server.log",
+        log_level_log_file=3,
+    )
+    process = do_run(args)
+    try:
+
+        async def singleton_lock_is_held() -> bool:
+            assert process.poll() is None, "The server terminated before it acquired the singleton lock"
+            return await get_pid_holding_singleton_lock(postgresql_client) is not None
+
+        await retry_limited(singleton_lock_is_held, timeout=60)
+        pid_holding_lock = await get_pid_holding_singleton_lock(postgresql_client)
+
+        # Simulate the loss of the singleton lock, e.g. a failover of the database.
+        await postgresql_client.fetchval("SELECT pg_terminate_backend($1)", pid_holding_lock)
+
+        # The server detects the loss of the lock within SingletonLock.MONITOR_INTERVAL seconds and shuts down.
+        stdout, stderr, returncode = await asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(do_kill, process, killtime=60, termtime=55)
+        )
+    finally:
+        process.kill()
+
+    assert returncode == const.EXIT_SINGLETON_LOCK_LOST, f"{stdout}\n\n{stderr}"
+    assert any("lost the database singleton lock" in line for line in stderr), stderr
+
+
 @pytest.mark.parametrize("cache_cf_files", [True, False])
 def test_compiler_exception_output(snippetcompiler, cache_cf_files):
     """
@@ -426,7 +484,28 @@ def test_export_no_server(snippetcompiler):
     assert process.returncode == 0, f"{stdout}\n\n{stderr}"
 
 
-@pytest.mark.timeout(15)
+def test_export_keeps_relaxed_gc_thresholds_until_exit(snippetcompiler):
+    """
+    The export command keeps the relaxed GC thresholds until the process exits: restoring the defaults after the export
+    triggers a collection over the whole model right before exit.
+    """
+    snippetcompiler.setup_for_snippet("")
+    report_thresholds_at_exit = (
+        "import atexit, gc, json, runpy, sys\n"
+        "import inmanta.compiler\n"
+        "atexit.register(lambda: print(json.dumps({'actual': gc.get_threshold(), 'relaxed': ("
+        "inmanta.compiler.config.gc_gen0_threshold.get(), *inmanta.compiler.COMPILE_GC_OLD_GEN_THRESHOLDS)})))\n"
+        "sys.argv = ['inmanta', 'export', '-j', 'out.json']\n"
+        "runpy.run_module('inmanta.app', run_name='__main__')\n"
+    )
+    process = do_run([sys.executable, "-c", report_thresholds_at_exit], cwd=snippetcompiler.project_dir)
+    stdout, stderr = process.communicate(timeout=30)
+    assert process.returncode == 0, f"{stdout}\n\n{stderr}"
+    thresholds = json.loads(stdout.decode().strip().splitlines()[-1])
+    assert thresholds["actual"] == thresholds["relaxed"]
+
+
+@pytest.mark.timeout(15, func_only=True)
 @pytest.mark.parametrize_any(
     "cmd", [(["-X", "compile"]), (["compile", "-X"]), (["compile"]), (["export", "-X"]), (["-X", "export"]), (["export"])]
 )
@@ -459,7 +538,7 @@ def test_warning_config_dir_option_on_server_command(tmpdir):
     assert f"Config directory {non_existing_dir} doesn't exist" in stdout
 
 
-@pytest.mark.timeout(20)
+@pytest.mark.timeout(20, func_only=True)
 def test_warning_min_c_option_file_doesnt_exist(snippetcompiler, tmpdir):
     non_existing_config_file = os.path.join(tmpdir, "non_existing_config_file")
     snippetcompiler.setup_for_snippet(

@@ -471,7 +471,7 @@ def put_version(
     tid: uuid.UUID,
     version: int,
     resources: list,
-    module_version_info: dict[str, InmantaModule],
+    module_version_info: Mapping[str, InmantaModule],
     resource_state: dict[inmanta.types.ResourceIdStr, Literal[ResourceState.available, ResourceState.undefined]] = {},
     unknowns: Sequence[Mapping[str, PrimitiveTypes]] | None = None,
     version_info: dict | None = None,
@@ -482,7 +482,7 @@ def put_version(
     """
     Store a new version of the configuration model
 
-    The version number must be obtained through the reserve_version call
+    The version number must be obtained through the reserve_version call.
 
     :param tid: The id of the environment
     :param version: The version of the configuration model
@@ -496,7 +496,7 @@ def put_version(
     :param module_version_info: Map of (module name, module version) to InmantaModule
     :param project_constraints: String of all the constraints set at the project level (if any) to be enforced during agent
         code install
-
+    :raises BadRequest: When the requires relationships of the resources contain a cycle.
     """
 
 
@@ -535,6 +535,12 @@ def deploy(
     :param tid: The id of the environment.
     :param agent_trigger_method: Indicates whether the agents should perform a full or an incremental deploy.
     :param agents: Optional, names of specific agents to trigger
+
+    :return: Returns the following status codes:
+            200: The deploy was triggered on the returned agents
+            404: No version is available, or none of the requested agents are present in the latest version
+            409: The environment is halted
+            503: The scheduler for this environment could not be reached
     """
 
 
@@ -571,18 +577,6 @@ def dryrun_report(tid: uuid.UUID, id: uuid.UUID):
 
     :param tid: The id of the environment
     :param id: The version dryrun to report
-    """
-
-
-@method(path="/dryrun/<id>", operation="PUT", agent_server=True, arg_options=ENV_OPTS, client_types=[const.ClientType.agent])
-def dryrun_update(tid: uuid.UUID, id: uuid.UUID, resource: str, changes: dict):
-    """
-    Store dryrun results at the server
-
-    :param tid: The id of the environment
-    :param id: The version dryrun to report
-    :param resource: The id of the resource
-    :param changes: The required changes
     """
 
 

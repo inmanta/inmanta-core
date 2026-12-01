@@ -44,10 +44,9 @@ import typing_inspect
 from pydantic import ValidationError
 from pydantic.main import create_model
 from tornado import web
-from tornado.httpclient import HTTPRequest
 
 import typing_extensions
-from inmanta import const, execute, types, util
+from inmanta import const, execute, references, types, util
 from inmanta.protocol import exceptions
 from inmanta.protocol.auth import auth
 from inmanta.protocol.auth.decorators import AuthorizationMetadata
@@ -319,6 +318,11 @@ class UrlPath:
     @property
     def path(self) -> str:
         return self._path
+
+    @property
+    def variables(self) -> Sequence[str]:
+        """The names of the variables in the path"""
+        return self._vars
 
     @property
     def openapi_path(self) -> str:
@@ -763,9 +767,11 @@ class MethodProperties(Generic[R]):
                 in_url=in_url,
             )
 
-        if arg_type is Any:
+        if arg_type is Any or arg_type is object:
             if strict:
-                raise InvalidMethodDefinition(f"Invalid type for argument {arg}: Any type is not allowed in strict mode")
+                raise InvalidMethodDefinition(
+                    f"Invalid type for argument {arg}: {arg_type.__name__} type is not allowed in strict mode"
+                )
             return
 
         if typing_inspect.is_union_type(arg_type):
@@ -998,12 +1004,13 @@ class MethodProperties(Generic[R]):
         """Return the full path with OpenAPI {var} notation for path parameters."""
         return f"/{self._api_prefix}/v{self._api_version}{self._path.openapi_path}"
 
-    def get_call_url(self, msg: dict[str, str]) -> str:
+    def get_call_url(self, msg: Mapping[str, object]) -> str:
         """
         Create a calling url for the client
         """
         url = "/%s/v%d" % (self._api_prefix, self._api_version)
-        return url + self._path.generate_path({k: parse.quote(str(v), safe="") for k, v in msg.items()})
+        # Only format the path parameters: the other arguments can be large, e.g. a request body.
+        return url + self._path.generate_path({k: parse.quote(str(msg[k]), safe="") for k in self._path.variables if k in msg})
 
     def build_call(self, args: Sequence[object], kwargs: Mapping[str, object] = {}) -> Request:
         """
@@ -1163,6 +1170,10 @@ def custom_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, 
     if isinstance(o, execute.util.Unknown):
         return const.UNKNOWN_STRING
 
+    if isinstance(o, references.Reference):
+        # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
+        raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
+
     # handle common python types
     return util.api_boundary_json_encoder(o, tz_aware)
 
@@ -1208,6 +1219,9 @@ class Result(Generic[R]):
     """
     A result of a method call
     """
+
+    code: int
+    """HTTP response code."""
 
     def __init__(
         self,
@@ -1424,13 +1438,9 @@ class PageableResult(Result[list[V]], Generic[V]):
         if not next_link_url:
             return None
 
-        server_url = self._client._get_client_config()
-        url = server_url + next_link_url
-        headers = {"X-Inmanta-tid": self._environment} if self._environment else None
-        request = HTTPRequest(url=url, method="GET", headers=headers)
-        result: Result[list[V]] = self._client._decode_response(
-            await self._client.client.fetch(request), self.method_properties, self._environment
-        )
+        headers = {const.INMANTA_MT_HEADER: self._environment} if self._environment else {}
+        request = Request(url=next_link_url, method="GET", headers=headers, body=None)
+        result: Result[list[V]] = await self._client.execute_request(request, self.method_properties)
 
         return result.pageable()
 

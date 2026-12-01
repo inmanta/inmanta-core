@@ -17,10 +17,10 @@ Contact: code@inmanta.com
 """
 
 import datetime
-import functools
-import hashlib
 import json
 import os
+import pathlib
+import re
 import typing
 import urllib
 import uuid
@@ -32,12 +32,12 @@ from typing import ClassVar, Mapping, Optional, Self, Union, assert_never, cast
 import asyncpg
 import pydantic.schema
 from asyncpg import Record
-from pydantic import ConfigDict, Field, SerializationInfo, computed_field, field_serializer, field_validator
+from pydantic import ConfigDict, Field, SerializationInfo, computed_field, field_serializer, field_validator, model_validator
 
 import inmanta
 import inmanta.ast.export as ast_export
 import pydantic_core.core_schema
-from inmanta import const, data, protocol, resources
+from inmanta import const, data, protocol, references, resources
 from inmanta.deploy.state import Blocked, Compliance, HandlerResult
 from inmanta.stable_api import stable_api
 from inmanta.types import ArgumentTypes
@@ -47,6 +47,7 @@ from inmanta.types import ResourceIdStr as ResourceIdStr  # Keep in place for ba
 from inmanta.types import ResourceType as ResourceType  # Keep in place for backwards compat with <=ISO8
 from inmanta.types import ResourceVersionIdStr as ResourceVersionIdStr  # Keep in place for backwards compat with <=ISO8
 from inmanta.types import SimpleTypes
+from packaging.utils import canonicalize_name
 
 
 class ExtensionStatus(BaseModel):
@@ -211,6 +212,19 @@ class CompileDetails(CompileReport):
     reports: Optional[list[CompileRunReport]] = None
 
 
+def _without_references(value: object) -> object:
+    """The value with every reference replaced by None, also the ones nested in lists and dicts"""
+    match value:
+        case references.Reference():
+            return None
+        case list():
+            return [_without_references(v) for v in value]
+        case dict():
+            return {k: _without_references(v) for k, v in value.items()}
+        case _:
+            return value
+
+
 class AttributeStateChange(BaseModel):
     """
     Changes in the attribute
@@ -223,8 +237,10 @@ class AttributeStateChange(BaseModel):
     @classmethod
     def check_serializable(cls, v: Optional[object]) -> Optional[object]:
         """
-        Verify whether the value is serializable (https://github.com/inmanta/inmanta-core/issues/3470)
+        Verify whether the value is serializable (https://github.com/inmanta/inmanta-core/issues/3470). A reference, e.g. a
+        lazy reference the handler didn't resolve, is reported as None.
         """
+        v = _without_references(v)
         try:
             protocol.common.json_encode(v)
         except TypeError:
@@ -802,13 +818,34 @@ class PromoteTriggerMethod(StrEnum):
     no_push = "no_push"
 
 
-class DryRun(BaseModel):
+class DryRunIdentity(BaseModel):
+    """
+    :param id: The id of the dryrun.
+    :param model: The version of the configuration model the dryrun runs on.
+    """
+
     id: uuid.UUID
-    environment: uuid.UUID
     model: int
+
+
+class DryRun(DryRunIdentity):
+    """
+    :param environment: The environment the dryrun belongs to.
+    :param date: The date the dryrun was requested.
+    :param total: The number of resources in the dryrun.
+    :param todo: The number of resources left to do.
+    :param resource_filter: The resource filter the dryrun was triggered with, as sent to `POST /api/v2/dryrun_filtered`.
+        None when the dryrun was triggered without a filter.
+    :param context: The context the caller attached to the dryrun, as sent to `POST /api/v2/dryrun_filtered`.
+        None when the dryrun was triggered without one.
+    """
+
+    environment: uuid.UUID
     date: Optional[datetime.datetime] = None
     total: int = 0
     todo: int = 0
+    resource_filter: Optional[dict[str, object]] = None
+    context: Optional[dict[str, object]] = None
 
 
 class DryRunReport(BaseModel):
@@ -842,15 +879,6 @@ class Notification(BaseModel):
     compile_id: uuid.UUID | None = None
     read: bool
     cleared: bool
-
-
-class Source(BaseModel):
-    """Model for source code"""
-
-    hash: str
-    is_byte_code: bool
-    module_name: str
-    requirements: list[str]
 
 
 class EnvironmentMetricsResult(BaseModel):
@@ -1186,84 +1214,95 @@ class DataBaseReport(BaseModel):
         )
 
 
-@functools.total_ordering
-class ModuleSourceMetadata(BaseModel):
+class ModuleFileMetadata(BaseModel):
     """
-    This class holds metadata for a given python module. i.e. it doesn't contain
-    the source itself.
+    Metadata of a file of an inmanta module, without its content: a python file or a packaging file (setup.cfg,
+    pyproject.toml).
 
-    :param name: the fully qualified name of the python module. e.g. inmanta_plugins.model.x
-    :param hash_value: hash of the underlying content
-    :param is_byte_code: is this content python byte code or python source
-
+    :param path: the path of the file in its module's python package tree, in posix form, e.g. inmanta_plugins/mod/x.py
+        or setup.cfg.
+    :param hash_value: hash of the content of the file
     """
 
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
-    name: str
+    path: str
     hash_value: str
-    is_byte_code: bool
 
-    def __lt__(self, other: object) -> bool | None:
-        if not isinstance(other, ModuleSourceMetadata):
-            return NotImplemented
-        return (self.name, self.hash_value, self.is_byte_code) < (other.name, other.hash_value, other.is_byte_code)
+    def sort_key(self) -> tuple[str, str]:
+        """Stable ordering key covering the full identity of this metadata."""
+        return (self.path, self.hash_value)
 
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, ModuleSourceMetadata):
-            return False
-        return (self.name, self.hash_value, self.is_byte_code) == (other.name, other.hash_value, other.is_byte_code)
+    def is_python_source(self) -> bool:
+        """Whether this file is a python file, i.e. one that defines a python module."""
+        return pathlib.PurePosixPath(self.path).suffix in (".py", ".pyc")
+
+
+class ModuleSourceMetadata(ModuleFileMetadata):
+    """
+    Metadata of a python file of an inmanta module, without its content.
+
+    :param path: the path of the file in its module's python package tree, in posix form. It determines the python
+        module the file defines:
+          - inmanta_plugins/mod/x.py defines the module inmanta_plugins.mod.x;
+          - inmanta_plugins/mod/x/__init__.py defines the package inmanta_plugins.mod.x;
+          - a .pyc file holds byte code.
+    :param hash_value: hash of the content of the file
+    """
+
+    @property
+    def name(self) -> str:
+        """
+        The fully qualified name of the python module this file defines, e.g. inmanta_plugins.mod.x.
+
+        It is the path without its extension and without a trailing __init__ (which defines the package of its
+        directory), with `/` replaced by `.`. Two files can have the same name: inmanta_plugins/mod/x.py and
+        inmanta_plugins/mod/x/__init__.py both define inmanta_plugins.mod.x. Only the path identifies a file.
+
+        The agent only uses it for the code it installs on disk rather than in its venv (see the
+        legacy_on_disk_module_sources of ExecutorBlueprint), to lay that code out and to import it. A module it installs in
+        its venv is rebuilt from the paths of its files instead. It can be dropped together with that compatibility layer
+        in iso11 (#10592).
+        """
+        parts: tuple[str, ...] = pathlib.PurePosixPath(self.path).with_suffix("").parts
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        return ".".join(parts)
+
+    @property
+    def is_byte_code(self) -> bool:
+        """Whether this file holds python byte code rather than python source."""
+        return self.path.endswith(".pyc")
 
     def get_inmanta_module_name(self) -> str:
         return self.name.split(".")[1]
 
 
-@functools.total_ordering
 class ModuleSource(BaseModel):
     """
-    This class represents a python module (file metadata + the source itself)
-    :param source: the content of the file
+    This class represents a python module (file metadata + the source itself).
+
+    :param metadata: metadata describing the python module (path, content hash).
+    :param source: the content of the file.
     """
 
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
     metadata: ModuleSourceMetadata
     source: bytes
 
-    @classmethod
-    def from_path(cls, absolute_path: str, name: str) -> "ModuleSource":
-        """Get the content of the file"""
-        with open(absolute_path, "rb") as fd:
-            _content = fd.read()
-
-        sha1sum = hashlib.new("sha1")
-        sha1sum.update(_content)
-        _hash = sha1sum.hexdigest()
-
-        return ModuleSource(
-            metadata=ModuleSourceMetadata(
-                name=name,
-                is_byte_code=absolute_path.endswith(".pyc"),
-                hash_value=_hash,
-            ),
-            source=_content,
-        )
-
-    def __lt__(self, other: object) -> bool | None:
-        if not isinstance(other, ModuleSource):
-            return NotImplemented
-        return self.metadata < other.metadata
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, ModuleSource):
-            return False
-        return self.metadata == other.metadata
-
     def get_inmanta_module_name(self) -> str:
         return self.metadata.get_inmanta_module_name()
+
+    def get_fq_module_name(self) -> str:
+        return self.metadata.name
 
 
 type InmantaModuleName = str
 type InmantaModuleVersion = str
 type AgentName = str
+type LoadOnAgents = set[AgentName]
+
+# A valid extra name, as defined for distribution names by PEP 508
+VALID_EXTRA_NAME: re.Pattern[str] = re.compile(r"[A-Z0-9]|[A-Z0-9][A-Z0-9._-]*[A-Z0-9]", re.IGNORECASE | re.ASCII)
 
 
 class InmantaModule(BaseModel):
@@ -1271,16 +1310,57 @@ class InmantaModule(BaseModel):
     This class represents an Inmanta module during code upload.
 
     :param name: Name of this inmanta module. e.g. std
-    :param version: Version of this inmanta module. This hash is computed using the hashes of
-        the python files in this module as well as the python requirements of this module.
-    :param files_in_module: The list of python files composing this inmanta module.
-    :param requirements: The list of python requirements this inmanta module requires.
-    :param for_agents: The list of agent names that require to install this inmanta module to
-        deploy resources.
+    :param version: Version of this inmanta module. For editable install modules, this is a hash that is
+        computed using the paths and hashes of the files in this module, its packaging files included.
+        For packaged install modules, this is the plain pep 440 version to install e.g. "1.0.5".
+    :param files_in_module: The files of this inmanta module, if it is installed in editable mode in the compiler venv:
+        its python files and its packaging files (setup.cfg and pyproject.toml). The agent needs them to rebuild the
+        module as a python package. None if the module is installed as a package: the agent then installs it with pip
+        and finds its files in its venv.
+    :param load_module_on_agents: List of agents on which we will attempt to load this inmanta module. The agents on which
+        the module is installed are derived from this list by the server: an editable install module is installed on every
+        agent of the model version, because it can only reach an agent through its transported source, while a package
+        install module is only installed on the agents that load it. Every agent pins a package install module to its
+        version, also when no agent loads it, because pip may install it as a dependency of another module.
+    :param editable_install: Whether this inmanta module was installed in editable mode in the compiler venv.
+    :param extras: The extras that the project selects for this inmanta module, e.g. `feature` in
+        `inmanta-module-mymod[feature]`. The agents install them along with the module. They belong to the model version,
+        not to the module version: two model versions may use the same module version with different extras. Only valid
+        extra names are accepted, because the agents put them in a pip requirement. Normalized and sorted.
     """
 
     name: InmantaModuleName
     version: InmantaModuleVersion
-    files_in_module: list[ModuleSourceMetadata]
-    requirements: list[str]
-    for_agents: list[AgentName]
+    files_in_module: list[ModuleFileMetadata] | None
+    load_module_on_agents: list[AgentName]
+    editable_install: bool
+    extras: list[str] = []
+
+    @field_validator("extras")
+    @classmethod
+    def normalize_extras(cls, extras: list[str]) -> list[str]:
+        invalid: list[str] = [extra for extra in extras if not VALID_EXTRA_NAME.fullmatch(extra)]
+        if invalid:
+            raise ValueError(f"Invalid extra name(s): {', '.join(repr(extra) for extra in invalid)}")
+        return sorted({canonicalize_name(extra) for extra in extras})
+
+    @model_validator(mode="after")
+    def files_match_install_mode(self) -> Self:
+        """
+        Check that this module carries the files its install mode needs: an editable module carries its files, its
+        setup.cfg and pyproject.toml included, and a package module carries none. An export that the agent can't install
+        is then rejected when it is registered, instead of failing on every agent.
+        """
+        if self.editable_install:
+            packaging_files: set[str] = {const.SETUP_CFG_FILE, const.PYPROJECT_TOML_FILE}
+            if self.files_in_module is None or not packaging_files <= {file.path for file in self.files_in_module}:
+                raise ValueError(
+                    f"The editable installed inmanta module {self.name} has to carry its files, its {const.SETUP_CFG_FILE}"
+                    f" and {const.PYPROJECT_TOML_FILE} included: the agent rebuilds it from them."
+                )
+        elif self.files_in_module is not None:
+            raise ValueError(
+                f"The package installed inmanta module {self.name} can not carry files: the agent installs it from the"
+                " package index."
+            )
+        return self

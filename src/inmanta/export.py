@@ -18,6 +18,7 @@ Contact: code@inmanta.com
 
 import argparse
 import base64
+import collections
 import itertools
 import logging
 import time
@@ -33,6 +34,7 @@ from inmanta import const, protocol, references
 from inmanta.agent.handler import Commander
 from inmanta.ast import CompilerException, Namespace, UnknownException
 from inmanta.ast.entity import Entity
+from inmanta.compiler import relaxed_gc_thresholds
 from inmanta.config import Option, is_list, is_uuid_opt
 from inmanta.data import model
 from inmanta.execute import proxy
@@ -62,21 +64,17 @@ ResourceDict = dict[Id, Resource]
 ProxiedType = dict[str, Sequence[Union[str, tuple, int, float, bool, "DynamicProxy"]]]
 
 
-class DependencyCycleException(Exception):
-    def __init__(self, start: Resource) -> None:
-        super().__init__()
-        self.start = start
-        self.cycle = [start]
-        self.running = True
+class ExportFailedException(Exception):
+    """
+    Raised when the server rejects the resources exported by the exporter.
+    """
 
-    def add_to_cycle(self, node: Resource) -> None:
-        if node == self.start:
-            self.running = False
-        elif self.running:
-            self.cycle.append(node)
-
-    def __str__(self) -> str:
-        return "Cycle in dependencies: %s" % self.cycle
+    def __init__(self, server_message: str) -> None:
+        """
+        :param server_message: The error message returned by the server.
+        """
+        self.server_message = server_message
+        super().__init__(f"Failed to commit resource updates ({server_message})")
 
 
 def upload_code(conn: protocol.SyncClient, code_manager: "inmanta.loader.CodeManager") -> None:
@@ -166,6 +164,7 @@ class Exporter:
         resource_types = resource.get_entity_resources()
         resource_mapping: dict[Instance, Resource] = {}
         ignored_set = set()
+        ignored_by_request: collections.Counter[str] = collections.Counter()
 
         for resource_type in resource_types:
             if resource_type not in types:
@@ -193,11 +192,17 @@ class Exporter:
 
                     except IgnoreResourceException:
                         ignored_set.add(instance)
-                        LOGGER.info(
+                        ignored_by_request[resource_type] += 1
+                        # Large models ignore tens of thousands of resources, so these are only logged at trace level
+                        LOGGER.log(
+                            const.LOG_LEVEL_TRACE,
                             "Ignoring resource of type %s because it requested to ignore it. (location: %s)",
                             resource_type,
                             instance.location,
                         )
+
+        for resource_type, count in ignored_by_request.items():
+            LOGGER.info("Ignored %d resources of type %s because they requested to be ignored", count, resource_type)
 
         self._load_resource_sets(types, resource_mapping)
         Resource.convert_requires(resource_mapping, ignored_set)
@@ -308,44 +313,22 @@ class Exporter:
             res.requires = {cleanup(r) for r in res.requires}
             res.resource_requires = {self._resources[r] for r in res.requires}
 
-    def _validate_graph(self) -> None:
+    def _dump_dependency_graph(self) -> None:
         """
-        Validate the graph and if requested by the user, dump it
+        Dump the dependency graph to the dependencies.dot file, if requested by the user.
         """
-        done: set[Resource] = set()
-
-        def find_cycle(current: Resource, working: set[Resource]) -> None:
-            if current in done:
-                return
-            if current in working:
-                raise DependencyCycleException(current)
-            working.add(current)
-            for dep in current.resource_requires:
-                try:
-                    find_cycle(dep, working)
-                except DependencyCycleException as e:
-                    e.add_to_cycle(current)
-                    raise e
-            done.add(current)
-            working.remove(current)
-
+        dot = "digraph G {\n"
         for res in self._resources.values():
-            if res not in done:
-                find_cycle(res, set())
+            res_id = res.id.resource_version_str()
+            dot += '\t"%s";\n' % res_id
 
-        if self.options and self.options.depgraph:
-            dot = "digraph G {\n"
-            for res in self._resources.values():
-                res_id = res.id.resource_version_str()
-                dot += '\t"%s";\n' % res_id
+            for req in res.resource_requires:
+                dot += f'\t"{res_id}" -> "{req}";\n'
 
-                for req in res.resource_requires:
-                    dot += f'\t"{res_id}" -> "{req}";\n'
+        dot += "}\n"
 
-            dot += "}\n"
-
-            with open("dependencies.dot", "wb+") as fd:
-                fd.write(dot.encode())
+        with open("dependencies.dot", "wb+") as fd:
+            fd.write(dot.encode())
 
     def get_version(self, no_commit: bool = False, partial_compile: bool = False) -> int:
         if no_commit or partial_compile:
@@ -360,6 +343,8 @@ class Exporter:
                 raise Exception(f"Unable to reserve version number from server (msg: {result.result})")
             return result.result["data"]
 
+    # Resource generation walks the same large, live object graph as the compile
+    @relaxed_gc_thresholds()
     def run(
         self,
         types: Optional[dict[str, Entity]],
@@ -415,8 +400,8 @@ class Exporter:
             else:
                 self._run_export_plugins_specified_in_config_file()
 
-        # validate the dependency graph
-        self._validate_graph()
+        if self.options and self.options.depgraph:
+            self._dump_dependency_graph()
 
         resources = self.resources_to_list()
 
@@ -489,7 +474,6 @@ class Exporter:
             self._resource_state[resource.id.resource_str()] = const.ResourceState.available
 
         resource.is_undefined = is_undefined
-
         self._resources[resource.id] = resource
 
     def resources_to_list(self) -> list[dict[str, Any]]:
@@ -511,23 +495,27 @@ class Exporter:
 
         LOGGER.info("Sending resources and handler source to server")
 
-        types = set()
+        resource_types = set()
 
         # Load both resource definition and handlers
-        for type_name, resource_definition in resource.get_resources():
-            code_manager.register_code(type_name, resource_definition)
-            types.add(type_name)
+        for resource_type, resource_definition in resource.get_resources():
+            code_manager.register_code(resource_type, resource_definition)
+            resource_types.add(resource_type)
 
-        for type_name, handler_definition in Commander.get_providers():
-            code_manager.register_code(type_name, handler_definition)
-            types.add(type_name)
+        for resource_type, handler_definition in Commander.get_providers():
+            code_manager.register_code(resource_type, handler_definition)
+            resource_types.add(resource_type)
 
         # Register all reference and mutator code to all resources. This is very coarse grained and can be optimized once
         # usage patterns have been established.
-        for resource_type in types:
-            for type_name, obj in itertools.chain(references.reference.get_references(), references.mutator.get_mutators()):
+        for resource_type in resource_types:
+            for type_name, reference_or_mutator_definition in itertools.chain(
+                references.reference.get_references(), references.mutator.get_mutators()
+            ):
                 if not type_name.startswith("core::"):
-                    code_manager.register_code(resource_type, obj)
+                    code_manager.register_code(resource_type, reference_or_mutator_definition)
+
+        code_manager.register_modules()
 
         upload_code(self.client, code_manager)
 
@@ -557,8 +545,7 @@ class Exporter:
         if version is None and not partial_compile:
             raise Exception("Full export requires version to be set")
 
-        code_manager = inmanta.loader.CodeManager()
-        code_manager.build_agent_map(self._resources)
+        code_manager = inmanta.loader.CodeManager(resources=self._resources.keys())
 
         self.register_code(code_manager)
 
@@ -647,7 +634,7 @@ class Exporter:
 
         if result.code != 200:
             LOGGER.error("Failed to commit resource updates (%s)", result.result["message"])
-            raise Exception("Failed to commit resource updates (%s)" % result.result["message"])
+            raise ExportFailedException(result.result["message"])
 
         if version == 0:
             assert result.result is not None

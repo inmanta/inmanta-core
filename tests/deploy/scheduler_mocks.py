@@ -30,9 +30,9 @@ from asyncpg import Connection
 
 from inmanta import const
 from inmanta.agent import Agent, executor
-from inmanta.agent.executor import DeployReport, DryrunReport, GetFactReport, ModuleInstallSpec, ResourceDetails
+from inmanta.agent.executor import DeployReport, DryrunReport, GetFactReport, InmantaModuleInstallSpec, ResourceDetails
 from inmanta.const import Change
-from inmanta.data.model import AttributeStateChange
+from inmanta.data.model import AttributeStateChange, ResourceDiffStatus
 from inmanta.deploy import state
 from inmanta.deploy.persistence import StateUpdateManager
 from inmanta.deploy.scheduler import ModelVersion, ResourceScheduler
@@ -189,7 +189,9 @@ class DummyManager(executor.ExecutorManager[executor.Executor]):
         self.executors[agent_name] = executor
         return executor
 
-    async def get_executor(self, agent_name: str, agent_uri: str, code: typing.Collection[ModuleInstallSpec]) -> DummyExecutor:
+    async def get_executor(
+        self, agent_name: str, agent_uri: str, code: typing.Collection[InmantaModuleInstallSpec]
+    ) -> DummyExecutor:
         if not code:
             raise ValueError(f"{self.__class__.__name__}.get_executor() expects at least one resource install specification")
         if agent_name not in self.executors:
@@ -257,6 +259,8 @@ class DummyStateManager(StateUpdateManager):
         self.state: dict[ResourceIdStr, const.ResourceState] = {}
         # latest deploy result for each resource
         self.deploys: dict[ResourceIdStr, DeployReport] = {}
+        # diff status of the resources that were not dry-run, one entry per write
+        self.dryrun_updates_skipped_resources: list[Mapping[ResourceIdStr, ResourceDiffStatus]] = []
 
     async def send_in_progress(self, action_id: UUID, resource_id: Id) -> None:
         self.state[resource_id.resource_str()] = const.ResourceState.deploying
@@ -290,6 +294,11 @@ class DummyStateManager(StateUpdateManager):
 
     async def dryrun_update(self, env: UUID, dryrun_result: DryrunReport) -> None:
         self.state[Id.parse_id(dryrun_result.rvid).resource_str()] = const.ResourceState.dry
+
+    async def dryrun_update_skipped_resources(
+        self, dry_run_id: UUID, diff_status_by_resource: Mapping[ResourceIdStr, ResourceDiffStatus]
+    ) -> None:
+        self.dryrun_updates_skipped_resources.append(diff_status_by_resource)
 
     async def update_resource_intent(
         self,

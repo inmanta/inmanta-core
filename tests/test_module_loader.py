@@ -36,6 +36,7 @@ from inmanta.env import ConflictingRequirements, LocalPackagePath, PackageNotFou
 from inmanta.module import (
     DummyProject,
     InmantaModuleRequirement,
+    ModuleGeneration,
     ModuleLoadingException,
     ModuleNotFoundException,
     ModuleV1,
@@ -593,9 +594,10 @@ def test_project_requirements_dont_overwrite_core_requirements_index(
     tmpdir: py.path.local,
 ) -> None:
     """
-    A module from index has a requirement that is also a requirement of core
-    but with another version. The requirements of core should not be
-    overwritten. The module gets installed from index.
+    Verify that installing a module from a package index never overrides the requirements of inmanta-core.
+
+    The module requires a version of Jinja2 that is incompatible with the Jinja2 requirement of inmanta-core. The install
+    must fail with a ConflictingRequirements error and leave the installed Jinja2 untouched.
     """
     if "inmanta-core" in env.process_env.get_installed_packages(only_editable=True):
         pytest.skip(
@@ -620,7 +622,6 @@ def test_project_requirements_dont_overwrite_core_requirements_index(
         "",
         install_project=False,
         index_url=index.url,
-        extra_index_url=["https://pypi.org/simple"],
         python_requires=[InmantaModuleRequirement.parse(module_name).get_python_package_requirement()],
         autostd=False,
     )
@@ -722,6 +723,7 @@ def test_module_install_extra_on_project_level_v2_dep(
     Verify that module installation works correctly when a project has a V2 module dependency with an extra.
     """
     index: PipIndex = PipIndex(artifact_dir=str(tmpdir.join(".index")))
+    create_python_package("lorem", Version("1.0.0"), str(tmpdir.join("lorem")), publish_index=index)
 
     # create module with optional dependency
     module_from_template(
@@ -744,7 +746,7 @@ def test_module_install_extra_on_project_level_v2_dep(
         "import mymod",
         install_project=True,
         index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
+        extra_index_url=[local_module_package_index],
         python_requires=[package_with_extra],
         autostd=False,
     )
@@ -773,6 +775,7 @@ def test_module_install_extra_on_dep_of_v2_module(
            [--> <extra>]
     """
     index: PipIndex = PipIndex(artifact_dir=str(tmpdir.join(".index")))
+    create_python_package("lorem", Version("1.0.0"), str(tmpdir.join("lorem")), publish_index=index)
 
     # create module with optional dependency
     module_from_template(
@@ -800,7 +803,7 @@ def test_module_install_extra_on_dep_of_v2_module(
         "import myv2mod",
         install_project=True,
         index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
+        extra_index_url=[local_module_package_index],
         python_requires=[inmanta.util.parse_requirement(requirement="inmanta-module-myv2mod")],
         autostd=False,
     )
@@ -826,6 +829,7 @@ def test_module_install_extra_on_project_level_v2_dep_update_scenario(
     Verify that module installation works correctly when a project is updated with a V2 module dependency with an extra.
     """
     index: PipIndex = PipIndex(artifact_dir=str(tmpdir.join(".index")))
+    create_python_package("lorem", Version("1.0.0"), str(tmpdir.join("lorem")), publish_index=index)
 
     # create module with optional dependency
     module_from_template(
@@ -856,7 +860,7 @@ def test_module_install_extra_on_project_level_v2_dep_update_scenario(
         "import mymod",
         install_project=True,
         index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
+        extra_index_url=[local_module_package_index],
         python_requires=[package_without_extra],
         autostd=False,
     )
@@ -867,7 +871,7 @@ def test_module_install_extra_on_project_level_v2_dep_update_scenario(
         "import mymod",
         install_project=not do_project_update,
         index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
+        extra_index_url=[local_module_package_index],
         python_requires=[package_with_extra],
         autostd=False,
     )
@@ -899,6 +903,7 @@ def test_module_install_extra_on_dep_of_v2_module_update_scenario(
            [--> <extra>]
     """
     index: PipIndex = PipIndex(artifact_dir=str(tmpdir.join(".index")))
+    create_python_package("lorem", Version("1.0.0"), str(tmpdir.join("lorem")), publish_index=index)
 
     # create module with optional dependency
     module_from_template(
@@ -939,7 +944,7 @@ def test_module_install_extra_on_dep_of_v2_module_update_scenario(
         "import myv2mod",
         install_project=True,
         index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
+        extra_index_url=[local_module_package_index],
         python_requires=[inmanta.util.parse_requirement(requirement="inmanta-module-myv2mod==1.0.0")],
         autostd=False,
     )
@@ -961,7 +966,7 @@ def test_module_install_extra_on_dep_of_v2_module_update_scenario(
         "import myv2mod",
         install_project=not do_project_update,
         index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
+        extra_index_url=[local_module_package_index],
         python_requires=[inmanta.util.parse_requirement(requirement="inmanta-module-myv2mod==2.0.0")],
         autostd=False,
     )
@@ -1023,6 +1028,7 @@ async def test_v2_module_depends_on_third_party_dep_with_extra(
     assert project.virtualenv.are_installed(["pkg", "dep-a", "dep-b", "dep-c"])
 
 
+@pytest.mark.parametrize("module_generation", [ModuleGeneration.V1, ModuleGeneration.V2])
 async def test_loading_source_and_bytecode(
     server,
     environment,
@@ -1030,12 +1036,22 @@ async def test_loading_source_and_bytecode(
     modules_dir: str,
     modules_v2_dir: str,
     tmpdir: py.path.local,
+    local_module_package_index,  # upstream for setuptools for isolated build
+    module_generation: ModuleGeneration,
 ) -> None:
-    """The goal of this test is to verify that the exporter does not load both python and pyc files"""
-    python_code = """
+    """
+    The goal of this test is to verify that the exporter transports both the python and the pyc file of a python module,
+    so the agent rebuilds the same tree and imports the same file as the compiler. Both generations are covered: a V1
+    module keeps its python code in a plugins dir instead of in an inmanta_plugins package, so it walks its files through
+    a code path of its own.
+    """
+    is_v1: bool = module_generation is ModuleGeneration.V1
+    module_name: str = "modulev1" if is_v1 else "modulev2"
+
+    python_code = f"""
 from inmanta.resources import Resource, resource
 
-@resource("modulev1::Test", agent="agent", id_attribute="name")
+@resource("{module_name}::Test", agent="agent", id_attribute="name")
 class Test(Resource):
     fields = ("name", "agent")
     """
@@ -1046,41 +1062,71 @@ class Test(Resource):
         string agent
     end
 
-    implement Test using std::none
+    implementation none for Test:
+    end
+
+    implement Test using none
     """
 
-    module_name: str = "minimalv1module"
-    module_path: str = str(tmpdir.join("modulev1"))
-    v1_module_from_template(
-        os.path.join(modules_dir, module_name),
-        module_path,
-        new_name="modulev1",
-        new_content_init_cf=model_code,
-        new_content_init_py=python_code,
-    )
+    module_path: str = str(tmpdir.join(module_name))
+    plugins_dir: str
 
-    plugins_dir: str = os.path.join(module_path, "plugins")
+    if is_v1:
+        v1_module_from_template(
+            os.path.join(modules_dir, "minimalv1module"),
+            module_path,
+            new_name=module_name,
+            new_content_init_cf=model_code,
+            new_content_init_py=python_code,
+        )
+        plugins_dir = os.path.join(module_path, loader.PLUGIN_DIR)
+    else:
+        module_from_template(
+            os.path.join(modules_v2_dir, "minimalv2module"),
+            module_path,
+            new_name=module_name,
+            new_content_init_cf=model_code,
+            new_content_init_py=python_code,
+        )
+        plugins_dir = os.path.join(module_path, const.PLUGINS_PACKAGE, module_name)
+
     init_py_file: str = os.path.join(plugins_dir, "__init__.py")
     py_compile.compile(file=init_py_file, cfile=init_py_file + "c", doraise=True)
 
-    snippetcompiler.setup_for_snippet(
-        "import modulev1\nmodulev1::Test(name='abc', agent='def')",
-        add_to_module_path=[str(tmpdir)],
-    )
+    # A V1 module is not distributed as a python package and the V2 module is installed in editable mode: in both cases
+    # the exporter transports the source of the module, which is what this test inspects. A package installed module is
+    # installed with pip by the agent and ships no source at all.
+    snippet: str = f"import {module_name}\n{module_name}::Test(name='abc', agent='def')"
+    if is_v1:
+        snippetcompiler.setup_for_snippet(snippet, autostd=False, add_to_module_path=[str(tmpdir)])
+    else:
+        snippetcompiler.setup_for_snippet(
+            snippet,
+            autostd=False,
+            install_v2_modules=[LocalPackagePath(path=module_path, editable=True)],
+            index_url=local_module_package_index,
+        )
     await snippetcompiler.do_export_and_deploy(do_raise=False)
 
-    code_manager = loader.CodeManager()
+    code_manager = loader.CodeManager(resources={})
     for type_name, resource_definition in resources.resource.get_resources():
-        code_manager.register_code(type_name, resource_definition)
+        code_manager.register_code(
+            type_name,
+            resource_definition,
+        )
+    code_manager.register_modules()
 
-    module_code = False
-    for name, inmanta_module_dto in code_manager.get_module_version_info().items():
-        for module_source in inmanta_module_dto.files_in_module:
-            if module_source.name == "inmanta_plugins.modulev1":
-                module_code = True
-                assert module_source.is_byte_code
-
-    assert module_code
+    # The module ships both an __init__.py and an __init__.pyc, and both are exported
+    exported_python_files = [
+        module_file.path
+        for inmanta_module_dto in code_manager.get_module_version_info().values()
+        for module_file in inmanta_module_dto.files_in_module
+        if module_file.is_python_source()
+    ]
+    assert sorted(exported_python_files) == [
+        f"inmanta_plugins/{module_name}/__init__.py",
+        f"inmanta_plugins/{module_name}/__init__.pyc",
+    ]
 
 
 @pytest.mark.skipif(

@@ -88,6 +88,10 @@ def put_partial(
         with previous versions.
 
     :return: The newly stored version number.
+    :raises BadRequest: The requires relationships of the new version, i.e. the latest version merged with this partial
+                        export, contain a cycle.
+    :raises BadRequest: The partial export removes a resource that is required by a resource in a resource set that is not
+                        part of this partial export.
     """
 
 
@@ -517,7 +521,9 @@ def get_scheduler_status(tid: uuid.UUID) -> model.SchedulerStatusReport:
     Inspect the scheduler state from the given environment.
 
     :param tid: The id of the environment in which to inspect the scheduler.
-    :raise NotFound: No scheduler is running. For example because the environment is halted.
+    :raise NotFound: The environment does not exist.
+    :raise Conflict: No scheduler is running because the environment is halted.
+    :raise ServiceUnavailable: The scheduler for this environment could not be reached.
     """
 
 
@@ -1397,7 +1403,14 @@ def set_fact(
 
 @auth(auth_label=const.CoreAuthorizationLabel.DEPLOY, read_only=False, environment_param="tid")
 @typedmethod(
-    path="/deploy_filtered", operation="POST", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2
+    path="/deploy_filtered",
+    operation="POST",
+    arg_options=methods.ENV_OPTS,
+    client_types=[ClientType.api],
+    api_version=2,
+    # The filter body is an arbitrary JSON object, validated against the GraphQL filter input by ResourceFilterArg,
+    # so it can only be annotated as Mapping[str, object] -- which requires opting out of strict typing.
+    strict_typing=False,
 )
 def deploy_filtered(
     tid: uuid.UUID,
@@ -1416,7 +1429,8 @@ def deploy_filtered(
     :param agent_trigger_method: Incremental deploy (only non-compliant matches) or full deploy/repair (all matches).
     :return: The resource ids that matched and were scheduled for deploy.
     :raise BadRequest: The filter sets `modelVersion` or `isOrphan: true` (a deploy acts on the current desired state).
-    :raise NotFound: The scheduler for this environment could not be reached.
+    :raise Conflict: The environment is halted.
+    :raise ServiceUnavailable: The scheduler for this environment could not be reached.
     """
 
 
@@ -1471,6 +1485,40 @@ def get_dryrun_diff(tid: uuid.UUID, version: int, report_id: uuid.UUID) -> model
     :param report_id: The dryrun id to calculate the diff for
     :raise NotFound: This exception is raised when the referenced environment or version is not found
     :return: The dryrun report, with a summary and the list of differences.
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.DRYRUN_WRITE, read_only=False, environment_param="tid")
+@typedmethod(
+    path="/dryrun_filtered",
+    operation="POST",
+    arg_options=methods.ENV_OPTS,
+    client_types=[ClientType.api],
+    api_version=2,
+    # The filter body is an arbitrary JSON object, validated against the GraphQL filter input by ResourceFilterArg,
+    # so it can only be annotated as Mapping[str, object] -- which requires opting out of strict typing.
+    strict_typing=False,
+)
+def dryrun_filtered(
+    tid: uuid.UUID,
+    filter: Optional[ResourceFilterArg] = None,
+    context: Optional[Mapping[str, object]] = None,
+) -> model.DryRunIdentity:
+    """
+    Trigger a dryrun on the resources matching the filter. The filter is the GraphQL `resources` query's `ResourceFilter`
+    (minus `environment`, taken from the tid), so it selects exactly the resources the `resources` view returns.
+    A dryrun runs on a single model version, so the matching resources must all belong to one.
+    Target one resource with a specific enough filter (e.g. resourceType + agent + resourceIdValue).
+
+    :param tid: The id of the environment.
+    :param filter: The resource filter, a JSON object matching the GraphQL `ResourceFilter` (camelCase fields, enum
+        values as their GraphQL names). Omitted selects all resources.
+    :param context: Free-form data the caller attaches to the dryrun, as a JSON object. It is stored with the dryrun
+        and returned as is. Put your data under a key of your own, so that other clients don't misread it.
+    :return: The id of the new dryrun and the model version it runs on.
+    :raise BadRequest: The filter is malformed, or the resources it matches belong to more than one model version.
+    :raise NotFound: No resource matches the filter.
+    :raise Conflict: The environment is halted, or the scheduler for this environment could not be started.
     """
 
 
@@ -1607,6 +1655,7 @@ def get_environment_metrics(
     end_interval: datetime.datetime,
     nb_datapoints: int,
     round_timestamps: bool = False,
+    trim_end_interval_to_current_time: bool = False,
 ) -> model.EnvironmentMetricsResult:
     """
     Obtain metrics about the given environment for the given time interval.
@@ -1617,12 +1666,20 @@ def get_environment_metrics(
     :param end_interval: The end of the time window for which the metrics should be returned.
     :param nb_datapoints: The amount of datapoint that will be returned within the given time interval for each metric.
     :param round_timestamps: If this parameter is set to True, the timestamps in the reply will be rounded to a full hour.
-        All time windows in the reply will have an equal size. To achieve this the start_interval, end_interval and
-        nb_datapoint in the reply may differ from the ones requested.
+        All time windows in the reply will have an equal size, unless trim_end_interval_to_current_time shortens the last
+        one. To achieve this the start_interval, end_interval and nb_datapoint in the reply may differ from the ones
+        requested.
 
-            * The start_interval may be smaller than requested
-            * The end_interval may be larger than requested
+            * The start_interval may be rounded down
+            * The end_interval may be rounded up
             * The nb_datapoints may be larger than requested
+
+    :param trim_end_interval_to_current_time: Can only be set to True together with round_timestamps. If set to True:
+
+            * An end_interval in the future is replaced by the current time before rounding.
+            * If the rounded end_interval is in the future, the last timestamp is set to the current time. The last
+              time window is then shorter than the others, and its orchestrator.compile_rate is divided by its actual
+              length (at least 60 seconds).
 
     :raises BadRequest: start_interval >= end_interval
     :raises BadRequest: nb_datapoints < 0
@@ -1631,6 +1688,8 @@ def get_environment_metrics(
                         separated from each other.
     :raises BadRequest: The round_timestamps parameter is set to True and the amount of hours between
                         start_interval and end_interval is less than the requested number of datapoints.
+    :raises BadRequest: The trim_end_interval_to_current_time parameter is set to True and the round_timestamps
+                        parameter is not.
     """
 
 

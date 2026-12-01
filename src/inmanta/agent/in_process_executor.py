@@ -30,13 +30,13 @@ import inmanta.protocol
 import inmanta.util
 from inmanta import const, data, env, tracing
 from inmanta.agent import executor, handler
-from inmanta.agent.executor import DeployReport, DryrunReport, FailedInmantaModules, GetFactReport, ResourceDetails
+from inmanta.agent.executor import DeployReport, DryrunReport, GetFactReport, ResourceDetails
 from inmanta.agent.handler import HandlerAPI, SkipResource, SkipResourceForDependencies
 from inmanta.const import NAME_RESOURCE_ACTION_LOGGER, ParameterSource
 from inmanta.data.model import AttributeStateChange
 from inmanta.references import MutatorMissingError, ReferenceMissingError
 from inmanta.resources import Resource
-from inmanta.types import ResourceIdStr, ResourceVersionIdStr
+from inmanta.types import FailedInmantaModules, ResourceIdStr, ResourceVersionIdStr
 from inmanta.util import NamedLock, join_threadpools
 
 
@@ -272,7 +272,7 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
             ctx.debug("Sending facts to the server")
             set_fact_response = await self.client.set_parameters(tid=self.environment, parameters=ctx.facts)
             if set_fact_response.code != 200:
-                ctx.error("Failed to send facts to the server %s", set_fact_response.result)
+                ctx.error("Failed to send facts to the server: %(result)s", result=set_fact_response.result)
 
         return DeployReport.from_ctx(resource_details.rvid, ctx)
 
@@ -526,6 +526,10 @@ class InProcessExecutorManager(executor.ExecutorManager[InProcessExecutor]):
     It is no longer used outside of testing.
 
     It spawns an InProcessExecutor and makes sure all code is installed and loadable locally.
+
+    Code reloading is not supported: all agents share this process, and when a new version of a module comes in, its
+    transported source is written to disk, but a python module this process already imported keeps the code it was
+    first imported with.
     """
 
     def __init__(
@@ -592,7 +596,7 @@ class InProcessExecutorManager(executor.ExecutorManager[InProcessExecutor]):
         await asyncio.gather(*(child.join() for child in self.executors.values()))
 
     async def get_executor(
-        self, agent_name: str, agent_uri: str, code: typing.Collection[executor.ModuleInstallSpec]
+        self, agent_name: str, agent_uri: str, code: typing.Collection[executor.InmantaModuleInstallSpec]
     ) -> InProcessExecutor:
         """
         Retrieves an Executor for a given agent with the relevant handler code loaded in its venv.
@@ -600,7 +604,7 @@ class InProcessExecutorManager(executor.ExecutorManager[InProcessExecutor]):
 
         :param agent_name: The name of the agent for which an Executor is being retrieved or created.
         :param agent_uri: The name of the host on which the agent is running.
-        :param code: Collection of ModuleInstallSpec defining the configuration for the Executor i.e.
+        :param code: Collection of InmantaModuleInstallSpec defining the configuration for the Executor i.e.
             all necessary information to install the relevant handler code in its venv. Must have
             at least one element.
         :return: An Executor instance
@@ -624,7 +628,7 @@ class InProcessExecutorManager(executor.ExecutorManager[InProcessExecutor]):
 
         return out
 
-    async def ensure_code(self, code: typing.Collection[executor.ModuleInstallSpec]) -> FailedInmantaModules:
+    async def ensure_code(self, code: typing.Collection[executor.InmantaModuleInstallSpec]) -> FailedInmantaModules:
         """Ensure that the code for the given environment and version is loaded"""
 
         failed_to_load: FailedInmantaModules = defaultdict(dict)
@@ -676,6 +680,19 @@ class InProcessExecutorManager(executor.ExecutorManager[InProcessExecutor]):
         return failed_to_load
 
     async def _install(self, blueprint: executor.ExecutorBlueprint) -> None:
+        """
+        Install the code of a single inmanta module in this process.
+
+        This manager runs in the process of the test suite that created it, so it installs code more simply than a
+        forking executor does:
+          - the pip requirements of the blueprint are installed in the venv this manager activates in its process, but
+            nothing is imported here.
+          - the python files of a module of an iso<10 export are written to disk, where the PluginModuleFinder picks
+            them up.
+          - an editable module is not installed at all: the test process has already imported it from its source tree,
+            because the compiler runs in it.
+        This manager does not reload code (see the class docstring).
+        """
         if self._env is None or self._loader is None:
             raise Exception("Unable to load code when agent is started with code loading disabled.")
 
@@ -687,4 +704,4 @@ class InProcessExecutorManager(executor.ExecutorManager[InProcessExecutor]):
                 inmanta.util.parse_requirements(blueprint.requirements),
                 blueprint.pip_config,
             )
-            await loop.run_in_executor(self.thread_pool, self._loader.deploy_version, blueprint.sources)
+            await loop.run_in_executor(self.thread_pool, self._loader.deploy_version, blueprint.legacy_on_disk_module_sources)
