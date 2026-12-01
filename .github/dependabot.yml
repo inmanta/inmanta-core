@@ -36,8 +36,17 @@ updates:
       versions: [">=0.0.1"]
     - dependency-name: "pydantic"
       update-types: ["version-update:semver-major"]
-    - dependency-name: "execnet"
+    # botocore (used by the aws module) requires python-dateutil<3.0.0: https://github.com/boto/botocore/issues/3844
+    - dependency-name: "python-dateutil"
       update-types: ["version-update:semver-major"]
+- target-branch: master
+  package-ecosystem: docker
+  # Dockerfile is never built, it only pins the OPA version (inmanta.OPA_VERSION)
+  directory: "/src/inmanta/protocol/auth"
+  schedule:
+    interval: daily
+  cooldown:
+    default-days: 1
 - target-branch: iso9
   package-ecosystem: pip
   directory: "/"
@@ -74,5 +83,14 @@ updates:
       versions: [">=0.0.1"]
     - dependency-name: "pydantic"
       update-types: ["version-update:semver-major"]
-    - dependency-name: "execnet"
+    # botocore (used by the aws module) requires python-dateutil<3.0.0: https://github.com/boto/botocore/issues/3844
+    - dependency-name: "python-dateutil"
       update-types: ["version-update:semver-major"]
+- target-branch: iso9
+  package-ecosystem: docker
+  # Dockerfile is never built, it only pins the OPA version (inmanta.OPA_VERSION)
+  directory: "/src/inmanta/protocol/auth"
+  schedule:
+    interval: daily
+  cooldown:
+    default-days: 1

@@ -16,15 +16,14 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
-import asyncio
 import logging
 import uuid
 from typing import TYPE_CHECKING, Mapping, Optional, Sequence, cast
 
 import inmanta.graphql.exceptions
 from inmanta import const, data
-from inmanta.dto.diff import ResourceDiff, ResourceDiffStatus
-from inmanta.dto.dryrun import DryRun, DryRunReport
+from inmanta.dto.diff import ResourceDiff
+from inmanta.dto.dryrun import DryRun, DryRunIdentity, DryRunReport
 from inmanta.protocol import handle, methods, methods_v2
 from inmanta.protocol.exceptions import BadRequest, Conflict, NotFound
 from inmanta.resources import Id
@@ -39,7 +38,7 @@ from inmanta.server import (
     protocol,
 )
 from inmanta.server.agentmanager import AgentManager, AutostartedAgentManager
-from inmanta.types import Apireturn, JsonType, ResourceIdStr, ResourceVersionIdStr
+from inmanta.types import Apireturn, ResourceIdStr, ResourceVersionIdStr
 
 LOGGER = logging.getLogger(__name__)
 
@@ -56,7 +55,6 @@ class DyrunService(protocol.ServerSlice):
 
     def __init__(self) -> None:
         super().__init__(SLICE_DRYRUN)
-        self.dryrun_lock = asyncio.Lock()
 
     def get_dependencies(self) -> list[str]:
         return [SLICE_DATABASE, SLICE_AGENT_MANAGER, SLICE_AUTOSTARTED_AGENT_MANAGER, SLICE_GRAPHQL]
@@ -77,11 +75,23 @@ class DyrunService(protocol.ServerSlice):
         except NotFound:
             return 404, {"message": "The request version does not exist."}
 
-        return 200, {"dryrun": dryrun}
+        # The dryrun was just created, so all of its resources are still to do
+        return 200, {"dryrun": {**dryrun.to_dict(), "todo": dryrun.total, "resources": {}}}
 
     async def create_dryrun(
-        self, env: data.Environment, version_id: int, resources: Sequence[ResourceIdStr] | None = None
+        self,
+        env: data.Environment,
+        version_id: int,
+        resources: Sequence[ResourceIdStr] | None = None,
+        resource_filter: Mapping[str, object] | None = None,
+        context: Mapping[str, object] | None = None,
     ) -> data.DryRun:
+        """
+        Create a dryrun for the given model version and start it.
+
+        :param resources: The ids of the resources to dry-run, or None for all resources of the version. They must all exist
+            in the version: the scheduler ignores an id it doesn't find, so the dryrun would never finish.
+        """
         if env.halted:
             raise Conflict(f"The environment {env.name} ({env.id}) is halted")
 
@@ -92,15 +102,18 @@ class DyrunService(protocol.ServerSlice):
         # fetch the resources of this cm that are part of the dryrun
         if resources is None:
             rvs = await data.Resource.get_resources_for_version(environment=env.id, version=version_id)
+            in_scope = {res.resource_id for res in rvs}
         else:
-            rvs = await data.Resource.get_resources(
-                environment=env.id,
-                resource_version_ids=[ResourceVersionIdStr(f"{rid},v={version_id}") for rid in resources],
-            )
-        in_scope = {res.resource_id for res in rvs}
+            in_scope = set(resources)
 
         # Create a dryrun document
-        dryrun = await data.DryRun.create(environment=env.id, model=version_id, todo=len(rvs), total=len(rvs))
+        dryrun = await data.DryRun.create(
+            environment=env.id,
+            model=version_id,
+            total=len(in_scope),
+            resource_filter=resource_filter,
+            context=context,
+        )
 
         await self.autostarted_agent_manager._ensure_scheduler(env.id)
 
@@ -118,67 +131,7 @@ class DyrunService(protocol.ServerSlice):
         else:
             raise Conflict("Could not start the scheduler")
 
-        paused_agents = {agent.name for agent in await data.Agent.get_list(environment=env.id, paused=True)}
-
-        # Mark the resources in an undeployable state as done
-        async with self.dryrun_lock:
-            undeployable_ids = [rid for rid in model.get_undeployable() if rid in in_scope]
-            undeployable_version_ids = [ResourceVersionIdStr(rid + ",v=%s" % version_id) for rid in undeployable_ids]
-            undeployable = await data.Resource.get_resources(environment=env.id, resource_version_ids=undeployable_version_ids)
-            await self._save_resources_without_changes_to_dryrun(
-                dryrun_id=dryrun.id, resources=undeployable, version=version_id, diff_status=ResourceDiffStatus.undefined
-            )
-
-            skip_undeployable_ids = [rid for rid in model.get_skipped_for_undeployable() if rid in in_scope]
-            skip_undeployable_version_ids = [ResourceVersionIdStr(rid + ",v=%s" % version_id) for rid in skip_undeployable_ids]
-            skipundeployable = await data.Resource.get_resources(
-                environment=env.id, resource_version_ids=skip_undeployable_version_ids
-            )
-            await self._save_resources_without_changes_to_dryrun(
-                dryrun_id=dryrun.id,
-                resources=skipundeployable,
-                version=version_id,
-                diff_status=ResourceDiffStatus.skipped_for_undefined,
-            )
-
-            resources_with_agents_down = [
-                res
-                for res in rvs
-                if res.resource_id not in undeployable_ids
-                and res.resource_id not in skip_undeployable_ids
-                and res.agent in paused_agents
-            ]
-            await self._save_resources_without_changes_to_dryrun(
-                dryrun_id=dryrun.id,
-                resources=resources_with_agents_down,
-                version=version_id,
-                diff_status=ResourceDiffStatus.agent_down,
-            )
-
         return dryrun
-
-    async def _save_resources_without_changes_to_dryrun(
-        self,
-        dryrun_id: uuid.UUID,
-        resources: list[data.Resource],
-        version: int,
-        diff_status: Optional[ResourceDiffStatus] = None,
-    ) -> None:
-        for res in resources:
-            parsed_id = Id.parse_id(res.resource_id)
-            parsed_id.set_version(version)
-            payload = {
-                "changes": {},
-                "id_fields": {
-                    "entity_type": res.resource_type,
-                    "agent_name": res.agent,
-                    "attribute": parsed_id.attribute,
-                    "attribute_value": parsed_id.attribute_value,
-                },
-                "id": parsed_id.resource_version_str(),
-            }
-            payload = {**payload, "diff_status": diff_status} if diff_status else payload
-            await data.DryRun.update_resource(dryrun_id, parsed_id.resource_version_str(), payload)
 
     @handle(methods_v2.dryrun_trigger, env="tid")
     async def dryrun_trigger(self, env: data.Environment, version: int) -> uuid.UUID:
@@ -187,18 +140,12 @@ class DyrunService(protocol.ServerSlice):
 
     @handle(methods.dryrun_list, env="tid")
     async def dryrun_list(self, env: data.Environment, version: Optional[int] = None) -> Apireturn:
-        query_args: dict[str, object] = {}
-        query_args["environment"] = env.id
         if version is not None:
             model = await data.ConfigurationModel.get_version(environment=env.id, version=version)
             if model is None:
                 raise NotFound("The request version does not exist.")
 
-            query_args["model"] = version
-
-        dryruns = await data.DryRun.get_list(
-            order_by_column="id", order=None, limit=None, offset=None, no_obj=None, lock=None, connection=None, **query_args
-        )
+        dryruns = await data.DryRun.list_dryruns(environment=env.id, model=version, order_by_id=True)
 
         return (
             200,
@@ -211,60 +158,63 @@ class DyrunService(protocol.ServerSlice):
         if model is None:
             raise NotFound("The requested version does not exist.")
 
-        dtos = await data.DryRun.list_dryruns(order_by_column="date", order="DESC", environment=env.id, model=version)
-        return dtos
+        return await data.DryRun.list_dryruns(environment=env.id, model=version)
 
     @handle(methods.dryrun_report, dryrun_id="id", env="tid")
     async def dryrun_report(self, env: data.Environment, dryrun_id: uuid.UUID) -> Apireturn:
-        dryrun = await data.DryRun.get_by_id(dryrun_id)
+        dryrun = await data.DryRun.get_dryrun(environment=env.id, dryrun_id=dryrun_id)
         if dryrun is None:
             raise NotFound("The given dryrun does not exist!")
 
-        return 200, {"dryrun": dryrun}
+        resources: dict[ResourceVersionIdStr, dict[str, object]] = {}
+        for result in await data.DryRun.get_results(dryrun_id):
+            parsed_id = Id.parse_id(result.resource_id).copy(version=dryrun.model)
+            rvid = parsed_id.resource_version_str()
+            id_fields = {
+                "entity_type": parsed_id.entity_type,
+                "agent_name": parsed_id.agent_name,
+                "attribute": parsed_id.attribute,
+                "attribute_value": parsed_id.attribute_value,
+                "version": dryrun.model,
+            }
+            resources[rvid] = {"changes": result.changes, "id_fields": id_fields, "id": rvid}
+            if result.diff_status is not None:
+                resources[rvid]["diff_status"] = result.diff_status
+
+        return 200, {"dryrun": {**dryrun.model_dump(), "resources": resources}}
 
     @handle(methods_v2.get_dryrun_diff, env="tid")
     async def dryrun_diff(self, env: data.Environment, version: int, report_id: uuid.UUID) -> DryRunReport:
-        dryrun = await data.DryRun.get_one(environment=env.id, model=version, id=report_id)
+        dryrun = await data.DryRun.get_dryrun(environment=env.id, dryrun_id=report_id, model=version)
         if dryrun is None:
             raise NotFound("The given dryrun does not exist!")
-        resources = dryrun.to_dict()["resources"]
         from_resources = {}
         to_resources = {}
-        resources_with_already_known_status = {
-            resource_version_id: resource for resource_version_id, resource in resources.items() if resource.get("diff_status")
-        }
-        resources_to_diff = {
-            resource_version_id: resource
-            for resource_version_id, resource in resources.items()
-            if resource_version_id not in resources_with_already_known_status.keys()
-        }
-        for resource_version_id, resource in resources_to_diff.items():
-            resource_id = Id.parse_id(resource_version_id).resource_str()
+        version_diff: list[ResourceDiff] = []
+        for result in await data.DryRun.get_results(report_id):
+            resource_id = result.resource_id
+            if result.diff_status is not None:
+                version_diff.append(ResourceDiff(resource_id=resource_id, attributes={}, status=result.diff_status))
+                continue
 
-            from_attributes = self.get_attributes_from_changes(resource["changes"], "current")
-            to_attributes = self.get_attributes_from_changes(resource["changes"], "desired")
+            from_attributes = self.get_attributes_from_changes(result.changes, "current")
+            to_attributes = self.get_attributes_from_changes(result.changes, "desired")
             from_resources[resource_id] = diff.Resource(resource_id, from_attributes)
             to_resources[resource_id] = diff.Resource(resource_id, to_attributes)
 
-            if "purged" in resource["changes"]:
+            if "purged" in result.changes:
                 if self.resource_will_be_unpurged(from_attributes, to_attributes):
                     from_resources.pop(resource_id)
                 if self.resource_will_be_purged(from_attributes, to_attributes):
                     to_resources.pop(resource_id)
 
-        version_diff = diff.generate_diff(from_resources, to_resources, include_unmodified=True)
-        version_diff += [
-            ResourceDiff(
-                resource_id=Id.parse_resource_version_id(rvid).resource_str(), attributes={}, status=resource.get("diff_status")
-            )
-            for rvid, resource in resources_with_already_known_status.items()
-        ]
+        version_diff += diff.generate_diff(from_resources, to_resources, include_unmodified=True)
         version_diff.sort(key=lambda r: r.resource_id)
-        dto = DryRunReport(summary=dryrun.to_dto(), diff=version_diff)
+        dto = DryRunReport(summary=dryrun, diff=version_diff)
 
         return dto
 
-    def get_attributes_from_changes(self, changes: dict[str, dict[str, object]], key: str) -> dict[str, object]:
+    def get_attributes_from_changes(self, changes: Mapping[str, Mapping[str, object]], key: str) -> dict[str, object]:
         return {attr_name: values[key] for attr_name, values in changes.items() if attr_name != "requires"}
 
     def resource_will_be_unpurged(self, from_attributes: dict[str, object], to_attributes: dict[str, object]) -> bool:
@@ -273,18 +223,13 @@ class DyrunService(protocol.ServerSlice):
     def resource_will_be_purged(self, from_attributes: dict[str, object], to_attributes: dict[str, object]) -> bool:
         return from_attributes.get("purged") is False and to_attributes.get("purged") is True
 
-    @handle(methods.dryrun_update, dryrun_id="id", env="tid")
-    async def dryrun_update(
-        self, env: data.Environment, dryrun_id: uuid.UUID, resource: ResourceVersionIdStr, changes: JsonType
-    ) -> Apireturn:
-        async with self.dryrun_lock:
-            payload = {"changes": changes, "id_fields": Id.parse_id(resource).to_dict(), "id": resource}
-            await data.DryRun.update_resource(dryrun_id, resource, payload)
-
-        return 200
-
     @handle(methods_v2.dryrun_filtered, env="tid")
-    async def dryrun_filtered(self, env: data.Environment, filter: Optional[Mapping[str, object]] = None) -> uuid.UUID:
+    async def dryrun_filtered(
+        self,
+        env: data.Environment,
+        filter: Optional[Mapping[str, object]] = None,
+        context: Optional[Mapping[str, object]] = None,
+    ) -> DryRunIdentity:
         """
         Run a dryrun on the resources matching the filter. The matching resources must all belong to one model version,
         selected by either:
@@ -307,5 +252,5 @@ class DyrunService(protocol.ServerSlice):
 
         if matched is None:
             raise NotFound("No resource matched the filter, while a dryrun needs at least one resource.")
-        dryrun = await self.create_dryrun(env, matched.model_version, list(matched.resource_ids))
-        return dryrun.id
+        dryrun = await self.create_dryrun(env, matched.model_version, list(matched.resource_ids), filter, context)
+        return DryRunIdentity(id=dryrun.id, model=dryrun.model)
