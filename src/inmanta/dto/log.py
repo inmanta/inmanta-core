@@ -26,10 +26,13 @@ from typing import ClassVar, Optional, Union
 
 from pydantic import ConfigDict, Field, field_validator
 
+import inmanta
 from inmanta import const, util
 from inmanta.types import ArgumentTypes
 from inmanta.types import BaseModel as BaseModel
 from inmanta.types import JsonType, ResourceVersionIdStr
+
+LOGGER = logging.getLogger(__name__)
 
 
 class LogLine(BaseModel):
@@ -74,7 +77,16 @@ class LogLine(BaseModel):
         """
         if timestamp is None:
             timestamp = datetime.datetime.now().astimezone()
-        return cls(level=const.LogLevel(level), msg=msg % kwargs, args=[], kwargs=kwargs, timestamp=timestamp)
+        log_line = msg
+        if kwargs:
+            try:
+                log_line = msg % kwargs
+            except (KeyError, TypeError, ValueError):
+                if inmanta.RUNNING_TESTS:
+                    raise
+                # A log call must not fail the action that logs: keep the message unformatted
+                LOGGER.warning("Failed to format log message %r with %r", msg, kwargs, exc_info=True)
+        return cls(level=const.LogLevel(level), msg=log_line, args=[], kwargs=kwargs, timestamp=timestamp)
 
     @property
     def log_level(self) -> const.LogLevel:
