@@ -59,6 +59,7 @@ import packaging.utils
 import pydantic_core
 from crontab import CronTab
 from inmanta import const, types
+from inmanta.execute.util import Unknown
 from inmanta.stable_api import stable_api
 from inmanta.types import JsonType, PrimitiveTypes, ReturnTypes
 from packaging.utils import NormalizedName
@@ -602,9 +603,7 @@ def _encode_common_types(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
         # Logs can push exceptions through RPC. Return a string representation.
         return str(o)
 
-    from inmanta.types import BaseModel
-
-    if isinstance(o, (BaseModel, pydantic.BaseModel)):
+    if isinstance(o, pydantic.BaseModel):
         return o.model_dump(by_alias=True)
 
     if dataclasses.is_dataclass(o) and not isinstance(o, type):
@@ -649,7 +648,7 @@ def custom_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, 
 
     :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
     """
-    from inmanta.execute.util import Unknown
+    # Not at module scope: inmanta.references imports this module
     from inmanta.references import Reference
 
     if isinstance(o, Unknown):
