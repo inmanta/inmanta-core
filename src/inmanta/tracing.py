@@ -34,7 +34,7 @@ if enabled:
         import logfire.propagate
         from opentelemetry.instrumentation.asyncpg import AsyncPGInstrumentor
 
-        # Make sure we don't get warnings when it is off
+        # No warning when a span is created before configure() ran. Without a token nothing calls logfire, so nothing warns.
         logfire._internal.config.GLOBAL_CONFIG.ignore_no_config = True
 
     except (ModuleNotFoundError, Exception):
