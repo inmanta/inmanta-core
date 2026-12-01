@@ -450,15 +450,15 @@ class ResourceService(protocol.ServerSlice):
             LOGGER.exception(error_msg)
             raise BadRequest(error_msg, {"validation_errors": e.errors()})
 
-        dao = data.DiscoveredResource.from_dto(discovered_resource, env.id)
-        await dao.insert_with_overwrite()
+        await data.DiscoveredResource.upsert_many([data.DiscoveredResource.from_dto(discovered_resource, env.id)])
 
     @handle(methods_v2.discovered_resource_create_batch, env="tid")
     async def discovered_resources_create_batch(
         self, env: data.Environment, discovered_resources: list[DiscoveredResourceInput]
     ) -> None:
-        dao_list = [data.DiscoveredResource.from_dto(res, env.id) for res in discovered_resources]
-        await data.DiscoveredResource.insert_many_with_overwrite(dao_list)
+        await data.DiscoveredResource.upsert_many(
+            [data.DiscoveredResource.from_dto(res, env.id) for res in discovered_resources]
+        )
 
     @handle(methods_v2.discovered_resources_get, env="tid")
     async def discovered_resources_get(
