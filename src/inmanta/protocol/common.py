@@ -47,7 +47,7 @@ from tornado import web
 
 import pydantic_core
 import typing_extensions
-from inmanta import const, execute, types, util
+from inmanta import const, execute, references, types, util
 from inmanta.protocol import exceptions
 from inmanta.protocol.auth import auth
 from inmanta.protocol.auth.decorators import AuthorizationMetadata
@@ -1171,6 +1171,10 @@ def custom_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, 
     if isinstance(o, execute.util.Unknown):
         return const.UNKNOWN_STRING
 
+    if isinstance(o, references.Reference):
+        # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
+        raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
+
     # handle common python types
     return util.api_boundary_json_encoder(o, tz_aware)
 
@@ -1234,6 +1238,9 @@ class Result(Generic[R]):
     """
     A result of a method call
     """
+
+    code: int
+    """HTTP response code."""
 
     def __init__(
         self,
