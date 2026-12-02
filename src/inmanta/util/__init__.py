@@ -57,6 +57,7 @@ import packaging.utils
 import pydantic_core
 from crontab import CronTab
 from inmanta import const, types
+from inmanta.execute.util import Unknown
 from inmanta.stable_api import stable_api
 from inmanta.types import JsonType, PrimitiveTypes, ReturnTypes
 from packaging.utils import NormalizedName
@@ -528,36 +529,10 @@ class JSONSerializable(ABC):
         raise NotImplementedError()
 
 
-@stable_api
-def internal_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
+def _encode_common_types(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
     """
-    A custom json encoder that knows how to encode other types commonly used by Inmanta from standard python libraries. This
-    encoder is meant to be used internally.
-    """
-    if isinstance(o, datetime.datetime):
-        # Internally, all naive datetime instances are assumed local. Returns ISO timestamp with explicit timezone offset.
-        return _custom_json_encoder(o if o.tzinfo is not None else o.astimezone())
-
-    return _custom_json_encoder(o)
-
-
-@stable_api
-def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    A custom json encoder that knows how to encode other types commonly used by Inmanta from standard python libraries. This
-    encoder is meant to be used for API boundaries.
-    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
-    """
-    if isinstance(o, datetime.datetime):
-        # Accross API boundaries, all naive datetime instances are assumed UTC.
-        return datetime_iso_format(o, tz_aware=tz_aware)
-
-    return _custom_json_encoder(o)
-
-
-def _custom_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    A custom json encoder that knows how to encode other types commonly used by Inmanta from standard python libraries
+    Encode the types every Inmanta json encoder supports. A datetime is written as is, naive or not: the public encoders
+    below differ in how they interpret a naive datetime before they delegate to this one.
     """
     if isinstance(o, JSONSerializable):
         return o.json_serialization_step()
@@ -583,9 +558,7 @@ def _custom_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
         # Logs can push exceptions through RPC. Return a string representation.
         return str(o)
 
-    from inmanta.data.model import BaseModel
-
-    if isinstance(o, (BaseModel, pydantic.BaseModel)):
+    if isinstance(o, pydantic.BaseModel):
         return o.model_dump(by_alias=True)
 
     if dataclasses.is_dataclass(o) and not isinstance(o, type):
@@ -593,6 +566,61 @@ def _custom_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
 
     LOGGER.error("Unable to serialize %s", o)
     raise TypeError(repr(o) + " is not JSON serializable")
+
+
+@stable_api
+def internal_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
+    """
+    Json encoder for values that stay inside the orchestrator, e.g. the ones stored in the database. A naive datetime is
+    taken to be local time and written with an explicit offset.
+    """
+    if isinstance(o, datetime.datetime):
+        # Internally, all naive datetime instances are assumed local. Returns ISO timestamp with explicit timezone offset.
+        return _encode_common_types(o if o.tzinfo is not None else o.astimezone())
+
+    return _encode_common_types(o)
+
+
+@stable_api
+def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
+    """
+    Json encoder for values that cross the API. A naive datetime is taken to be UTC.
+
+    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
+    """
+    if isinstance(o, datetime.datetime):
+        # Accross API boundaries, all naive datetime instances are assumed UTC.
+        return datetime_iso_format(o, tz_aware=tz_aware)
+
+    return _encode_common_types(o)
+
+
+@stable_api
+def protocol_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
+    """
+    The API boundary encoder, extended with the values a compile produces: an Unknown is written as its marker string and
+    a reference is rejected. This is the encoder json_encode uses.
+
+    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
+    """
+    # Not at module scope: inmanta.references imports this module
+    from inmanta.references import Reference
+
+    if isinstance(o, Unknown):
+        return const.UNKNOWN_STRING
+
+    if isinstance(o, Reference):
+        # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
+        raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
+
+    return api_boundary_json_encoder(o, tz_aware)
+
+
+@stable_api
+def json_encode(value: object, tz_aware: bool = True) -> str:
+    """Encode a value as json, with protocol_json_encoder for the types json itself does not support."""
+    # see json_encode in tornado.escape
+    return json.dumps(value, default=functools.partial(protocol_json_encoder, tz_aware=tz_aware)).replace("</", "<\\/")
 
 
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:
@@ -1091,11 +1119,9 @@ def make_attribute_hash(resource_id: "ResourceId", attributes: Mapping[str, obje
     """
     This method returns the attribute hash for the attributes of the given resource.
     """
-    from inmanta.protocol.common import custom_json_encoder
-
     character = json.dumps(
         {k: v for k, v in attributes.items() if k not in ["id", "requires", "provides", "version"]},
-        default=custom_json_encoder,
+        default=protocol_json_encoder,
         sort_keys=True,  # sort the keys for stable hashes when using dicts, see #5306
     )
     m = hashlib.md5()
