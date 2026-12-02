@@ -22,7 +22,7 @@ logfire==6.1.0
 more-itertools==11.2.1
 myst-parser==5.2.0
 openapi_spec_validator==0.9.0
-opentelemetry-instrumentation-asyncpg==0.66b2
+opentelemetry-instrumentation-asyncpg==0.66b3
 packaging==26.4
 pip==26.3
 ply==3.11
