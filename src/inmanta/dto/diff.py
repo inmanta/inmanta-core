@@ -25,7 +25,7 @@ from pydantic import field_validator
 
 import inmanta
 from inmanta import references, util
-from inmanta.deploy.state import Compliance, HandlerResult
+from inmanta.dto.resource_state import Compliance, HandlerResult
 from inmanta.types import BaseModel as BaseModel
 from inmanta.types import ResourceIdStr as ResourceIdStr
 

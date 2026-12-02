@@ -29,7 +29,7 @@ from asyncpg import Record
 from pydantic import ConfigDict, field_validator
 
 from inmanta import const, resources
-from inmanta.deploy.state import Blocked, Compliance, HandlerResult
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult
 from inmanta.types import BaseModel as BaseModel
 from inmanta.types import JsonType
 from inmanta.types import ResourceIdStr as ResourceIdStr
