@@ -6,12 +6,6 @@ In Inmanta all orchestration model code and related files, templates, plugins an
 Inmanta modules are essentially Python packages. The following sections describe the module format and their metadata
 files.
 
-.. note::
-
-   This page provides information about V2 modules, given that V1 modules are no longer supported.
-   To convert an old V1 module to a V2 module, run ``inmanta module v1tov2`` in the module folder with inmanta-core 20
-   or older.
-
 Module format
 #############
 

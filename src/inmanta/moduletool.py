@@ -710,11 +710,8 @@ When a development release is done using the \--dev option, this command:
         else:
             path = os.getcwd()
 
-        if not isinstance(self.construct_module(DummyProject(), path), ModuleV2):
-            raise InvalidModuleException(
-                f"{path} holds a V1 module. Only V2 modules can be built. Convert it to a V2 module first, with"
-                " `inmanta module v1tov2` from inmanta-core 20 or older."
-            )
+        # Fail early when the path doesn't hold a module
+        self.construct_module(DummyProject(), path)
 
         if output_dir is None:
             output_dir = os.path.join(path, "dist")

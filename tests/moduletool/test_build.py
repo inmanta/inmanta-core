@@ -34,7 +34,7 @@ from pytest import MonkeyPatch
 
 from inmanta import moduletool
 from inmanta.const import CF_CACHE_DIR
-from inmanta.module import InvalidModuleException, ModuleMetadataFileNotFound
+from inmanta.module import ModuleMetadataFileNotFound
 from inmanta.moduletool import V2ModuleBuilder
 from packaging import version
 from utils import module_from_template
@@ -335,14 +335,3 @@ def test_create_dev_build_of_pre_tagged_module(tmpdir, modules_v2_dir: str, expl
     else:
         for artifact in artifacts:
             assert "1.2.3.dev0" in artifact
-
-
-def test_build_v1_module_rejected(tmpdir, modules_dir: str) -> None:
-    """
-    Verify that `inmanta module build` refuses to build a V1 module.
-    """
-    module_dir = os.path.join(tmpdir, "elaboratev1module")
-    shutil.copytree(os.path.join(modules_dir, "elaboratev1module"), module_dir)
-    with pytest.raises(InvalidModuleException, match="holds a V1 module. Only V2 modules can be built."):
-        moduletool.ModuleTool().build(module_dir, wheel=True)
-    assert not os.path.exists(os.path.join(module_dir, "dist"))
