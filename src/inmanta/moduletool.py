@@ -57,7 +57,7 @@ from build.env import DefaultIsolatedEnv
 from inmanta import const, env, util
 from inmanta.command import CLIException, ShowUsageException
 from inmanta.const import CF_CACHE_DIR
-from inmanta.dto.pip import PipConfig
+from inmanta.dto.install import PipConfig
 from inmanta.module import (
     DummyProject,
     FreezeOperator,
