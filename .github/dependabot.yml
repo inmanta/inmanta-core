@@ -39,6 +39,9 @@ updates:
     # botocore (used by the aws module) requires python-dateutil<3.0.0: https://github.com/boto/botocore/issues/3844
     - dependency-name: "python-dateutil"
       update-types: ["version-update:semver-major"]
+    # oci (used by the oci_fastconnect module) requires cryptography<51.0.0: https://github.com/oracle/oci-python-sdk/issues/921
+    - dependency-name: "cryptography"
+      versions: [">=51.0.0"]
 - target-branch: master
   package-ecosystem: docker
   # Dockerfile is never built, it only pins the OPA version (inmanta.OPA_VERSION)
@@ -86,6 +89,9 @@ updates:
     # botocore (used by the aws module) requires python-dateutil<3.0.0: https://github.com/boto/botocore/issues/3844
     - dependency-name: "python-dateutil"
       update-types: ["version-update:semver-major"]
+    # oci (used by the oci_fastconnect module) requires cryptography<51.0.0: https://github.com/oracle/oci-python-sdk/issues/921
+    - dependency-name: "cryptography"
+      versions: [">=51.0.0"]
 - target-branch: iso9
   package-ecosystem: docker
   # Dockerfile is never built, it only pins the OPA version (inmanta.OPA_VERSION)
