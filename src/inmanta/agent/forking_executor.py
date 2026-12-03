@@ -88,6 +88,7 @@ import inmanta.agent.in_process_executor
 import inmanta.config
 import inmanta.const
 import inmanta.data
+import inmanta.dto.code
 import inmanta.env
 import inmanta.loader
 import inmanta.logging
@@ -396,7 +397,7 @@ class InitCommand(inmanta.protocol.ipc_light.IPCMethod[ExecutorContext, FailedIn
         venv_path: str,
         storage_folder: str,
         session_gid: uuid.UUID,
-        sources: Sequence[inmanta.data.model.ModuleSource],
+        sources: Sequence[inmanta.dto.code.ModuleSource],
         venv_touch_interval: float = 60.0,
     ):
         """
@@ -430,7 +431,7 @@ class InitCommand(inmanta.protocol.ipc_light.IPCMethod[ExecutorContext, FailedIn
         loader = inmanta.loader.CodeLoader(self.storage_folder)
 
         failed: FailedInmantaModules = defaultdict(dict)
-        in_place: list[inmanta.data.model.ModuleSource] = []
+        in_place: list[inmanta.dto.code.ModuleSource] = []
         # First put all files on disk
         for module_source in self.sources:
             try:
