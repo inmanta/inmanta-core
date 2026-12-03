@@ -120,7 +120,8 @@ class LogLine(BaseModel):
 
     def __getstate__(self) -> dict[str, str]:
         # Pickle through json so that IPC light stays compatible with the json based RPC, and so that values which json can
-        # represent but pickle cannot, such as a str subclass defined inside a function, survive the round trip.
+        # represent but pickle cannot, such as a type from handler code that is only imported on one side of the wire,
+        # survive the round trip.
         # The json is carried inside a dict because pydantic types __getstate__ as returning one.
         return {"json": util.json_encode(self.to_dict())}
 
@@ -129,7 +130,6 @@ class LogLine(BaseModel):
         if not isinstance(encoded, str):
             raise TypeError(f"Expected the pickled state to carry json as a string, got {type(encoded).__name__}")
         decoded = json.loads(encoded)
-        decoded["timestamp"] = util.parse_timestamp(decoded["timestamp"])
         validated = type(self).model_validate(decoded)
         for slot in ("__dict__", "__pydantic_fields_set__", "__pydantic_extra__", "__pydantic_private__"):
             object.__setattr__(self, slot, getattr(validated, slot))
