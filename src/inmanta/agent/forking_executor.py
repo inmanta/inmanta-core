@@ -86,6 +86,7 @@ import inmanta.agent.in_process_executor
 import inmanta.config
 import inmanta.const
 import inmanta.data
+import inmanta.dto.code
 import inmanta.env
 import inmanta.loader
 import inmanta.logging
@@ -99,7 +100,7 @@ from inmanta.agent import executor, resourcepool
 from inmanta.agent.executor import DeployReport, GetFactReport, ModuleLoadingException, VirtualEnvironmentManager
 from inmanta.agent.resourcepool import PoolManager, PoolMember
 from inmanta.const import LOGGER_NAME_EXECUTOR
-from inmanta.data.model import ModuleSource
+from inmanta.dto.code import ModuleSource
 from inmanta.protocol.ipc_light import (
     FinalizingIPCClient,
     IPCMethod,
