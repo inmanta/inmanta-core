@@ -10,7 +10,7 @@ requires = [
     "colorlog~=6.4",
     "cookiecutter>=1,<3",
     "crontab>=0.23,<2.0",
-    "cryptography>=36,<51",
+    "cryptography>=36,<52",
     # docstring-parser has been known to publish non-backwards compatible minors in the past
     "docstring-parser>=0.10,<0.19",
     "email-validator>=1,<3",
@@ -35,7 +35,7 @@ requires = [
     "toml~=0.10 ",
     "setproctitle~=1.3",
     "SQLAlchemy~=2.0",
-    "strawberry-graphql>=0.318.1,<0.342",
+    "strawberry-graphql>=0.318.1,<0.344",
     "strawberry-sqlalchemy-mapper>=0.8,<0.10",
     "graphql-core>=3.3,<3.4",
     "jsonpath-ng~=1.7",

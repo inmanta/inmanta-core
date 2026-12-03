@@ -26,7 +26,7 @@ from inmanta import data
 from inmanta.agent import executor
 from inmanta.agent.executor import EditableModuleInstall, InmantaModuleInstallSpec
 from inmanta.dto.code import ModuleFileMetadata, ModuleSource, ModuleSourceMetadata
-from inmanta.dto.pip import LEGACY_PIP_DEFAULT, PipConfig
+from inmanta.dto.install import LEGACY_PIP_DEFAULT, PipConfig
 from inmanta.util import get_python_package_name_for
 from inmanta.util.async_lru import async_lru_cache
 from sqlalchemy import and_, or_, select

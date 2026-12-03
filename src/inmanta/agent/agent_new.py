@@ -32,7 +32,8 @@ from inmanta.agent import executor, forking_executor
 from inmanta.agent.reporting import collect_report
 from inmanta.const import AGENT_SCHEDULER_ID
 from inmanta.deploy import scheduler
-from inmanta.dto.scheduler import DataBaseReport, SchedulerStatusReport
+from inmanta.dto.scheduler import SchedulerStatusReport
+from inmanta.dto.status import DataBaseReport
 from inmanta.protocol import SessionEndpoint, methods, methods_v2
 from inmanta.resources import Id
 from inmanta.server.services.databaseservice import DatabaseMonitor

@@ -27,7 +27,7 @@ from inmanta import const, data, resources
 from inmanta.const import ResourceState
 from inmanta.dto.code import InmantaModule
 from inmanta.dto.compile import CompileRun
-from inmanta.dto.pip import PipConfig
+from inmanta.dto.install import PipConfig
 from inmanta.dto.status import StatusResponse
 from inmanta.protocol import exceptions
 from inmanta.protocol.auth.decorators import auth

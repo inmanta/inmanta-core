@@ -44,8 +44,8 @@ from inmanta.agent.handler import HandlerContext
 from inmanta.const import Change
 from inmanta.data import LogLine
 from inmanta.dto.code import ModuleSource
-from inmanta.dto.pip import PipConfig
-from inmanta.dto.resource import AttributeStateChange
+from inmanta.dto.diff import AttributeStateChange
+from inmanta.dto.install import PipConfig
 from inmanta.env import LocalPackagePath, PythonEnvironment
 from inmanta.resources import Id
 from inmanta.types import FailedInmantaModules, JsonType, ResourceIdStr, ResourceVersionIdStr

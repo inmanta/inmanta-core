@@ -47,7 +47,7 @@ from inmanta.const import AgentAction, AgentStatus, AllAgentAction
 from inmanta.data import APILIMIT, Environment, InvalidSort
 from inmanta.dto import agent as dto_agent
 from inmanta.dto import environment as dto_environment
-from inmanta.dto.scheduler import DataBaseReport
+from inmanta.dto.status import DataBaseReport
 from inmanta.protocol import common, encode_token, endpoints, handle, methods, methods_v2, websocket
 from inmanta.protocol.exceptions import BadRequest, Conflict, Forbidden, NotFound, ShutdownInProgress
 from inmanta.server import (
