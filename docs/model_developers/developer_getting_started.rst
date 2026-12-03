@@ -164,9 +164,9 @@ Same as :ref:`Working on a New Project <dgs-new-project>` part, modules can also
 
 This will install a Python package with the name ``inmanta-module-<module-name>`` in the active environment.
 
-If you want to use the v2 module in a project, make sure to set up a v2 module source as outlined in the section above,
+To use the module in a project, add the pip index that hosts it to the project as outlined in the section above,
 then add the module as a dependency of the project as described in the next section :ref:`dgs-existing-module`.
-The location of the module directory is not important for a v2 module.
+The location of the module directory is not important.
 
 For more information on how to work on modules, see :ref:`moddev-module` and `the module template documentation <https://github.com/inmanta/inmanta-module-template>`_.
 
@@ -179,7 +179,7 @@ Modules that you want to work on, have to be added to your Inmanta project using
 
 .. code-block:: bash
 
-    inmanta module add --v2 <module-name>
+    inmanta module add <module-name>
 
 When starting to work on an existing module, it is recommended to check the ``readme.md`` file that comes with the module to see the instructions on how to install and use them.
 

@@ -3,7 +3,7 @@
 Releasing and distributing modules
 ##################################
 
-V2 modules are distributed as Python packages. To build a package for a module, run ``inmanta module build`` in
+Modules are distributed as Python packages. To build a package for a module, run ``inmanta module build`` in
 the source directory of the module. The resulting Python wheel can then be found in the dist directory of the module.
 You can then publish this to the Python package repository of your choice, for example the public PyPi repository.
 The inmanta build tool will package a module named ``my_module`` under the name ``inmanta-module-my-module``.

@@ -54,7 +54,7 @@ A test case, to test this plugin looks like this:
   ``hostname`` is called with the parameter ``fqdn``.
 
 .. note::
-    V2 modules do not need to use the ``inmanta_plugins`` fixture. They can just import from the ``inmanta_plugins`` namespace
+    Tests do not need to use the ``inmanta_plugins`` fixture. They can just import from the ``inmanta_plugins`` namespace
     directly at the top of the test file.
 
 
