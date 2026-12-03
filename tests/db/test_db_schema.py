@@ -329,3 +329,21 @@ async def test_dbschema_get_dct_filter_invalid_names(caplog):
     log_contains(caplog, "inmanta.data.schema", logging.WARNING, "ver1a doesn't match the expected pattern")
     log_contains(caplog, "inmanta.data.schema", logging.WARNING, "version3 doesn't match the expected pattern")
     log_contains(caplog, "inmanta.data.schema", logging.WARNING, "v1b doesn't match the expected pattern")
+
+
+async def test_text_columns_use_c_collation(postgresql_client: asyncpg.Connection, hard_clean_db, hard_clean_db_post) -> None:
+    """
+    Verify that every text column of the core schema uses the C collation. Its order never changes, so the indexes on these
+    columns don't depend on the operating system of the database server. A new text column needs COLLATE "C".
+    """
+    await schema.DBSchema(CORE_SCHEMA_NAME, inmanta.db.versions, postgresql_client).ensure_db_schema()
+    records = await postgresql_client.fetch("""
+        SELECT c.relname AS table_name, a.attname AS column_name, coll.collname AS collation
+        FROM pg_attribute AS a
+        INNER JOIN pg_class AS c ON c.oid = a.attrelid
+        INNER JOIN pg_namespace AS n ON n.oid = c.relnamespace
+        INNER JOIN pg_collation AS coll ON coll.oid = a.attcollation
+        WHERE n.nspname = 'public' AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
+        """)
+    assert records
+    assert [f"{r['table_name']}.{r['column_name']}" for r in records if r["collation"] != "C"] == []
