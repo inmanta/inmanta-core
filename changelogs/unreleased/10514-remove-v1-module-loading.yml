@@ -1,18 +1,14 @@
 description: >-
   Removed support for V1 modules: the compiler no longer finds, loads or installs them, and the `modulepath`, `repo` and
   `install_mode` options of the `project.yml` file are ignored. The `downloadpath` option of the `project.yml` file is
-  resolved relative to the project directory.
+  resolved relative to the project directory. The V1-related names of the `inmanta.module` Python API are removed.
 issue-nr: 10514
 change-type: major
 destination-branches: [master]
 sections:
   upgrade-note: >-
-    V1 modules (modules with a `module.yml` file) are no longer supported. A project that still uses one fails to compile
-    with a "Could not find module" error: convert the module to a V2 module with `inmanta module v1tov2` from
-    inmanta-core 20 or older, and install it in the project's environment. The `modulepath`, `repo` and `install_mode`
-    options of the `project.yml` file are ignored and can be removed; use the `pip` section to configure package indexes
-    and pre-releases. A relative `downloadpath` in the `project.yml` file is resolved relative to the project directory,
-    where `inmanta project download` used to resolve it relative to the current working directory. Module test suites
-    need pytest-inmanta 5 or newer. The `inmanta.module.ModuleV1`, `ModuleV1Metadata`, `InstallMode`, `INSTALL_OPTS`,
-    `ModuleRepoType` and `ModuleRepoInfo` names, `ModuleGeneration.V1` and the V1-related fields, properties and
-    parameters of `Project` and `ProjectMetadata` are removed from the Python API.
+    V1 modules (modules with a `module.yml` file) are no longer supported. Convert them to V2 modules with
+    `inmanta module v1tov2` from ISO9 or older, or inmanta-core 20 or older, before upgrading. The `modulepath`, `repo`
+    and `install_mode` options of the `project.yml` file can be removed: use the `pip` section to configure package
+    indexes and pre-releases. A relative `downloadpath` is resolved relative to the project directory instead of the
+    current working directory. Module test suites need pytest-inmanta 5 or newer.
