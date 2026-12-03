@@ -23,7 +23,7 @@ Take the following plugin as an example:
 .. code-block:: python
     :linenos:
 
-    # example_module/plugins/__init__.py
+    # example_module/inmanta_plugins/example_module/__init__.py
 
     from inmanta.plugins import plugin
 
@@ -42,20 +42,18 @@ A test case, to test this plugin looks like this:
 
     # example_module/tests/test_hostname.py
 
-    def test_hostname(project, inmanta_plugins):
+    from inmanta_plugins.example_module import hostname
+
+    def test_hostname(project):
         host = "test"
         fqdn = f"{host}.something.com"
-        assert inmanta_plugins.example_module.hostname(fqdn) == host
+        assert hostname(fqdn) == host
 
 
-* **Line 3:** Creates a pytest test case, which requires the ``project`` fixture.
-* **Line 6:** Uses the ``inmanta_plugins`` fixture to access the ``hostname`` function from the ``example_module``
-  module's Python namespace. As such, this line tests whether ``host`` is returned when the plugin function
-  ``hostname`` is called with the parameter ``fqdn``.
-
-.. note::
-    Tests do not need to use the ``inmanta_plugins`` fixture. They can just import from the ``inmanta_plugins`` namespace
-    directly at the top of the test file.
+* **Line 3:** Imports the ``hostname`` function from the ``example_module`` module's Python namespace.
+* **Line 5:** Creates a pytest test case, which requires the ``project`` fixture.
+* **Line 8:** Tests whether ``host`` is returned when the plugin function ``hostname`` is called with the parameter
+  ``fqdn``.
 
 
 For more information see: `pytest-inmanta <https://github.com/inmanta/pytest-inmanta>`_

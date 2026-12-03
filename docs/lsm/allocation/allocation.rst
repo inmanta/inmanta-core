@@ -49,7 +49,7 @@ The main changes in the model are:
 .. literalinclude:: allocation_sources/base_example.py
     :linenos:
     :language: python
-    :caption: plugins/__init__.py
+    :caption: inmanta_plugins/<module_name>/__init__.py
 
 The allocation spec specifies how to allocate the attribute:
 
@@ -95,7 +95,7 @@ While the allocation implementation could look like the following
 .. literalinclude:: allocation_sources/pg_lookup_example.py
     :linenos:
     :language: python
-    :caption: plugins/__init__.py
+    :caption: inmanta_plugins/<module_name>/__init__.py
 
 External inventory owns allocation
 ----------------------------------
@@ -112,7 +112,7 @@ In the model, this will look exactly the same as in the case of internal allocat
 .. literalinclude:: allocation_sources/pg_id_example.py
     :linenos:
     :language: python
-    :caption: plugins/__init__.py
+    :caption: inmanta_plugins/<module_name>/__init__.py
 
 What is important to notice is that the code first tries to see if an allocation has already happened.
 This is important in case there was a failure before LSM could commit the allocation.
@@ -126,7 +126,7 @@ An attribute of the instance can also be used to identify it in the external inv
 .. literalinclude:: allocation_sources/pg_attr_example.py
     :linenos:
     :language: python
-    :caption: plugins/__init__.py
+    :caption: inmanta_plugins/<module_name>/__init__.py
 
 Second, it is required that the inventory has a procedure to safely obtain ownership of an identifier.
 There must be some way LSM can definitely determine if it has correctly obtained an identifier.
@@ -165,4 +165,4 @@ operation is a delete operation.
 .. literalinclude:: allocation_sources/deallocation.py
     :linenos:
     :language: python
-    :caption: vlan_assignment/plugins/__init__.py
+    :caption: vlan_assignment/inmanta_plugins/vlan_assignment/__init__.py

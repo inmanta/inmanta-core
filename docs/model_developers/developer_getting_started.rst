@@ -164,7 +164,7 @@ Same as :ref:`Working on a New Project <dgs-new-project>` part, modules can also
 
 This will install a Python package with the name ``inmanta-module-<module-name>`` in the active environment.
 
-To use the module in a project, add the pip index that hosts it to the project as outlined in the section above,
+To use the module in a project, set up the project sources as outlined in the section above,
 then add the module as a dependency of the project as described in the next section :ref:`dgs-existing-module`.
 The location of the module directory is not important.
 
