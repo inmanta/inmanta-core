@@ -230,6 +230,48 @@ async def test_agents_paging(server, client, env_with_agents: None, environment:
 
 
 @pytest.mark.parametrize("no_agent", [True])
+@pytest.mark.parametrize("order", ["ASC", "DESC"])
+async def test_agents_paging_case_insensitive(server, client, environment: str, order: str) -> None:
+    """
+    Verify that agents sort on the lowercase form of their name first and on the name itself second, and that paging
+    through the links returns every agent once, across the case boundaries.
+    """
+    names = ["agent1", "Agent2", "agent-a", "agent_b", "internal", "Internal2", "Zeta", "alpha", "Alpha"]
+    for name in names:
+        await data.Agent(environment=uuid.UUID(environment), name=name).insert()
+    expected = sorted(names, key=lambda name: (name.lower(), name), reverse=order == "DESC")
+
+    result = await client.get_agents(environment, limit=2, sort=f"name.{order}")
+    assert result.code == 200
+    pages = [agent_names(result.result["data"])]
+    links = result.result["links"]
+
+    port = config.server_bind_port.get()
+    http_client = AsyncHTTPClient()
+
+    async def follow(link: str) -> dict[str, object]:
+        response = await http_client.fetch(
+            HTTPRequest(url=f"http://localhost:{port}{link}", headers={"X-Inmanta-tid": environment}), raise_error=False
+        )
+        assert response.code == 200
+        return json.loads(response.body.decode("utf-8"))
+
+    while "next" in links:
+        page = await follow(links["next"])
+        pages.append(agent_names(page["data"]))
+        links = page["links"]
+    assert [name for page_names in pages for name in page_names] == expected
+
+    # Page back from the last page
+    previous_pages = [pages[-1]]
+    while "prev" in links:
+        page = await follow(links["prev"])
+        previous_pages.insert(0, agent_names(page["data"]))
+        links = page["links"]
+    assert previous_pages == pages
+
+
+@pytest.mark.parametrize("no_agent", [True])
 async def test_sorting_validation(client, environment: str, env_with_agents: None) -> None:
     sort_status_map = {
         "date.desc": 400,

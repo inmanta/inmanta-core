@@ -424,6 +424,49 @@ async def test_query_environments_with_sorting(server, client, setup_database):
         assert [node["node"]["name"] for node in results] == test_case[1]
 
 
+@pytest.mark.parametrize("order", ["asc", "desc"])
+async def test_query_environments_sorted_case_insensitively(server, client, order):
+    """
+    Verify that text sort keys sort on their lowercase form first and on the value itself second, and that paging with
+    the cursors returns every environment once, across the case boundaries.
+    """
+    result = await client.project_create(name="project")
+    assert result.code == 200
+    project_id = result.result["data"]["id"]
+    names = ["agent1", "Agent2", "agent-a", "agent_b", "internal", "Internal2", "Zeta", "alpha", "Alpha"]
+    for name in names:
+        result = await client.environment_create(project_id=project_id, name=name)
+        assert result.code == 200
+    expected = sorted(names, key=lambda name: (name.lower(), name), reverse=order == "desc")
+
+    query = """
+{
+    environments(orderBy: [{key: "name", order: "%s"}], first: 2%s){
+        pageInfo{
+            endCursor,
+            hasNextPage
+        }
+        edges {
+            node {
+              name
+            }
+        }
+    }
+}
+"""
+    found: list[str] = []
+    after = ""
+    while True:
+        result = await client.graphql(query=query % (order, after))
+        check_correct_graphql_response(result)
+        environments = result.result["data"]["data"]["environments"]
+        found.extend(edge["node"]["name"] for edge in environments["edges"])
+        if not environments["pageInfo"]["hasNextPage"]:
+            break
+        after = f', after: "{environments["pageInfo"]["endCursor"]}"'
+    assert found == expected
+
+
 async def test_query_environments_with_paging(server, client, setup_database):
     """
     Display basic paging capabilities.

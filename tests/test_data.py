@@ -928,6 +928,60 @@ async def test_order_by_validation(init_dataclasses_and_load_schema):
         await data.Resource.get_list(order_by_column="resource_id", order="BAD")
 
 
+async def test_lists_sort_text_case_insensitively(init_dataclasses_and_load_schema):
+    """
+    Verify that the lists users see sort text on its lowercase form first and on the value itself second, whatever
+    the collation of the database.
+    """
+    names = ["agent1", "Agent2", "agent-a", "agent_b", "internal", "Internal2", "Zeta", "alpha", "Alpha"]
+    expected = sorted(names, key=lambda name: (name.lower(), name))
+    assert expected == ["agent-a", "agent1", "Agent2", "agent_b", "Alpha", "alpha", "internal", "Internal2", "Zeta"]
+
+    # get_list on a text column
+    for name in names:
+        await data.Project(name=name).insert()
+    projects = await data.Project.get_list(order_by_column="name")
+    assert [project.name for project in projects] == expected
+    projects = await data.Project.get_list(order_by_column="name", order="DESC")
+    assert [project.name for project in projects] == list(reversed(expected))
+
+    project = projects[0]
+    env = data.Environment(name="dev", project=project.id, repo_url="", repo_branch="")
+    await env.insert()
+
+    for name in names:
+        await data.Parameter(
+            name=name, value="val", environment=env.id, source="test", metadata={"key": "value"}, expires=False
+        ).insert()
+    assert [parameter.name for parameter in await data.Parameter.list_parameters(env.id)] == expected
+
+    # Dry-run results, by resource id
+    version = 1
+    await data.ConfigurationModel(
+        environment=env.id, version=version, date=datetime.datetime.now(), total=len(names), version_info={}
+    ).insert()
+    dryrun = await data.DryRun.create(env.id, version, total=len(names))
+    resource_ids = [ResourceIdStr(f"std::testing::NullResource[agent1,name={name}]") for name in names]
+    await data.DryRun.add_results(dryrun.id, [data.DryRunResult(resource_id=rid, changes={}) for rid in resource_ids])
+    assert [result.resource_id for result in await data.DryRun.get_results(dryrun.id)] == sorted(
+        resource_ids, key=lambda rid: (rid.lower(), rid)
+    )
+
+    # Users and roles
+    for name in names:
+        await data.Role(id=uuid.uuid4(), name=name).insert()
+        await data.User(
+            id=uuid.uuid4(), username=name, password_hash="not-a-hash", auth_method=model.AuthMethod.database
+        ).insert()
+    for name in names:
+        await data.Role.assign_role_to_user(username="alpha", environment=env.id, role=name)
+    roles = await data.Role.get_list(order_by_column="name")
+    assert [role.name for role in roles if role.name in names] == expected
+    users = await data.User.list_users_with_roles()
+    assert [user.username for user in users] == expected
+    assert (await data.Role.get_roles_for_user("alpha")).assignments == {env.id: expected}
+
+
 async def test_get_resources(init_dataclasses_and_load_schema):
     project = data.Project(name="test")
     await project.insert()

@@ -15,6 +15,7 @@ Contact: code@inmanta.com
 import base64
 import dataclasses
 import inspect
+import itertools
 import re
 import typing
 import uuid
@@ -31,10 +32,24 @@ from inmanta.data import get_session, get_session_factory, model
 from inmanta.deploy import state
 from sqlakeyset import Marker, Page, unserialize_bookmark
 from sqlakeyset.asyncio import select_page
-from sqlalchemy import Boolean, Row, Select, SQLColumnExpression, UnaryExpression, and_, func, not_, select, true
+from sqlalchemy import (
+    Boolean,
+    ColumnElement,
+    Enum,
+    Row,
+    Select,
+    SQLColumnExpression,
+    String,
+    UnaryExpression,
+    and_,
+    func,
+    not_,
+    select,
+    true,
+)
 from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.ext.hybrid import hybrid_property
-from sqlalchemy.orm import Mapper, query_expression, with_expression
+from sqlalchemy.orm import Mapper, QueryableAttribute, query_expression, with_expression
 from strawberry import relay, scalars
 from strawberry.relay import Node, NodeType
 from strawberry.scalars import JSON
@@ -546,9 +561,10 @@ class StrawberryOrder:
     default_order: typing.ClassVar[Mapping[str, UnaryExpression[typing.Any]]]
 
     @classmethod
-    def get_order_by(cls, order: "StrawberryOrder") -> UnaryExpression[typing.Any]:
+    def get_order_by(cls, order: "StrawberryOrder") -> Sequence[UnaryExpression[typing.Any]]:
         """
-        Returns an Expression to sort on the key and direction of the given order, using the sort keys of this class.
+        Returns the Expressions to sort on the key and direction of the given order, using the sort keys of this class.
+        A text column sorts case-insensitively: on its lowercase form first, then on the value itself.
         """
         snake_case_key = to_snake_case(order.key)
         if snake_case_key not in cls.key_to_column.keys():
@@ -556,10 +572,16 @@ class StrawberryOrder:
                 f"Invalid sort key provided expected one of {cls.key_to_column.keys()} instead got {snake_case_key}."
             )
         column = cls.key_to_column[snake_case_key]
+        is_text = (
+            isinstance(column, (ColumnElement, QueryableAttribute))
+            and isinstance(column.type, String)
+            and not isinstance(column.type, Enum)
+        )
+        sort_expressions: Sequence[SQLColumnExpression[typing.Any]] = [func.lower(column), column] if is_text else [column]
         if order.order == "asc":
-            return column.asc()
+            return [expression.asc() for expression in sort_expressions]
         elif order.order == "desc":
-            return column.desc()
+            return [expression.desc() for expression in sort_expressions]
         raise Exception(f"Invalid sort order provided expected asc or desc, got {order.order}.")
 
 
@@ -975,7 +997,7 @@ def add_filter_and_sort[*Ts](
     """
     for filter_component in filter:
         stmt = filter_component.apply_filter(stmt)
-    order_expressions: dict[str, UnaryExpression[typing.Any]] = {}
+    order_expressions: dict[str, Sequence[UnaryExpression[typing.Any]]] = {}
     if is_provided(order_by):
         for order in order_by:
             if order.key in order_expressions:
@@ -983,8 +1005,8 @@ def add_filter_and_sort[*Ts](
             order_expressions[order.key] = order_type.get_order_by(order)
     for default_key, order_expression in order_type.default_order.items():
         if default_key not in order_expressions:
-            order_expressions[default_key] = order_expression
-    stmt = stmt.order_by(*order_expressions.values())
+            order_expressions[default_key] = [order_expression]
+    stmt = stmt.order_by(*itertools.chain.from_iterable(order_expressions.values()))
     return stmt
 
 
