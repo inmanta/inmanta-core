@@ -28,7 +28,7 @@ from typing import Any, Optional, Union
 
 from pydantic import AnyUrl, ConfigDict, Field
 
-from inmanta.data.model import BaseModel
+from inmanta.types import BaseModel
 
 
 class License(BaseModel):
