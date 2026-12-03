@@ -597,15 +597,17 @@ class DatabaseStatusChecker:
 
         This method will check that the PostgreSQL version of the db server meets the required version if such a minimal
         required postgres version is configured under system_requirements->postgres_version in the compatibility file
-        (server.compatibility_file option).
+        (server.compatibility_file option). It also checks that no index depends on sort rules that changed since it was
+        built.
 
         These checks are performed before starting any slice e.g. to bail before any database migration is attempted
-        in case an incompatible PostgreSQL version is detected.
+        in case an incompatible PostgreSQL version or an outdated index is detected.
         """
         conn: asyncpg.Connection | None = None
         try:
             conn = await self._database_connectivity_check()
             await self._database_version_compatibility_check(conn)
+            await self._collation_version_check(conn)
             await self._log_database_replication_status(conn)
         finally:
             if conn is not None:
@@ -720,6 +722,81 @@ class DatabaseStatusChecker:
                     f"{required_postgresql_version}."
                 )
         LOGGER.info("Database is running PostgreSQL server version %s.", database_postgresql_version)
+
+    async def _collation_version_check(self, conn: asyncpg.Connection) -> None:
+        """
+        Check that no index sorts text with rules that changed since the index was built.
+
+        The database's default collation takes its sort rules from a library of the operating system of the database
+        server, such as glibc, and an upgrade of that library can change them. An index on a text column that was built
+        with the old rules then fails to find some of its rows. PostgreSQL records the version of these rules for the
+        database and reports the version in use now. An index whose columns all use the C or POSIX collation doesn't
+        depend on them: these compare bytewise.
+
+        When the versions differ and no index depends on the rules, the new version is recorded, so that PostgreSQL stops
+        warning about it on every connection.
+
+        :param conn: the connection to use to query the db
+        :raises ServerStartFailure: If the versions differ and an index depends on a collation other than C or POSIX.
+        """
+        server_version_num = await conn.fetchval("SHOW server_version_num")
+        assert isinstance(server_version_num, str)
+        if int(server_version_num) < 150000:
+            LOGGER.debug("Skipping the collation version check: PostgreSQL only records collation versions from version 15.")
+            return
+        record = await conn.fetchrow("""
+            SELECT
+                quote_ident(datname) AS name,
+                datcollversion AS recorded,
+                pg_database_collation_actual_version(oid) AS actual
+            FROM pg_database
+            WHERE datname = current_database()
+            """)
+        assert record is not None
+        if record["recorded"] is None or record["actual"] is None or record["recorded"] == record["actual"]:
+            return
+
+        indexes = await conn.fetchval("""
+            SELECT string_agg(quote_ident(n.nspname) || '.' || quote_ident(c.relname), ', ' ORDER BY n.nspname, c.relname)
+            FROM pg_index AS i
+            INNER JOIN pg_class AS c ON c.oid = i.indexrelid
+            INNER JOIN pg_namespace AS n ON n.oid = c.relnamespace
+            WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+                AND EXISTS (
+                    SELECT 1
+                    FROM unnest(i.indcollation::oid[]) AS key_collation(oid)
+                    WHERE key_collation.oid <> 0 AND key_collation.oid NOT IN ('"C"'::regcollation, '"POSIX"'::regcollation)
+                )
+            """)
+        database = record["name"]
+        assert isinstance(database, str)
+        if indexes is not None:
+            raise protocol.ServerStartFailure(
+                f"The sort rules of the collation of database {database} changed from version {record['recorded']} to "
+                f"{record['actual']}, e.g. after an upgrade of the operating system of the database server. These indexes "
+                f"were built with the old rules and may no longer find some of their rows: {indexes}. Rebuild them with "
+                f"`REINDEX INDEX <index>;`, or all indexes at once with `REINDEX DATABASE {database};`, then record the new "
+                f"version with `ALTER DATABASE {database} REFRESH COLLATION VERSION;`, before starting the Inmanta server."
+            )
+        try:
+            await conn.execute(f"ALTER DATABASE {database} REFRESH COLLATION VERSION")
+        except asyncpg.InsufficientPrivilegeError:
+            LOGGER.warning(
+                "The sort rules of the collation of database %s changed from version %s to %s. No index depends on them, "
+                "but user %s can't record the new version. Run `ALTER DATABASE %s REFRESH COLLATION VERSION;` as the "
+                "owner of the database to stop PostgreSQL from warning about it.",
+                database,
+                record["recorded"],
+                record["actual"],
+                opt.db_username.get(),
+                database,
+            )
+        else:
+            LOGGER.info(
+                "Recorded version %s of the sort rules of the collation of database %s: no index depends on them.",
+                record["actual"],
+                database,
+            )
 
     async def _log_database_replication_status(self, conn: asyncpg.Connection) -> None:
         """

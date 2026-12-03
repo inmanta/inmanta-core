@@ -1,0 +1,9 @@
+description: >
+  The orchestrator refuses to start when the sort rules of the database's collation changed, e.g. after an upgrade of the
+  operating system of the database server, and an index still depends on them. When no index depends on them, it records
+  the new version of the rules.
+issue-nr: 10824
+change-type: minor
+destination-branches: [master]
+sections:
+  minor-improvement: "{{description}}"
