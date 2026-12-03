@@ -641,7 +641,7 @@ def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnT
 
 
 @stable_api
-def custom_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
+def protocol_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
     """
     The API boundary encoder, extended with the values a compile produces: an Unknown is written as its marker string and
     a reference is rejected. This is the encoder json_encode uses.
@@ -663,9 +663,9 @@ def custom_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, 
 
 @stable_api
 def json_encode(value: object, tz_aware: bool = True) -> str:
-    """Encode a value as json, with custom_json_encoder for the types json itself does not support."""
+    """Encode a value as json, with protocol_json_encoder for the types json itself does not support."""
     # see json_encode in tornado.escape
-    return json.dumps(value, default=functools.partial(custom_json_encoder, tz_aware=tz_aware)).replace("</", "<\\/")
+    return json.dumps(value, default=functools.partial(protocol_json_encoder, tz_aware=tz_aware)).replace("</", "<\\/")
 
 
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:
@@ -1181,7 +1181,7 @@ def make_attribute_hash(resource_id: "ResourceId", attributes: Mapping[str, obje
     """
     character = json.dumps(
         {k: v for k, v in attributes.items() if k not in ["id", "requires", "provides", "version"]},
-        default=custom_json_encoder,
+        default=protocol_json_encoder,
         sort_keys=True,  # sort the keys for stable hashes when using dicts, see #5306
     )
     m = hashlib.md5()

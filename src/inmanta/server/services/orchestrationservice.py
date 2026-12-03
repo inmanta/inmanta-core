@@ -42,7 +42,7 @@ from inmanta.dto.code import InmantaModule as InmantaModuleDTO
 from inmanta.dto.code import InmantaModuleName
 from inmanta.dto.desiredstate import DesiredStateVersion, PromoteTriggerMethod
 from inmanta.dto.diff import ResourceDiff
-from inmanta.dto.pip import PipConfig
+from inmanta.dto.install import PipConfig
 from inmanta.dto.resource import Resource as ResourceDTO
 from inmanta.dto.resource import ResourceMinimal
 from inmanta.dto.scheduler import SchedulerStatusReport
