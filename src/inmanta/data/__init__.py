@@ -54,12 +54,13 @@ import inmanta.protocol
 import inmanta.types
 from crontab import CronTab
 from inmanta import const, resources, util
-from inmanta.const import NAME_RESOURCE_ACTION_LOGGER, AgentStatus, LogLevel, ResourceState
+from inmanta.const import AgentStatus, ResourceState
 from inmanta.data import model as m
 from inmanta.data import schema
 from inmanta.data.model import AttributeStateChange, AuthMethod, BaseModel, PagingBoundaries, PipConfig, ReleasedResourceState
 from inmanta.data.sqlalchemy import AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles
 from inmanta.deploy import state
+from inmanta.dto.log import LogLine as LogLine  # noqa: F401  kept importable as data.LogLine
 from inmanta.protocol.exceptions import BadRequest, NotFound
 from inmanta.server import config
 from inmanta.stable_api import stable_api
@@ -71,7 +72,6 @@ from inmanta.types import (
     ResourceVersionIdStr,
     api_boundary_datetime_normalizer,
 )
-from inmanta.util import parse_timestamp
 from inmanta.vendor import pyformance
 from sqlalchemy import URL, AdaptedConnection, NullPool
 from sqlalchemy.dialects import registry
@@ -107,7 +107,9 @@ APILIMIT = 1000
 # Used as the 'default' parameter value for the Field class, when no default value has been set
 default_unset = object()
 
-PRIMITIVE_SQL_TYPES = Union[str, int, bool, datetime.datetime, UUID]
+# Defined in inmanta.types so that code that only needs the alias, such as the DTOs, does not have to import the database
+# access layer. Kept importable here because all its call sites are database code.
+PRIMITIVE_SQL_TYPES = inmanta.types.PRIMITIVE_SQL_TYPES
 
 # Building a TypeAdapter compiles a validator, so build the ones used per value once.
 BOOL_ADAPTER: pydantic.TypeAdapter[bool] = pydantic.TypeAdapter(bool)
@@ -1175,25 +1177,6 @@ class Field(Generic[T]):
         )
 
 
-class DataDocument:
-    """
-    A baseclass for objects that represent data in inmanta. The main purpose of this baseclass is to group dict creation
-    logic. These documents are not stored in the database
-    (use BaseDocument for this purpose). It provides a to_dict method that the inmanta rpc can serialize. You can store
-    DataDocument children in BaseDocument fields, they will be serialized to dict. However, on retrieval this is not
-    performed.
-    """
-
-    def __init__(self, **kwargs: object) -> None:
-        self._data = kwargs
-
-    def to_dict(self) -> JsonType:
-        """
-        Return a dict representation of this object.
-        """
-        return self._data
-
-
 class InvalidAttribute(Exception):
     def __init__(self, message: str) -> None:
         super().__init__(message)
@@ -1907,7 +1890,7 @@ class BaseDocument(metaclass=DocumentMeta):
         if isinstance(value, dict):
             return json_encode(value)
 
-        if isinstance(value, (DataDocument, BaseModel)):
+        if isinstance(value, BaseModel):
             return json_encode(value)
 
         if isinstance(value, list):
@@ -4042,82 +4025,6 @@ class Compile(BaseDocument):
         return out
 
 
-class LogLine(DataDocument):
-    """
-    LogLine data document.
-
-    An instance of this class only has one attribute: _data.
-    This unique attribute is a dict, with the following keys:
-        - msg: the message to write to logs (value type: str)
-        - args: the args that can be passed to the logger (value type: list)
-        - level: the log level of the message (value type: str, example: "CRITICAL")
-        - kwargs: the key-word args that were used to generate the log (value type: list)
-        - timestamp: the time at which the LogLine was created (value type: datetime.datetime)
-    """
-
-    @property
-    def msg(self) -> str:
-        return self._data["msg"]
-
-    @property
-    def args(self) -> list:
-        return self._data["args"]
-
-    @property
-    def log_level(self) -> LogLevel:
-        level: str = self._data["level"]
-        return LogLevel[level]
-
-    @property
-    def timestamp(self) -> datetime.datetime:
-        return cast(datetime.datetime, self._data["timestamp"])
-
-    def write_to_logger(self, logger: logging.Logger) -> None:
-        logger.log(self.log_level.to_int, self.msg, *self.args)
-
-    def write_to_logger_for_resource(
-        self, agent: str, resource_version_string: ResourceVersionIdStr, exc_info: bool = False
-    ) -> None:
-        logging.getLogger(NAME_RESOURCE_ACTION_LOGGER).getChild(agent).log(
-            self.log_level.to_int, "resource %s: %s", resource_version_string, self._data["msg"], exc_info=exc_info
-        )
-
-    @classmethod
-    def log(
-        cls,
-        level: Union[int, const.LogLevel],
-        msg: str,
-        timestamp: Optional[datetime.datetime] = None,
-        **kwargs: object,
-    ) -> "LogLine":
-        if timestamp is None:
-            timestamp = datetime.datetime.now().astimezone()
-
-        log_line = msg
-        if kwargs:
-            try:
-                log_line = msg % kwargs
-            except (KeyError, TypeError, ValueError):
-                if inmanta.RUNNING_TESTS:
-                    raise
-                # A log call must not fail the action that logs: keep the message unformatted
-                LOGGER.warning("Failed to format log message %r with %r", msg, kwargs, exc_info=True)
-        return cls(level=LogLevel(level).name, msg=log_line, args=[], kwargs=kwargs, timestamp=timestamp)
-
-    def __getstate__(self) -> str:
-        if "timestamp" not in self._data:
-            self._data["timestamp"] = datetime.datetime.now().astimezone()
-        # make pickle use json to keep leaking stuff
-        # Will make the objects into json-like things
-        # This method exists only to keep IPC light compatible with the json based RPC
-        return json_encode(self._data)
-
-    def __setstate__(self, state: str) -> None:
-        # This method exists only to keep IPC light compatible with the json based RPC
-        self._data = json.loads(state)
-        self._data["timestamp"] = parse_timestamp(cast(str, self._data["timestamp"]))
-
-
 @stable_api
 class ResourceAction(BaseDocument):
     """
@@ -5428,9 +5335,8 @@ class ResourceSet(BaseDocument):
         :param connection: The connection to use.
         :return: Maps the id of a resource to the ids of the removed resources it requires.
         """
-        # The CTEs are materialized and use set differences, so that each of them is evaluated only once. Otherwise, the
-        # planner may re-evaluate them for every resource set of the new version when the table statistics are outdated.
-        query = """
+        # The CTE is materialized and uses a set difference, so that it is evaluated only once.
+        removed_resources_query = """
             WITH replaced_resource_sets AS MATERIALIZED (
                 -- The resource sets that were updated or deleted by the partial export
                 SELECT base_rscm.resource_set
@@ -5442,37 +5348,52 @@ class ResourceSet(BaseDocument):
                 FROM public.resource_set_configuration_model AS rscm
                 WHERE rscm.environment=$1
                     AND rscm.model=$2
-            ), removed_resources AS MATERIALIZED (
-                -- The resources of the replaced resource sets that are not present in the updated resource sets
-                SELECT base_r.resource_id
-                FROM replaced_resource_sets AS replaced
-                INNER JOIN public.resource AS base_r
-                    ON base_r.environment=$1
-                    AND base_r.resource_set=replaced.resource_set
-                EXCEPT
-                SELECT r.resource_id
-                FROM public.resource AS r
-                WHERE r.environment=$1
-                    AND r.resource_set=ANY($4::uuid[])
             )
-            SELECT r.resource_id AS resource_id_dependent, removed.resource_id AS resource_id_dependency
-            FROM removed_resources AS removed
-            -- This containment query is served by the resource_attributes_index GIN index
+            -- The resources of the replaced resource sets that are not present in the updated resource sets
+            SELECT base_r.resource_id
+            FROM replaced_resource_sets AS replaced
+            INNER JOIN public.resource AS base_r
+                ON base_r.environment=$1
+                AND base_r.resource_set=replaced.resource_set
+            EXCEPT
+            SELECT r.resource_id
+            FROM public.resource AS r
+            WHERE r.environment=$1
+                AND r.resource_set=ANY($4::uuid[])
+        """
+        # The removed resources are passed as an array parameter, so that the membership test is a hashed filter on each
+        # requires relationship. A join is not used, because the planner can't estimate the size of the new version.
+        requires_to_deleted_resources_query = """
+            SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
+            FROM public.resource_set_configuration_model AS rscm
             INNER JOIN public.resource AS r
-                ON r.environment=$1
-                AND r.attributes @> jsonb_build_object('requires', jsonb_build_array(removed.resource_id))
-            INNER JOIN public.resource_set_configuration_model AS rscm
-                ON rscm.environment=r.environment
-                AND rscm.resource_set=r.resource_set
+                ON r.environment=rscm.environment
+                AND r.resource_set=rscm.resource_set
+            CROSS JOIN LATERAL jsonb_array_elements_text(
+                COALESCE(r.attributes->'requires', '[]'::jsonb)
+            ) AS req(resource_id_dependency)
+            WHERE rscm.environment=$1
                 AND rscm.model=$2
+                AND rscm.resource_set <> ALL($3::uuid[])
+                AND req.resource_id_dependency = ANY($4::text[])
         """
         with pyformance.timer("sql.get_requires_on_removed_resources").time():
-            records = await cls._fetch_query(
-                query,
+            removed = await cls._fetch_query(
+                removed_resources_query,
                 cls._get_value(environment),
                 cls._get_value(version),
                 cls._get_value(base_version),
                 cls._get_value(list(resource_set_ids)),
+                connection=connection,
+            )
+            if not removed:
+                return {}
+            records = await cls._fetch_query(
+                requires_to_deleted_resources_query,
+                cls._get_value(environment),
+                cls._get_value(version),
+                cls._get_value(list(resource_set_ids)),
+                [record["resource_id"] for record in removed],
                 connection=connection,
             )
         result: dict[ResourceIdStr, set[ResourceIdStr]] = defaultdict(set)
@@ -7255,6 +7176,21 @@ class DiscoveredResource(BaseDocument):
     values: dict[str, object]
 
     __primary_key__ = ("environment", "discovered_resource_id")
+
+    @classmethod
+    def from_dto(cls, dto: m.DiscoveredResourceInput, environment: uuid.UUID) -> "DiscoveredResource":
+        """Build a DAO from the DTO the API received."""
+        parsed_id: resources.Id = resources.Id.parse_id(dto.discovered_resource_id)
+        return cls(
+            discovered_resource_id=dto.discovered_resource_id,
+            resource_type=parsed_id.entity_type,
+            agent=parsed_id.agent_name,
+            resource_id_value=parsed_id.attribute_value,
+            values=dto.values,
+            discovered_at=datetime.datetime.now(),
+            environment=environment,
+            discovery_resource_id=dto.discovery_resource_id,
+        )
 
     def to_dto(self) -> m.DiscoveredResourceOutput:
         return m.DiscoveredResourceOutput(

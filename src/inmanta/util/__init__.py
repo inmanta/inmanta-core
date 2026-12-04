@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import pathlib
+import pkgutil
 import socket
 import threading
 import time
@@ -43,7 +44,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coro
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from logging import Logger
-from types import TracebackType
+from pkgutil import ModuleInfo
+from types import ModuleType, TracebackType
 from typing import TYPE_CHECKING, BinaryIO, Generic, Optional, TypeVar, Union
 
 import asyncpg
@@ -57,12 +59,13 @@ import packaging.utils
 import pydantic_core
 from crontab import CronTab
 from inmanta import const, types
+from inmanta.execute.util import Unknown
 from inmanta.stable_api import stable_api
 from inmanta.types import JsonType, PrimitiveTypes, ReturnTypes
 from packaging.utils import NormalizedName
 
 if TYPE_CHECKING:
-    from inmanta.data.model import ResourceId
+    from inmanta.dto.discovery import ResourceId
 
 LOGGER = logging.getLogger(__name__)
 SALT_SIZE = 16
@@ -116,6 +119,49 @@ def ensure_directory_exist(directory: str, *subdirs: str) -> str:
 
 def is_sub_dict(subdct: dict[PrimitiveTypes, PrimitiveTypes], dct: dict[PrimitiveTypes, PrimitiveTypes]) -> bool:
     return not any(True for k, v in subdct.items() if k not in dct or dct[k] != v)
+
+
+def iter_namespace(ns_pkg: ModuleType) -> Iterator[ModuleInfo]:
+    """From python docs https://packaging.python.org/guides/creating-and-discovering-plugins/"""
+    # Specifying the second argument (prefix) to iter_modules makes the
+    # returned name an absolute name instead of a relative one. This allows
+    # import_module to work without having to do additional modification to
+    # the name.
+    return pkgutil.iter_modules(ns_pkg.__path__, ns_pkg.__name__ + ".")
+
+
+# Cache field for available extensions
+_available_extensions: Optional[dict[str, str]] = None
+
+
+def get_available_extensions() -> dict[str, str]:
+    """
+    Returns a dictionary of all available inmanta extensions.
+    The key contains the name of the extension and the value the fully qualified path to the python package.
+
+    This only inspects the inmanta_ext namespace package, so it lives here rather than on the server bootloader: the
+    compiler needs it to protect extension packages in a venv, and should not have to import the server to get it.
+    """
+    global _available_extensions
+    if _available_extensions is None:
+        try:
+            inmanta_ext = importlib.import_module(const.EXTENSION_NAMESPACE)
+        except ModuleNotFoundError:
+            # This only happens when a test case creates and activates a new venv
+            return {}
+        else:
+            _available_extensions = {
+                name[len(const.EXTENSION_NAMESPACE) + 1 :]: name for finder, name, ispkg in iter_namespace(inmanta_ext)
+            }
+    return dict(_available_extensions)
+
+
+def reset_available_extensions_cache() -> None:
+    """
+    Forget the discovered extensions, so that the next call inspects the current virtual environment again.
+    """
+    global _available_extensions
+    _available_extensions = None
 
 
 def strtobool(val: str) -> bool:
@@ -525,36 +571,10 @@ class JSONSerializable(ABC):
         raise NotImplementedError()
 
 
-@stable_api
-def internal_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
+def _encode_common_types(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
     """
-    A custom json encoder that knows how to encode other types commonly used by Inmanta from standard python libraries. This
-    encoder is meant to be used internally.
-    """
-    if isinstance(o, datetime.datetime):
-        # Internally, all naive datetime instances are assumed local. Returns ISO timestamp with explicit timezone offset.
-        return _custom_json_encoder(o if o.tzinfo is not None else o.astimezone())
-
-    return _custom_json_encoder(o)
-
-
-@stable_api
-def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    A custom json encoder that knows how to encode other types commonly used by Inmanta from standard python libraries. This
-    encoder is meant to be used for API boundaries.
-    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
-    """
-    if isinstance(o, datetime.datetime):
-        # Accross API boundaries, all naive datetime instances are assumed UTC.
-        return datetime_iso_format(o, tz_aware=tz_aware)
-
-    return _custom_json_encoder(o)
-
-
-def _custom_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    A custom json encoder that knows how to encode other types commonly used by Inmanta from standard python libraries
+    Encode the types every Inmanta json encoder supports. A datetime is written as is, naive or not: the public encoders
+    below differ in how they interpret a naive datetime before they delegate to this one.
     """
     if isinstance(o, JSONSerializable):
         return o.json_serialization_step()
@@ -580,9 +600,7 @@ def _custom_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
         # Logs can push exceptions through RPC. Return a string representation.
         return str(o)
 
-    from inmanta.data.model import BaseModel
-
-    if isinstance(o, (BaseModel, pydantic.BaseModel)):
+    if isinstance(o, pydantic.BaseModel):
         return o.model_dump(by_alias=True)
 
     if dataclasses.is_dataclass(o) and not isinstance(o, type):
@@ -590,6 +608,61 @@ def _custom_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
 
     LOGGER.error("Unable to serialize %s", o)
     raise TypeError(repr(o) + " is not JSON serializable")
+
+
+@stable_api
+def internal_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
+    """
+    Json encoder for values that stay inside the orchestrator, e.g. the ones stored in the database. A naive datetime is
+    taken to be local time and written with an explicit offset.
+    """
+    if isinstance(o, datetime.datetime):
+        # Internally, all naive datetime instances are assumed local. Returns ISO timestamp with explicit timezone offset.
+        return _encode_common_types(o if o.tzinfo is not None else o.astimezone())
+
+    return _encode_common_types(o)
+
+
+@stable_api
+def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
+    """
+    Json encoder for values that cross the API. A naive datetime is taken to be UTC.
+
+    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
+    """
+    if isinstance(o, datetime.datetime):
+        # Accross API boundaries, all naive datetime instances are assumed UTC.
+        return datetime_iso_format(o, tz_aware=tz_aware)
+
+    return _encode_common_types(o)
+
+
+@stable_api
+def protocol_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
+    """
+    The API boundary encoder, extended with the values a compile produces: an Unknown is written as its marker string and
+    a reference is rejected. This is the encoder json_encode uses.
+
+    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
+    """
+    # Not at module scope: inmanta.references imports this module
+    from inmanta.references import Reference
+
+    if isinstance(o, Unknown):
+        return const.UNKNOWN_STRING
+
+    if isinstance(o, Reference):
+        # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
+        raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
+
+    return api_boundary_json_encoder(o, tz_aware)
+
+
+@stable_api
+def json_encode(value: object, tz_aware: bool = True) -> str:
+    """Encode a value as json, with protocol_json_encoder for the types json itself does not support."""
+    # see json_encode in tornado.escape
+    return json.dumps(value, default=functools.partial(protocol_json_encoder, tz_aware=tz_aware)).replace("</", "<\\/")
 
 
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:
@@ -1103,11 +1176,9 @@ def make_attribute_hash(resource_id: "ResourceId", attributes: Mapping[str, obje
     """
     This method returns the attribute hash for the attributes of the given resource.
     """
-    from inmanta.protocol.common import custom_json_encoder
-
     character = json.dumps(
         {k: v for k, v in attributes.items() if k not in ["id", "requires", "provides", "version"]},
-        default=custom_json_encoder,
+        default=protocol_json_encoder,
         sort_keys=True,  # sort the keys for stable hashes when using dicts, see #5306
     )
     m = hashlib.md5()
