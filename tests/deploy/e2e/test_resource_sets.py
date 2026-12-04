@@ -2608,6 +2608,14 @@ async def test_put_partial_requires_cycle(server, client, environment, clienthel
             {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["s1"], "a2": ["a3"]},
             {"s1": {"a2"}, "a2": {"a3"}},
         ),
+        # The new requires are a1 -> s1, a2 -> a3 and a3 -> s4. Dependent a2 is reachable from dependency s1, so all
+        # requires between the resources reachable from s1, a3 or s4 are returned, including a3 -> s4, which can't be
+        # part of a cycle because s4 doesn't reach any dependent of a new requires relationship.
+        (
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["s1"], "a2": ["a3"], "a3": ["s4"]},
+            {"s1": {"a2"}, "a2": {"a3"}, "a3": {"s4"}},
+        ),
         # The new requires is a1 -> a2. Dependent a1 is not reachable from dependency a2.
         (
             {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
