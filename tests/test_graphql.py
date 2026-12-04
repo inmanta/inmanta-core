@@ -433,11 +433,13 @@ async def test_query_environments_sorted_case_insensitively(server, client, orde
     result = await client.project_create(name="project")
     assert result.code == 200
     project_id = result.result["data"]["id"]
-    names = ["agent1", "Agent2", "agent-a", "agent_b", "internal", "Internal2", "Zeta", "alpha", "Alpha"]
+    names = ["dev1", "Dev2", "dev-a", "dev_b", "prod", "Prod2", "Zeta", "staging", "Staging"]
     for name in names:
         result = await client.environment_create(project_id=project_id, name=name)
         assert result.code == 200
-    expected = sorted(names, key=lambda name: (name.lower(), name), reverse=order == "desc")
+    expected = ["dev-a", "dev1", "Dev2", "dev_b", "prod", "Prod2", "Staging", "staging", "Zeta"]
+    if order == "desc":
+        expected.reverse()
 
     query = """
 {

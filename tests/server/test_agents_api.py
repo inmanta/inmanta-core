@@ -239,7 +239,9 @@ async def test_agents_paging_case_insensitive(server, client, environment: str, 
     names = ["agent1", "Agent2", "agent-a", "agent_b", "internal", "Internal2", "Zeta", "alpha", "Alpha"]
     for name in names:
         await data.Agent(environment=uuid.UUID(environment), name=name).insert()
-    expected = sorted(names, key=lambda name: (name.lower(), name), reverse=order == "DESC")
+    expected = ["agent-a", "agent1", "Agent2", "agent_b", "Alpha", "alpha", "internal", "Internal2", "Zeta"]
+    if order == "DESC":
+        expected.reverse()
 
     result = await client.get_agents(environment, limit=2, sort=f"name.{order}")
     assert result.code == 200

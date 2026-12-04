@@ -930,12 +930,10 @@ async def test_order_by_validation(init_dataclasses_and_load_schema):
 
 async def test_lists_sort_text_case_insensitively(init_dataclasses_and_load_schema):
     """
-    Verify that the lists users see sort text on its lowercase form first and on the value itself second, whatever
-    the collation of the database.
+    Verify that the lists users see sort text on its lowercase form first and on the value itself second.
     """
     names = ["agent1", "Agent2", "agent-a", "agent_b", "internal", "Internal2", "Zeta", "alpha", "Alpha"]
-    expected = sorted(names, key=lambda name: (name.lower(), name))
-    assert expected == ["agent-a", "agent1", "Agent2", "agent_b", "Alpha", "alpha", "internal", "Internal2", "Zeta"]
+    expected = ["agent-a", "agent1", "Agent2", "agent_b", "Alpha", "alpha", "internal", "Internal2", "Zeta"]
 
     # get_list on a text column
     for name in names:
@@ -961,11 +959,16 @@ async def test_lists_sort_text_case_insensitively(init_dataclasses_and_load_sche
         environment=env.id, version=version, date=datetime.datetime.now(), total=len(names), version_info={}
     ).insert()
     dryrun = await data.DryRun.create(env.id, version, total=len(names))
-    resource_ids = [ResourceIdStr(f"std::testing::NullResource[agent1,name={name}]") for name in names]
-    await data.DryRun.add_results(dryrun.id, [data.DryRunResult(resource_id=rid, changes={}) for rid in resource_ids])
-    assert [result.resource_id for result in await data.DryRun.get_results(dryrun.id)] == sorted(
-        resource_ids, key=lambda rid: (rid.lower(), rid)
-    )
+
+    def resource_id(name: str) -> ResourceIdStr:
+        return ResourceIdStr(f"std::testing::NullResource[agent1,name={name}]")
+
+    await data.DryRun.add_results(dryrun.id, [data.DryRunResult(resource_id=resource_id(name), changes={}) for name in names])
+    # "internal2]" sorts before "internal]" because "2" sorts before "]"
+    expected_by_resource_id = ["agent-a", "agent1", "Agent2", "agent_b", "Alpha", "alpha", "Internal2", "internal", "Zeta"]
+    assert [result.resource_id for result in await data.DryRun.get_results(dryrun.id)] == [
+        resource_id(name) for name in expected_by_resource_id
+    ]
 
     # Users and roles
     for name in names:
