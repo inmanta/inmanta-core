@@ -2,4 +2,3 @@ description: Added a test that fails if the database access layer, the server, t
 change-type: patch
 destination-branches:
   - master
-  - iso9
