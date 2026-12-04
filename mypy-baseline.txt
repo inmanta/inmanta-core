@@ -459,12 +459,10 @@ src/inmanta/data/dataview.py:0: error: Argument 1 to "parse_id" of "Id" has inco
 src/inmanta/data/dataview.py:0: error: Return type "Sequence[dict[str, str]]" of "construct_dtos" incompatible with return type "Sequence[DiscoveredResourceOutput]" in supertype "DataView"  [override]
 src/inmanta/data/dataview.py:0: error: Unsupported left operand type for + ("object")  [operator]
 src/inmanta/data/dataview.py:0: error: Unsupported left operand type for + ("object")  [operator]
-src/inmanta/data/model.py:0: error: Argument 1 of "__setstate__" is incompatible with supertype "pydantic.main.BaseModel"; supertype defines the argument type as "dict[Any, Any]"  [override]
-src/inmanta/data/model.py:0: error: Function is missing a type annotation  [no-untyped-def]
-src/inmanta/data/model.py:0: error: Return type "str" of "__getstate__" incompatible with return type "dict[Any, Any]" in supertype "pydantic.main.BaseModel"  [override]
-src/inmanta/data/model.py:0: error: Unused "type: ignore" comment, use narrower [prop-decorator] instead of [misc] code  [unused-ignore]
-src/inmanta/data/model.py:0: note: See https://mypy.readthedocs.io/en/stable/common_issues.html#incompatible-overrides
-src/inmanta/data/model.py:0: note: This violates the Liskov substitution principle
+src/inmanta/dto/diff.py:0: error: Argument 1 of "__setstate__" is incompatible with supertype "pydantic.main.BaseModel"; supertype defines the argument type as "dict[Any, Any]"  [override]
+src/inmanta/dto/diff.py:0: error: Return type "str" of "__getstate__" incompatible with return type "dict[Any, Any]" in supertype "pydantic.main.BaseModel"  [override]
+src/inmanta/dto/diff.py:0: note: See https://mypy.readthedocs.io/en/stable/common_issues.html#incompatible-overrides
+src/inmanta/dto/diff.py:0: note: This violates the Liskov substitution principle
 src/inmanta/data/schema.py:0: error: No overload variant of "set" matches argument type "object"  [call-overload]
 src/inmanta/data/schema.py:0: error: Returning Any from function declared to return "bool"  [no-any-return]
 src/inmanta/data/schema.py:0: error: Returning Any from function declared to return "set[int]"  [no-any-return]
@@ -645,7 +643,6 @@ src/inmanta/model.py:0: error: Call to untyped function "ReferenceValue" in type
 src/inmanta/model.py:0: error: Function is missing a type annotation  [no-untyped-def]
 src/inmanta/model.py:0: error: No return value expected  [return-value]
 src/inmanta/model.py:0: error: Value expression in dictionary comprehension has incompatible type "None"; expected type "Attribute"  [misc]
-src/inmanta/module.py:0: error: Argument 1 to "Metadata" has incompatible type "**Mapping[str, object]"; expected "bool"  [arg-type]
 src/inmanta/module.py:0: error: Argument 1 to "Metadata" has incompatible type "**Mapping[str, object]"; expected "str | None"  [arg-type]
 src/inmanta/module.py:0: error: Argument 1 to "Metadata" has incompatible type "**Mapping[str, object]"; expected "str"  [arg-type]
 src/inmanta/module.py:0: error: Missing type arguments for generic type "ModuleLike"  [type-arg]
@@ -665,7 +662,6 @@ src/inmanta/module.py:0: error: Missing type arguments for generic type Module  
 src/inmanta/module.py:0: error: Missing type arguments for generic type Module  [type-arg]
 src/inmanta/module.py:0: error: Missing type arguments for generic type Module  [type-arg]
 src/inmanta/module.py:0: error: Returning Any from function declared to return "Mapping[str, object]"  [no-any-return]
-src/inmanta/moduletool.py:0: error: "Module[Any]" has no attribute "is_editable"  [attr-defined]
 src/inmanta/moduletool.py:0: error: Argument 1 to "get_project_for_module" of "ModuleTool" has incompatible type "None"; expected "str"  [arg-type]
 src/inmanta/moduletool.py:0: error: Missing type arguments for generic type "ModuleLike"  [type-arg]
 src/inmanta/moduletool.py:0: error: Missing type arguments for generic type Module  [type-arg]
@@ -946,7 +942,6 @@ src/inmanta/resources.py:0: error: Returning Any from function declared to retur
 src/inmanta/server/agentmanager.py:0: error: Call to untyped function "get_status" in typed context  [no-untyped-call]
 src/inmanta/server/agentmanager.py:0: error: Item "None" of "Sequence[Agent] | None" has no attribute "__iter__" (not iterable)  [union-attr]
 src/inmanta/server/agentmanager.py:0: error: Value of type "dict[str, Any] | None" is not indexable  [index]
-src/inmanta/server/bootloader.py:0: error: Incompatible return value type (got "Iterator[ModuleInfo]", expected "Generator[ModuleInfo, None, None]")  [return-value]
 src/inmanta/server/config.py:0: error: Cannot infer value of type parameter "T" of "Option"  [misc]
 src/inmanta/server/config.py:0: error: Cannot infer value of type parameter "T" of "Option"  [misc]
 src/inmanta/server/config.py:0: error: Cannot infer value of type parameter "T" of "Option"  [misc]
