@@ -23,6 +23,7 @@ import json
 import logging
 import operator
 import os
+import pathlib
 import re
 import subprocess
 import sys
@@ -41,7 +42,7 @@ from enum import Enum
 from functools import reduce
 from importlib.abc import Loader
 from importlib.metadata import PackageNotFoundError
-from io import BytesIO, TextIOWrapper
+from io import BytesIO, StringIO, TextIOWrapper
 from itertools import chain
 from subprocess import CalledProcessError
 from tarfile import TarFile
@@ -53,7 +54,7 @@ import pydantic
 import yaml
 from pydantic import BaseModel, Field, NameEmail, StringConstraints, ValidationError, field_validator
 
-import inmanta.data.model
+import inmanta.util
 import packaging.requirements
 import packaging.utils
 import packaging.version
@@ -62,6 +63,8 @@ from inmanta.ast import CompilerException, LocatableString, Location, Namespace,
 from inmanta.ast.blocks import BasicBlock
 from inmanta.ast.statements import BiStatement, DefinitionStatement, DynamicStatement, Statement
 from inmanta.ast.statements.define import DefineImport
+from inmanta.dto.environment import EnvSettingType
+from inmanta.dto.install import PipConfig
 from inmanta.file_parser import PreservativeYamlParser, RequirementsTxtParser
 from inmanta.parser import plyInmantaParser
 from inmanta.parser.plyInmantaParser import cache_manager
@@ -74,8 +77,17 @@ from ruamel.yaml.comments import CommentedMap
 
 LOGGER = logging.getLogger(__name__)
 
+# An absolute path on disk
 Path = NewType("Path", str)
+# A fully qualified python module name, e.g. inmanta_plugins.std.x
 ModuleName = NewType("ModuleName", str)
+# The path of a file relative to the root of its module's python package tree, in posix form, e.g.
+# inmanta_plugins/std/x.py
+PackagePath = NewType("PackagePath", str)
+# The absolute path of a python file in a module and the fully qualified name of the python module it defines
+type PluginFile = tuple[Path, ModuleName]
+# The path of a file in its module's python package tree and the content of the file
+type TransportedFile = tuple[PackagePath, bytes]
 
 T = TypeVar("T")
 TModule = TypeVar("TModule", bound="Module")
@@ -666,8 +678,7 @@ class ModuleV2Source(ModuleSource["ModuleV2"]):
 
     @classmethod
     def get_package_name_for(cls, module_name: str) -> str:
-        module_name = module_name.replace("_", "-")
-        return f"{ModuleV2.PKG_NAME_PREFIX}{module_name}"
+        return inmanta.util.get_python_package_name_for(module_name)
 
     @classmethod
     def get_namespace_package_name(cls, module_name: str) -> str:
@@ -1096,8 +1107,6 @@ class Metadata(BaseModel):
 
     name: str
     description: Optional[str] = None
-    freeze_recursive: bool = False
-    freeze_operator: str = Field(default="~=", pattern=FreezeOperator.get_regex_for_validation())
 
     _raw_parser: typing.ClassVar[type[RawParser]]
 
@@ -1214,12 +1223,6 @@ class ModuleV1Metadata(ModuleMetadata, MetadataFieldRequires):
       is based on the install_mode setting of the project. Modules and projects can constrain a version in the
       requires setting. Similar to the module, version constraints are defined using
       `PEP440 syntax <https://www.python.org/dev/peps/pep-0440/#version-specifiers>`_.
-    :param freeze_recursive: (Optional) This key determined if the freeze command will behave recursively or not. If
-      freeze_recursive is set to false or not set, the current version of all modules imported directly in any submodule of
-      this module will be set in module.yml. If it is set to true, all modules imported in any of those modules will also be
-      set.
-    :param freeze_operator: (Optional) This key determines the comparison operator used by the freeze command.
-      Valid values are [==, ~=, >=]. *Default is '~='*
     """
 
     compiler_version: Optional[str] = None
@@ -1260,12 +1263,6 @@ class ModuleV2Metadata(ModuleMetadata):
     :param version: The version of the inmanta module. Should not contain build tag.
     :param version_tag: The build tag for this module version, i.e. "dev0"
     :param license: The license for this module
-    :param freeze_recursive: (Optional) This key determined if the freeze command will behave recursively or not. If
-      freeze_recursive is set to false or not set, the current version of all modules imported directly in any submodule of
-      this module will be set in setup.cfg. If it is set to true, all modules imported in any of those modules will also be
-      set.
-    :param freeze_operator: (Optional) This key determines the comparison operator used by the freeze command.
-      Valid values are [==, ~=, >=]. *Default is '~='*
     :param install_requires: The Python packages this module depends on.
     :param four_digit_version: Whether to use a four-digit version format (e.g. 23.4.1.0) instead of the standard
         three-digit format (e.g. 23.4.1).
@@ -1418,7 +1415,7 @@ class RelationPrecedenceRule:
 
 
 @stable_api
-class ProjectPipConfig(inmanta.data.model.PipConfig):
+class ProjectPipConfig(PipConfig):
     """
     :param index_url: one pip index url for this project.
     :param extra_index_url:  additional pip index urls for this project. This is generally only
@@ -1485,8 +1482,8 @@ class ProjectMetadata(Metadata, MetadataFieldRequires):
         * git: When the type is set to git, the url field should contain a template of the Git repo URL. Inmanta creates the
           git repo url by formatting {} or {0} with the name of the module. If no formatter is present it appends the name
           of the module to the URL.
-        * package: [DEPRECATED] Setting up pip indexes should be done via the ``index_urls`` option of the ``pip`` section.
-          Refer to the :ref:`migration guide<migrate_to_project_wide_pip_config>` for more information.
+        * package: [DEPRECATED] Setting up pip indexes should be done via the ``index-url`` and ``extra-index-url`` options
+          of the ``pip`` section. Refer to the :ref:`migration guide<migrate_to_project_wide_pip_config>` for more information.
 
         The old syntax, which only defines a Git URL per list entry is maintained for backward compatibility.
     :param requires: (Optional) This key can contain a list (a yaml list) of version constraints for modules used in this
@@ -1502,21 +1499,6 @@ class ProjectMetadata(Metadata, MetadataFieldRequires):
         should freeze lists. The following syntax should be used to specify a rule
         `<first-type>.<relation-name> before <then-type>.<relation-name>`. With this rule in
         place, the compiler will first freeze `first-type.relation-name` and only then `then-type.relation-name`.
-    :param agent_install_dependency_modules: [DEPRECATED] If true, when a module declares Python dependencies on
-        other (v2) modules, the agent will install these dependency modules with pip. This option should only be enabled
-        if the agent is configured with the appropriate pip related environment variables. The option allows to an extent
-        for inter-module dependencies within handler code, even if the dependency module doesn't have any handlers that
-        would otherwise be considered relevant for this agent.
-        Care should still be taken when you use inter-module imports. The current code loading mechanism does not explicitly
-        order reloads. A general guideline is to use qualified imports where you can (import the module rather than objects
-        from the module). When this is not feasible, you should be aware of
-        `Python's reload semantics <https://docs.python.org/3/library/importlib.html#importlib.reload>`_ and take this into
-        account when making changes to handler code.
-        Another caveat is that if the dependency module does contain code that is relevant for the agent, it will be loaded
-        like any other handler code and it will be this code that is imported by any dependent modules (though depending on
-        the load order the very first import may use the version installed by pip). If at some point this dependency module's
-        handlers cease to be relevant for this agent, its code will remain stale. Therefore this feature should not be depended
-        on in transient scenarios like this.
     :param pip: A configuration section that holds information about the pip configuration that should be taken into account
                 when installing Python packages (See: :py:class:`inmanta.module.ProjectPipConfig` for more details).
     :param environment_settings: The environment settings that need to be configured on the server for this project.
@@ -1537,12 +1519,13 @@ class ProjectMetadata(Metadata, MetadataFieldRequires):
     repo: list[ModuleRepoInfo] = []
     downloadpath: Optional[str] = None
     install_mode: InstallMode = InstallMode.release
+    freeze_recursive: bool = False
+    freeze_operator: str = Field(default="~=", pattern=FreezeOperator.get_regex_for_validation())
     relation_precedence_policy: list[
         Annotated[str, StringConstraints(strip_whitespace=True, pattern=_RELATION_PRECEDENCE_RULE_PATTERN, min_length=1)]
     ] = []
-    agent_install_dependency_modules: bool = True
     pip: ProjectPipConfig = ProjectPipConfig()
-    environment_settings: dict[str, inmanta.data.model.EnvSettingType] | None = None
+    environment_settings: dict[str, EnvSettingType] | None = None
 
     @field_validator("modulepath", mode="before")
     @classmethod
@@ -1660,14 +1643,6 @@ class ModuleLike(ABC, Generic[TMetadata]):
     @property
     def metadata(self) -> TMetadata:
         return self._metadata
-
-    @property
-    def freeze_recursive(self) -> bool:
-        return self._metadata.freeze_recursive
-
-    @property
-    def freeze_operator(self) -> str:
-        return self._metadata.freeze_operator
 
     @abstractmethod
     def get_metadata_file_path(self) -> str:
@@ -2441,6 +2416,20 @@ class ModuleGeneration(Enum):
     V2 = 2
 
 
+@dataclass(frozen=True)
+class TransportedModuleCode:
+    """
+    The code of a module that the agents can not install with pip, and that therefore has to be transported to them.
+
+    :param files: The files of the module: the path of each one in the module's python package tree and its content.
+        They are its python files and its packaging files (setup.cfg and pyproject.toml). The agent needs the packaging
+        files to rebuild the module as a python package. They declare the python requirements of the module, which pip
+        resolves when the agent installs it.
+    """
+
+    files: Sequence[TransportedFile]
+
+
 @stable_api
 class Module(ModuleLike[TModuleMetadata], ABC):
     """
@@ -2470,8 +2459,7 @@ class Module(ModuleLike[TModuleMetadata], ABC):
 
         self._ast_cache: dict[str, tuple[list[Statement], BasicBlock]] = {}  # Cache for expensive method calls
         self._import_cache: dict[str, list[DefineImport]] = {}  # Cache for expensive method calls
-        self._dir_cache: Dict[str, list[str]] = {}  # Cache containing all the filepaths present in a dir
-        self._plugin_file_cache: Optional[list[tuple[Path, ModuleName]]] = None
+        self._plugin_file_cache: Optional[list[PluginFile]] = None
 
     @classmethod
     @abstractmethod
@@ -2563,29 +2551,6 @@ class Module(ModuleLike[TModuleMetadata], ABC):
         except FileNotFoundError as e:
             raise InvalidModuleException("could not locate module with name: %s" % name) from e
 
-    def get_freeze(self, submodule: str, recursive: bool = False, mode: str = ">=") -> dict[str, str]:
-        if self._project is None:
-            raise ValueError("Can only get module's freeze in the context of a project.")
-
-        imports = [statement.name for statement in self.get_imports(submodule)]
-
-        out: dict[str, str] = {}
-
-        todo: list[str] = imports
-
-        for impor in todo:
-            if impor not in out:
-                v1_mode: bool = self.GENERATION == ModuleGeneration.V1
-                mainmod = self._project.get_module(impor, allow_v1=v1_mode)
-                vers: packaging.version.Version = mainmod.version
-                # track submodules for cycle avoidance
-                out[impor] = mode + " " + str(vers)
-                if recursive:
-                    todo.extend([statement.name for statement in mainmod.get_imports(impor)])
-
-        # drop submodules
-        return {x: v for x, v in out.items() if "::" not in x}
-
     def get_imports(self, name: str) -> list[DefineImport]:
         # Check local cache
         hit = self._import_cache.get(name, None)
@@ -2651,66 +2616,47 @@ class Module(ModuleLike[TModuleMetadata], ABC):
         """
         raise NotImplementedError()
 
-    def _list_python_files(self, plugin_dir: str) -> list[str]:
+    @abstractmethod
+    def get_code_for_transport(self) -> Optional[TransportedModuleCode]:
         """
-        Generate a list of all Python files in the given plugin directory.
-        This method prioritizes .pyc files over .py files, uses caching to avoid duplicate directory walks,
-        includes namespace packages and excludes the `model`, `files` and `templates` directories.
+        Return the code of this module that has to be transported to the agents, or None if the agents can install this
+        module with pip.
         """
-        # Return cached results if this directory has been processed before
-        if plugin_dir in self._dir_cache:
-            return self._dir_cache[plugin_dir]
+        raise NotImplementedError()
 
-        files: dict[str, str] = {}
-        model_dir_path: str = os.path.join(plugin_dir, "model")
-        files_dir_path: str = os.path.join(plugin_dir, "files")
-        templates_dir_path: str = os.path.join(plugin_dir, "templates")
+    def _get_python_files_for_transport(self) -> list[TransportedFile]:
+        """
+        Return each python file of this module as its path in the module's python package tree, e.g.
+        inmanta_plugins/<module name>/x.py, and its content.
 
-        for dirpath, dirnames, filenames in os.walk(plugin_dir, topdown=True):
-            # Modify dirnames in-place to stop os.walk from descending into any more subdirectories of the model directory
-            if (
-                dirpath.startswith(model_dir_path)
-                or dirpath.startswith(files_dir_path)
-                or dirpath.startswith(templates_dir_path)
-            ):
-                dirnames[:] = []
-                continue
+        The plugin directory is the inmanta_plugins.<module name> package, so a file's path is its path relative to that
+        directory, prefixed with inmanta_plugins/<module name>/:
+          - V1 module: <module dir>/plugins/x.py becomes inmanta_plugins/<module name>/x.py
+          - V2 module: <module dir>/inmanta_plugins/<module name>/x.py stays inmanta_plugins/<module name>/x.py
+        """
+        plugin_dir: Optional[str] = self.get_plugin_dir()
+        if plugin_dir is None:
+            return []
+        result: list[TransportedFile] = []
+        for absolute_path, _ in self.get_plugin_files():
+            with open(absolute_path, "rb") as fd:
+                result.append(
+                    (
+                        PackagePath(
+                            str(
+                                pathlib.PurePosixPath(
+                                    const.PLUGINS_PACKAGE,
+                                    self.name,
+                                    *pathlib.PurePath(absolute_path).relative_to(plugin_dir).parts,
+                                )
+                            )
+                        ),
+                        fd.read(),
+                    )
+                )
+        return result
 
-            # Skip this directory if it's already in the cache
-            if dirpath in self._dir_cache:
-                cached_files = self._dir_cache[dirpath]
-                for file in cached_files:
-                    base_file_path = os.path.splitext(file)[0]
-                    files[base_file_path] = file
-                continue
-
-            current_path_files = []
-
-            for filename in filenames:
-                file_path = os.path.join(dirpath, filename)
-
-                # Skip files in the default cache directory
-                if "__pycache__" in file_path:
-                    continue
-
-                base_file_path = os.path.splitext(file_path)[0]
-
-                # Prioritize .pyc files over .py files
-                if file_path.endswith(".pyc"):
-                    files[base_file_path] = file_path
-                    current_path_files.append(file_path)
-                elif file_path.endswith(".py") and base_file_path not in files:
-                    files[base_file_path] = file_path
-                    current_path_files.append(file_path)
-
-            # Update the cache with files found in the current directory
-            self._dir_cache[dirpath] = current_path_files
-
-        # Cache the final list of files for the root directory and return it
-        self._dir_cache[plugin_dir] = list(files.values())
-        return self._dir_cache[plugin_dir]
-
-    def get_plugin_files(self) -> Iterator[tuple[Path, ModuleName]]:
+    def get_plugin_files(self) -> Iterator[PluginFile]:
         """
         Returns a tuple (absolute_path, fq_mod_name) of all python files in this module.
         """
@@ -2728,11 +2674,7 @@ class Module(ModuleLike[TModuleMetadata], ABC):
             raise InvalidModuleException(f"Directory {plugin_dir} should be a valid python package with a __init__.py file")
 
         self._plugin_file_cache = [
-            (
-                Path(file_name),
-                ModuleName(self._get_fq_mod_name_for_py_file(file_name, plugin_dir, self.name)),
-            )
-            for file_name in self._list_python_files(plugin_dir)
+            (Path(path), ModuleName(fq_mod_name)) for path, fq_mod_name in loader.discover_plugin_files(plugin_dir, self.name)
         ]
 
         return iter(self._plugin_file_cache)
@@ -2752,17 +2694,6 @@ class Module(ModuleLike[TModuleMetadata], ABC):
                     (frame.lineno for frame in reversed(stack) if frame.filename == path_to_file), None
                 )
                 raise PluginModuleLoadException(e, self.name, fq_mod_name, path_to_file, lineno).to_compiler_exception()
-
-    # This method is not part of core's stable API but it is currently used by pytest-inmanta (inmanta/pytest-inmanta#76)
-    def _get_fq_mod_name_for_py_file(self, py_file: str, plugin_dir: str, mod_name: str) -> str:
-        """
-        Returns the fully qualified Python module name for an inmanta module.
-        :param py_file: The Python file for the module, relative to the plugin directory.
-        :param plugin_dir: The plugin directory relative to the inmanta module's root directory.
-        :param mod_name: The top-level name of this module.
-        """
-        rel_py_file = os.path.relpath(py_file, start=plugin_dir)
-        return loader.convert_relative_path_to_module(os.path.join(mod_name, loader.PLUGIN_DIR, rel_py_file))
 
     def unload(self) -> None:
         """
@@ -2945,6 +2876,43 @@ class ModuleV1(Module[ModuleV1Metadata], ModuleLikeWithYmlMetadataFile):
     def get_all_python_requirements_as_list(self) -> list[str]:
         return self._get_requirements_txt_as_list()
 
+    def get_code_for_transport(self) -> TransportedModuleCode:
+        # A V1 module is not distributed as a python package: its code always has to be transported
+        return TransportedModuleCode(
+            files=[*self._get_python_files_for_transport(), *self._compose_packaging_files()],
+        )
+
+    def _compose_packaging_files(self) -> list[TransportedFile]:
+        """
+        Return the packaging files of this module (setup.cfg and pyproject.toml), as (path in the module's python package
+        tree, content) pairs. A V1 module has none on disk, so they are generated from its module.yml.
+
+        The `[options]` section of the setup.cfg is what makes the rebuilt module installable.
+        """
+        metadata: ModuleV2Metadata = self.metadata.to_v2()
+        # Leave out the inmanta modules listed in `requires`: a V1 module is not a python package, so pip can't resolve a
+        # requirement on one.
+        metadata.install_requires = self.get_all_python_requirements_as_list()
+        config: configparser.ConfigParser = metadata.to_config()
+        config.add_section("options")
+        config.add_section("options.packages.find")
+        if metadata.install_requires:
+            # Start the list on a new line. setuptools splits a single-line value on `;`, which would separate a lone
+            # requirement from its environment marker.
+            config.set("options", "install_requires", "\n" + "\n".join(sorted(metadata.install_requires)))
+        config.set("options", "zip_safe", "False")
+        config.set("options", "include_package_data", "True")
+        config.set("options", "packages", "find_namespace:")
+        config.set("options.packages.find", "include", f"{const.PLUGINS_PACKAGE}*")
+
+        setup_cfg = StringIO()
+        config.write(setup_cfg)
+
+        return [
+            (PackagePath(const.SETUP_CFG_FILE), setup_cfg.getvalue().encode("utf-8")),
+            (PackagePath(const.PYPROJECT_TOML_FILE), const.MODULE_PYPROJECT_TOML),
+        ]
+
     def get_module_requirements(self) -> list[str]:
         return [*self.metadata.requires, *(str(req) for req in self.get_module_v2_requirements())]
 
@@ -2973,45 +2941,10 @@ class ModuleV1(Module[ModuleV1Metadata], ModuleLikeWithYmlMetadataFile):
 
         return versions
 
-    def status(self) -> None:
-        """
-        Run a git status on this module
-        """
-        try:
-            output = gitprovider.status(self._path)
-
-            files = [x.strip() for x in output.split("\n") if x != ""]
-
-            if len(files) > 0:
-                print(f"Module {self.name} ({self._path})")
-                for f in files:
-                    print("\t%s" % f)
-
-                print()
-            else:
-                print(f"Module {self.name} ({self._path}) has no changes")
-        except Exception:
-            print("Failed to get status of module")
-            LOGGER.exception("Failed to get status of module %s")
-
-    def push(self) -> None:
-        """
-        Run a git push on this module
-        """
-        sys.stdout.write(f"{self.name} ({self._path}) ")
-        sys.stdout.flush()
-        try:
-            print(gitprovider.push(self._path))
-        except CalledProcessError:
-            print("Cloud not push module %s" % self.name)
-        else:
-            print("done")
-        print()
-
 
 @stable_api
 class ModuleV2(Module[ModuleV2Metadata]):
-    MODULE_FILE = "setup.cfg"
+    MODULE_FILE = const.SETUP_CFG_FILE
     GENERATION = ModuleGeneration.V2
     PKG_NAME_PREFIX = const.MODULE_PKG_NAME_PREFIX
 
@@ -3063,6 +2996,26 @@ class ModuleV2(Module[ModuleV2Metadata]):
     def get_metadata_file_path(self) -> str:
         return os.path.join(self.path, ModuleV2.MODULE_FILE)
 
+    def _get_packaging_files(self) -> list[TransportedFile]:
+        """
+        Return the packaging files of this module (setup.cfg and pyproject.toml), as (path in the module's python package
+        tree, content) pairs. The agent needs them to rebuild the module as a python package.
+
+        :raises InvalidModuleException: The module has no pyproject.toml.
+        """
+        pyproject_toml_path = os.path.join(self.path, const.PYPROJECT_TOML_FILE)
+        if not os.path.exists(pyproject_toml_path):
+            raise InvalidModuleException(
+                f"The module at {self.path} has no {const.PYPROJECT_TOML_FILE}. The agent installs an editable module with"
+                f" `pip install -e`, which refuses a source tree without one. Add the {const.PYPROJECT_TOML_FILE} that"
+                " `inmanta module create` generates."
+            )
+        result: list[TransportedFile] = []
+        for relative_path in (const.SETUP_CFG_FILE, const.PYPROJECT_TOML_FILE):
+            with open(os.path.join(self.path, relative_path), "rb") as fd:
+                result.append((PackagePath(relative_path), fd.read()))
+        return result
+
     @classmethod
     def get_name_from_metadata(cls, metadata: ModuleV2Metadata) -> str:
         return metadata.name[len(cls.PKG_NAME_PREFIX) :].replace("-", "_")
@@ -3079,6 +3032,13 @@ class ModuleV2(Module[ModuleV2Metadata]):
 
     def get_all_python_requirements_as_list(self) -> list[str]:
         return list(self.metadata.install_requires)
+
+    def get_code_for_transport(self) -> Optional[TransportedModuleCode]:
+        if not self.is_editable():
+            return None
+        return TransportedModuleCode(
+            files=[*self._get_python_files_for_transport(), *self._get_packaging_files()],
+        )
 
     def get_module_requirements(self) -> list[str]:
         return [str(req) for req in self.get_module_v2_requirements()]

@@ -72,11 +72,9 @@ import os
 import pathlib
 import socket
 import threading
-import traceback
 import typing
 import uuid
 from asyncio import Future, transports
-from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Awaitable
@@ -88,6 +86,7 @@ import inmanta.agent.in_process_executor
 import inmanta.config
 import inmanta.const
 import inmanta.data
+import inmanta.dto.code
 import inmanta.env
 import inmanta.loader
 import inmanta.logging
@@ -98,15 +97,10 @@ import inmanta.types
 import inmanta.util
 from inmanta import const, tracing
 from inmanta.agent import executor, resourcepool
-from inmanta.agent.executor import (
-    DeployReport,
-    FailedInmantaModules,
-    GetFactReport,
-    ModuleLoadingException,
-    VirtualEnvironmentManager,
-)
+from inmanta.agent.executor import DeployReport, GetFactReport, ModuleLoadingException, VirtualEnvironmentManager
 from inmanta.agent.resourcepool import PoolManager, PoolMember
 from inmanta.const import LOGGER_NAME_EXECUTOR
+from inmanta.dto.code import ModuleSource
 from inmanta.protocol.ipc_light import (
     FinalizingIPCClient,
     IPCMethod,
@@ -116,7 +110,7 @@ from inmanta.protocol.ipc_light import (
     LogShipper,
     ReturnType,
 )
-from inmanta.types import ResourceIdStr
+from inmanta.types import FailedInmantaModules, ResourceIdStr
 from inmanta.util import set_default_event_loop
 from setproctitle import setproctitle
 
@@ -395,7 +389,8 @@ class InitCommand(inmanta.protocol.ipc_light.IPCMethod[ExecutorContext, FailedIn
         self,
         venv_path: str,
         storage_folder: str,
-        sources: Sequence[inmanta.data.model.ModuleSource],
+        inmanta_modules_to_load: Sequence[str],
+        legacy_on_disk_module_sources: Sequence[ModuleSource],
         venv_touch_interval: float = 60.0,
     ):
         """
@@ -405,7 +400,8 @@ class InitCommand(inmanta.protocol.ipc_light.IPCMethod[ExecutorContext, FailedIn
         """
         self.venv_path = venv_path
         self.storage_folder = storage_folder
-        self.sources = sources
+        self.inmanta_modules_to_load = inmanta_modules_to_load
+        self.legacy_on_disk_module_sources = legacy_on_disk_module_sources
         self._venv_touch_interval = venv_touch_interval
 
     async def call(self, context: ExecutorContext) -> FailedInmantaModules:
@@ -424,34 +420,18 @@ class InitCommand(inmanta.protocol.ipc_light.IPCMethod[ExecutorContext, FailedIn
         context.venv = inmanta.env.VirtualEnv(self.venv_path)
         context.venv.use_virtual_env()
 
-        # Download and load code
+        # Install and load code. The install/load policy lives in the CodeLoader; run the whole batch in one shot on a worker
+        # thread since discovering, installing and importing python files performs blocking file IO.
         loader = inmanta.loader.CodeLoader(self.storage_folder)
-
-        failed: FailedInmantaModules = defaultdict(dict)
-        in_place: list[inmanta.data.model.ModuleSource] = []
-        # First put all files on disk
-        for module_source in self.sources:
-            try:
-                await loop.run_in_executor(context.threadpool, functools.partial(loader.install_source, module_source))
-                in_place.append(module_source)
-            except Exception as e:
-                logger.info("Failed to load source on disk: %s", module_source.metadata.name, exc_info=True)
-                inmanta_module_name = module_source.get_inmanta_module_name()
-                failed[inmanta_module_name][module_source.metadata.name] = e
-
-        # then try to import them
-        for module_source in in_place:
-            try:
-                await loop.run_in_executor(
-                    context.threadpool,
-                    functools.partial(loader.load_module, module_source.metadata.name, module_source.metadata.hash_value),
-                )
-            except Exception as e:
-                logger.info("Failed to import source: %s", module_source.metadata.name, exc_info=True)
-                inmanta_module_name = module_source.get_inmanta_module_name()
-                failed[inmanta_module_name][module_source.metadata.name] = ModuleImportException(e, module_source.metadata.name)
-
-        return failed
+        return await loop.run_in_executor(
+            context.threadpool,
+            functools.partial(
+                loader.deploy_and_load,
+                self.inmanta_modules_to_load,
+                logger,
+                legacy_on_disk_module_sources=self.legacy_on_disk_module_sources,
+            ),
+        )
 
 
 class InitCommandFor(inmanta.protocol.ipc_light.IPCMethod[ExecutorContext, None]):
@@ -949,13 +929,13 @@ class MPPool(resourcepool.PoolManager[executor.ExecutorBlueprint, executor.Execu
                 executor.process.pid,
                 self.render_id(blueprint),
             )
-            storage_for_blueprint = os.path.join(self.code_folder, blueprint.blueprint_hash())
-            os.makedirs(storage_for_blueprint, exist_ok=True)
             failed_modules = await executor.connection.call(
                 InitCommand(
                     venv_path=venv.env_path,
-                    storage_folder=storage_for_blueprint,
-                    sources=blueprint.sources,
+                    # Only created if the executor installs code on disk, see CodeLoader
+                    storage_folder=os.path.join(self.code_folder, blueprint.blueprint_hash()),
+                    inmanta_modules_to_load=blueprint.inmanta_modules_to_load,
+                    legacy_on_disk_module_sources=blueprint.legacy_on_disk_module_sources,
                     venv_touch_interval=self.venv_checkup_interval,
                 )
             )
@@ -1075,7 +1055,7 @@ class MPManager(
         self,
         agent_name: str,
         agent_uri: str,
-        code: typing.Collection[executor.ModuleInstallSpec],
+        code: typing.Collection[executor.InmantaModuleInstallSpec],
     ) -> MPExecutor:
         """
         Retrieves an Executor for a given agent with the relevant handler code loaded in its venv.
@@ -1083,7 +1063,7 @@ class MPManager(
 
         :param agent_name: The name of the agent for which an Executor is being retrieved or created.
         :param agent_uri: The name of the host on which the agent is running.
-        :param code: Collection of ModuleInstallSpec defining the configuration for the Executor i.e.
+        :param code: Collection of InmantaModuleInstallSpec defining the configuration for the Executor i.e.
             which resource types it can act on and all necessary information to install the relevant
             handler code in its venv. Must have at least one element.
         :return: An Executor instance
@@ -1162,13 +1142,3 @@ class MPManager(
         children = list(self.agent_map[agent_name])
         await asyncio.gather(*(child.request_shutdown() for child in children))
         return children
-
-
-class ModuleImportException(Exception):
-    def __init__(self, base_exception: Exception, module_name: str):
-        self.message = f"Failed to import module source {module_name}:\n{str(base_exception)}.\n"
-        self.tb = "".join(traceback.format_tb(base_exception.__traceback__))
-        self.__cause__ = base_exception
-
-    def __str__(self) -> str:
-        return self.message + self.tb + "\n"

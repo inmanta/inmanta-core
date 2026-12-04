@@ -12,18 +12,19 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import dataclasses
 import datetime
 import uuid
+from collections.abc import Mapping
 from typing import Any, Callable, Optional, Sequence
 
 import asyncpg
 
 from inmanta.const import ClientType
-from inmanta.data.model import AgentName
-from inmanta.data.model import InmantaModule as InmantaModuleDTO
-from inmanta.data.model import InmantaModuleName, InmantaModuleVersion
-from inmanta.data.model import Token as TokenDTO
 from inmanta.deploy import state
+from inmanta.dto.auth import Token as TokenDTO
+from inmanta.dto.code import InmantaModule as InmantaModuleDTO
+from inmanta.dto.code import InmantaModuleName, InmantaModuleVersion, LoadOnAgents
 from sqlalchemy import (
     ARRAY,
     Boolean,
@@ -118,6 +119,24 @@ class SetValidatedMixin:
             )
 
 
+# Subquery selecting the inmanta modules of one environment ($1) that no model version uses any more. A module version
+# is shared by every model version that uses it, so it can only be deleted along with the last one.
+# configurationmodel_modules is the only table that references inmanta_module with ON DELETE RESTRICT, which makes
+# deleting what this returns safe.
+_UNUSED_INMANTA_MODULES = """
+    SELECT unused_module.environment, unused_module.name, unused_module.version
+    FROM public.inmanta_module AS unused_module
+    WHERE unused_module.environment=$1
+    AND NOT EXISTS (
+        SELECT 1
+        FROM public.configurationmodel_modules AS cm_module
+        WHERE cm_module.environment=unused_module.environment
+        AND cm_module.inmanta_module_name=unused_module.name
+        AND cm_module.inmanta_module_version=unused_module.version
+    )
+"""
+
+
 class InmantaModule(Base):
     __tablename__ = "inmanta_module"
 
@@ -127,35 +146,64 @@ class InmantaModule(Base):
     )
 
     name: Mapped[str] = mapped_column(String, primary_key=True, doc="The name of the module")
-    version: Mapped[str] = mapped_column(String, primary_key=True, doc="The version of the module")
+    version: Mapped[str] = mapped_column(
+        String,
+        primary_key=True,
+        doc=(
+            "The version of the module. This is either the pep 440 version of the module (if it was installed as a "
+            "package), or a hash computed by hashing all the files that make up this module (if it was installed in "
+            "editable mode)."
+        ),
+    )
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The environment this module belongs to")
     requirements: Mapped[list[str]] = mapped_column(
         ARRAY(String()),
         nullable=False,
         server_default=text("ARRAY[]::character varying[]"),
-        doc="The pip requirements for this module version",
+        doc=(
+            "The pip requirements for this module version. Only set for the modules of a model version exported by an "
+            "iso<10 orchestrator: pip resolves the requirements of any other module from the metadata it installs, be it "
+            "the transported setup.cfg of an editable installed module or the published metadata of the pep 440 version of "
+            "a package installed module."
+        ),
     )
 
+    editable_install: Mapped[Optional[bool]] = mapped_column(
+        Boolean,
+        nullable=True,
+        doc=(
+            "Whether this module was installed in editable mode or as a package in the compiler venv. Null for model "
+            "versions exported by an iso<10 orchestrator, for which the install mode is unknown."
+        ),
+    )
     environment_: Mapped["Environment"] = relationship("Environment", back_populates="inmanta_module", viewonly=True)
     module_files: Mapped[list["ModuleFiles"]] = relationship("ModuleFiles", back_populates="inmanta_module", viewonly=True)
-    agent_modules: Mapped[list["AgentModules"]] = relationship("AgentModules", back_populates="inmanta_module", viewonly=True)
+    configurationmodel_modules: Mapped[list["ConfigurationModelModules"]] = relationship(
+        "ConfigurationModelModules", back_populates="inmanta_module", viewonly=True
+    )
 
     @classmethod
     async def register_modules(
-        cls, environment: uuid.UUID, modules: dict[InmantaModuleName, InmantaModuleDTO], connection: asyncpg.Connection
+        cls, environment: uuid.UUID, modules: Mapping[InmantaModuleName, InmantaModuleDTO], connection: asyncpg.Connection
     ) -> None:
         """
         This is the first phase of code registration:
         For all provided modules, this method will write to the database:
-            - the version being registered for this module. (This is a hash derived from
-                the content of the files in this module and its requirements)
-            - which files belong to this module for this version.
+            For a module whose code has to be transported (i.e. an editable v2 or a legacy v1):
+                - the version being registered for this module. (This is a hash derived from
+                    the path and content of the files in this module)
+                - which files belong to this module for this version.
+            For a module that will be installed via pip on the agent:
+                - the pep 440 version
+                - (no files, we fully delegate to pip and the agent will discover the files in its venv)
 
         Any attempt to register a module or file again is silently ignored.
 
-        The second phase takes place in the AgentModules.register_modules_for_agents method
-        where we register which agents require which module version for a given model
-        version.
+        The second phase takes place in the ConfigurationModelModules.register_modules_for_version method,
+        where we pin all the module versions for the given model version.
+
+        The third phase is the AgentModules.register_modules_for_agents method, where we register which agents load which of
+        these modules.
 
         :param environment: The environment for which to register inmanta modules.
         :param modules: Map of module name to inmanta module data.
@@ -167,7 +215,7 @@ class InmantaModule(Base):
                 name,
                 version,
                 environment,
-                requirements
+                editable_install
             ) VALUES(
                 $1,
                 $2,
@@ -183,15 +231,13 @@ class InmantaModule(Base):
                 inmanta_module_version,
                 environment,
                 file_content_hash,
-                python_module_name,
-                is_byte_code
+                path
             ) VALUES(
                 $1,
                 $2,
                 $3,
                 $4,
-                $5,
-                $6
+                $5
             )
             ON CONFLICT DO NOTHING;
         """
@@ -203,7 +249,7 @@ class InmantaModule(Base):
                         inmanta_module_name,
                         inmanta_module_data.version,
                         environment,
-                        inmanta_module_data.requirements,
+                        inmanta_module_data.editable_install,
                     )
                     for inmanta_module_name, inmanta_module_data in modules.items()
                 ],
@@ -216,30 +262,28 @@ class InmantaModule(Base):
                         inmanta_module_data.version,
                         environment,
                         file.hash_value,
-                        file.name,
-                        file.is_byte_code,
+                        file.path,
                     )
+                    # A package installed module has no files to register: the agent installs it with pip
                     for inmanta_module_name, inmanta_module_data in modules.items()
+                    if inmanta_module_data.files_in_module is not None
                     for file in inmanta_module_data.files_in_module
                 ],
             )
 
     @classmethod
-    async def delete_version(
-        cls, environment: uuid.UUID, model_version: int, connection: asyncpg.connection.Connection
-    ) -> None:
+    async def delete_unused(cls, environment: uuid.UUID, connection: asyncpg.connection.Connection) -> None:
+        """
+        Delete the inmanta modules of the given environment that no model version uses any more. Expected to be called
+        once the registrations (i.e. which agents use which modules) of a deleted model version are gone, as the last step
+        of its cleanup: the files of these modules have to be deleted first (see ModuleFiles.delete_unused).
+        """
         await connection.execute(
             f"""
-            DELETE FROM {InmantaModule.__tablename__}
-            WHERE (environment, name, version) IN (
-                SELECT environment, inmanta_module_name, inmanta_module_version
-                FROM public.agent_modules
-                WHERE environment=$1
-                AND cm_version=$2
-            )
+            DELETE FROM {cls.__tablename__}
+            WHERE (environment, name, version) IN ({_UNUSED_INMANTA_MODULES})
             """,
             environment,
-            model_version,
         )
 
 
@@ -255,9 +299,7 @@ class ModuleFiles(Base):
         ForeignKeyConstraint(
             ["file_content_hash"], ["file.content_hash"], ondelete="RESTRICT", name="module_files_file_content_hash_fkey"
         ),
-        PrimaryKeyConstraint(
-            "environment", "inmanta_module_name", "inmanta_module_version", "python_module_name", name="module_files_pkey"
-        ),
+        PrimaryKeyConstraint("environment", "inmanta_module_name", "inmanta_module_version", "path", name="module_files_pkey"),
     )
 
     inmanta_module_name: Mapped[str] = mapped_column(
@@ -268,32 +310,216 @@ class ModuleFiles(Base):
     )
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The environment this module file belongs to")
     file_content_hash: Mapped[str] = mapped_column(String, nullable=False, doc="The content hash of the file")
-    python_module_name: Mapped[str] = mapped_column(String, primary_key=True, doc="The fully qualified python module name")
-    is_byte_code: Mapped[bool] = mapped_column(Boolean, nullable=False, doc="Whether this file contains byte code")
+    path: Mapped[str] = mapped_column(
+        String,
+        primary_key=True,
+        doc="The path of the file relative to the root of the module's python package tree, see ModuleFileMetadata.path",
+    )
 
     inmanta_module: Mapped["InmantaModule"] = relationship("InmantaModule", back_populates="module_files")
     file: Mapped["File"] = relationship("File", back_populates="module_files")
 
     @classmethod
-    async def delete_version(
-        cls, environment: uuid.UUID, model_version: int, connection: asyncpg.connection.Connection
-    ) -> None:
+    async def delete_unused(cls, environment: uuid.UUID, connection: asyncpg.connection.Connection) -> None:
+        """
+        Delete the files of the inmanta modules of the given environment that no model version uses any more. Expected
+        to be called before those modules themselves are deleted (see InmantaModule.delete_unused): a module still has
+        to be there to be found unused.
+        """
         await connection.execute(
             f"""
-            DELETE FROM {ModuleFiles.__tablename__}
-            WHERE (environment, inmanta_module_name, inmanta_module_version) IN (
-                SELECT environment, inmanta_module_name, inmanta_module_version
-                FROM {AgentModules.__tablename__}
-                WHERE environment=$1
-                AND cm_version=$2
-            )
+            DELETE FROM {cls.__tablename__}
+            WHERE (environment, inmanta_module_name, inmanta_module_version) IN ({_UNUSED_INMANTA_MODULES})
             """,
+            environment,
+        )
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ModulePin:
+    """
+    The version and extras of an inmanta module that a model version uses.
+
+    :param version: The version of the module.
+    :param extras: The extras of the module that get installed along with it, sorted.
+    """
+
+    version: InmantaModuleVersion
+    extras: Sequence[str]
+
+
+class ConfigurationModelModules(Base):
+    """
+    This table keeps track of which inmanta modules versions are used by each model version.
+
+
+
+    """
+
+    __tablename__ = "configurationmodel_modules"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["environment", "cm_version"],
+            ["configurationmodel.environment", "configurationmodel.version"],
+            ondelete="CASCADE",
+            name="configurationmodel_modules_environment_cm_version_fkey",
+        ),
+        ForeignKeyConstraint(
+            ["environment", "inmanta_module_name", "inmanta_module_version"],
+            ["inmanta_module.environment", "inmanta_module.name", "inmanta_module.version"],
+            ondelete="RESTRICT",
+            name="configurationmodel_modules_env_module_name_module_version_fkey",
+        ),
+        PrimaryKeyConstraint("environment", "cm_version", "inmanta_module_name", name="configurationmodel_modules_pkey"),
+        Index(
+            "configurationmodel_modules_env_module_name_module_version_index",
+            "environment",
+            "inmanta_module_name",
+            "inmanta_module_version",
+        ),
+    )
+
+    cm_version: Mapped[int] = mapped_column(Integer, primary_key=True, doc="The configuration model version")
+    inmanta_module_name: Mapped[str] = mapped_column(String, primary_key=True, doc="The name of the inmanta module")
+    inmanta_module_version: Mapped[str] = mapped_column(
+        String, nullable=False, doc="The version of the inmanta module this model version uses"
+    )
+    environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The environment this record belongs to")
+    extras: Mapped[list[str]] = mapped_column(
+        ARRAY(String()),
+        nullable=False,
+        server_default=text("ARRAY[]::character varying[]"),
+        doc=(
+            "The extras that the agents install along with the inmanta module for this model version. Stored here rather "
+            "than on the inmanta module because two model versions may use the same module version with different extras."
+        ),
+    )
+
+    configurationmodel: Mapped["Configurationmodel"] = relationship(
+        "Configurationmodel", back_populates="configurationmodel_modules", viewonly=True
+    )
+    inmanta_module: Mapped["InmantaModule"] = relationship("InmantaModule", back_populates="configurationmodel_modules")
+    agent_modules: Mapped[list["AgentModules"]] = relationship(
+        "AgentModules", back_populates="configurationmodel_module", viewonly=True
+    )
+
+    @classmethod
+    async def register_modules_for_version(
+        cls,
+        model_version: int,
+        environment: uuid.UUID,
+        modules: Mapping[InmantaModuleName, InmantaModuleDTO],
+        base_version: Optional[int],
+        connection: asyncpg.Connection,
+    ) -> None:
+        """
+        This is phase 2 of code registration. This method is expected to be called after the
+        InmantaModule.register_modules method that takes care of phase 1.
+
+        For a given model version, pin the version and extras of each inmanta module it uses.
+
+        This method is meant to be used in a context where we want to use an already open
+        asyncpg connection.
+
+        :param model_version: The model version for which to pin the modules.
+        :param environment: The environment for which to pin the modules.
+        :param modules: The inmanta modules used by this model version, keyed by name.
+        :param base_version: For a partial compile, the model version this one is based on. Its pinned modules, version
+            and extras, are carried forward, except for the modules in `modules`: the current export takes precedence,
+            so a module it registers at another version is used at that version by this whole model version.
+        :param connection: The asyncpg connection to use.
+        """
+        query = f"""
+            INSERT INTO {cls.__tablename__}(
+                cm_version,
+                environment,
+                inmanta_module_name,
+                inmanta_module_version,
+                extras
+            ) VALUES(
+                $1,
+                $2,
+                $3,
+                $4,
+                $5
+            );
+        """
+        carry_forward_query = f"""
+            INSERT INTO {cls.__tablename__}(
+                cm_version,
+                environment,
+                inmanta_module_name,
+                inmanta_module_version,
+                extras
+            )
+            SELECT $1, environment, inmanta_module_name, inmanta_module_version, extras
+            FROM {cls.__tablename__}
+            WHERE cm_version=$2 AND environment=$3
+            ON CONFLICT DO NOTHING;
+        """
+        async with connection.transaction():
+            await connection.executemany(
+                query,
+                [
+                    (model_version, environment, inmanta_module_name, module.version, module.extras)
+                    for inmanta_module_name, module in modules.items()
+                ],
+            )
+            if base_version is not None:
+                # Copy forward all module versions from base_version, except for versions that were updated
+                # in the current export.
+                await connection.execute(carry_forward_query, model_version, base_version, environment)
+
+    @classmethod
+    async def get_module_pins(
+        cls, model_version: int, environment: uuid.UUID, *, connection: asyncpg.Connection
+    ) -> dict[InmantaModuleName, ModulePin]:
+        """
+        Return the version and extras of each inmanta module that the given model version uses.
+
+        This method is meant to be used in a context where we want to use an already open
+        asyncpg connection.
+
+        :param model_version: The model version for which to retrieve the module pins.
+        :param environment: The environment for which to retrieve the module pins.
+        :param connection: The asyncpg connection to use.
+        """
+        query = f"""
+            SELECT inmanta_module_name, inmanta_module_version, extras
+            FROM {cls.__tablename__}
+            WHERE cm_version=$1 AND environment=$2
+        """
+        records = await connection.fetch(query, model_version, environment)
+        result: dict[InmantaModuleName, ModulePin] = {}
+        for record in records:
+            extras = record["extras"]
+            assert isinstance(extras, list)
+            result[str(record["inmanta_module_name"])] = ModulePin(
+                version=str(record["inmanta_module_version"]), extras=tuple(str(extra) for extra in extras)
+            )
+        return result
+
+    @classmethod
+    async def delete_version(
+        cls, environment: uuid.UUID, model_version: int, *, connection: asyncpg.connection.Connection
+    ) -> None:
+        await connection.execute(
+            f"DELETE FROM {cls.__tablename__} WHERE environment=$1 AND cm_version=$2",
             environment,
             model_version,
         )
 
 
 class AgentModules(Base):
+    """
+    The inmanta modules each agent loads for a given model version. A module is only registered here for the agents
+    that load it.
+
+    The set of modules an agent must load can be read directly from this table.
+    The set of modules an agent must install is the union of the load set (since load implies install)
+    and the set of all editable installed modules for this version (stored in ConfigurationModelModules).
+    """
+
     __tablename__ = "agent_modules"
     __table_args__ = (
         ForeignKeyConstraint(
@@ -303,152 +529,94 @@ class AgentModules(Base):
             name="agent_modules_environment_agent_name_fkey",
         ),
         ForeignKeyConstraint(
-            ["environment", "cm_version"],
-            ["configurationmodel.environment", "configurationmodel.version"],
+            ["environment", "cm_version", "inmanta_module_name"],
+            [
+                "configurationmodel_modules.environment",
+                "configurationmodel_modules.cm_version",
+                "configurationmodel_modules.inmanta_module_name",
+            ],
             ondelete="CASCADE",
-            name="agent_modules_environment_cm_version_fkey",
+            name="agent_modules_environment_cm_version_inmanta_module_name_fkey",
         ),
-        ForeignKeyConstraint(
-            ["environment", "inmanta_module_name", "inmanta_module_version"],
-            ["inmanta_module.environment", "inmanta_module.name", "inmanta_module.version"],
-            ondelete="RESTRICT",
-            name="agent_modules_environment_inmanta_module_name_inmanta_modu_fkey",
-        ),
-        PrimaryKeyConstraint("environment", "cm_version", "agent_name", "inmanta_module_name", name="agent_modules_pkey"),
+        # The columns of the foreign key to configurationmodel_modules are a prefix of this primary key, so that
+        # key's index serves that foreign key as well.
+        PrimaryKeyConstraint("environment", "cm_version", "inmanta_module_name", "agent_name", name="agent_modules_pkey"),
         Index("agent_modules_environment_agent_name_index", "environment", "agent_name"),
-        Index(
-            "agent_modules_environment_module_name_module_version_index",
-            "environment",
-            "inmanta_module_name",
-            "inmanta_module_version",
-        ),
     )
 
     cm_version: Mapped[int] = mapped_column(Integer, primary_key=True, doc="The configuration model version")
-    agent_name: Mapped[str] = mapped_column(String, primary_key=True, doc="The name of the agent")
     inmanta_module_name: Mapped[str] = mapped_column(String, primary_key=True, doc="The name of the inmanta module")
-    inmanta_module_version: Mapped[str] = mapped_column(String, nullable=False, doc="The version of the inmanta module")
+    agent_name: Mapped[str] = mapped_column(String, primary_key=True, doc="The name of the agent")
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The environment this record belongs to")
 
     agent: Mapped["Agent"] = relationship("Agent", back_populates="agent_modules", viewonly=True)
-    configurationmodel: Mapped["Configurationmodel"] = relationship(
-        "Configurationmodel", back_populates="agent_modules", viewonly=True
+    configurationmodel_module: Mapped["ConfigurationModelModules"] = relationship(
+        "ConfigurationModelModules", back_populates="agent_modules"
     )
-    inmanta_module: Mapped["InmantaModule"] = relationship("InmantaModule", back_populates="agent_modules")
-
-    @classmethod
-    async def get_registered_modules_data(
-        cls, model_version: int, environment: uuid.UUID, connection: asyncpg.Connection
-    ) -> dict[InmantaModuleName, tuple[InmantaModuleVersion, set[AgentName]]]:
-        """
-        Retrieve all registered modules for a given model version.
-        For each module, return the registered version as well as the set of agents registered
-        for using it.
-
-        This method is meant to be used in a context where we want to use an already open
-        asyncpg connection.
-
-        :param model_version: The model version for which to retrieve registered module data.
-        :param environment: The environment for which to retrieve registered module data.
-        :param connection: The asyncpg connection to use.
-        :return: A dict with keys module name and values a tuple of:
-            - the version for this module in this model version.
-            - the set of agents registered for this module in this model version.
-        """
-        query = f"""
-            SELECT
-                agent_name,
-                inmanta_module_name,
-                inmanta_module_version
-            FROM
-                {AgentModules.__tablename__}
-            WHERE
-                cm_version=$1
-            AND
-                environment=$2
-         """
-        async with connection.transaction():
-            values = [model_version, environment]
-            module_usage_info: dict[InmantaModuleName, tuple[InmantaModuleVersion, set[AgentName]]] = {}
-
-            async for record in connection.cursor(query, *values):
-                if record["inmanta_module_name"] in module_usage_info:
-                    if record["inmanta_module_version"] != module_usage_info[str(record["inmanta_module_name"])][0]:
-                        # Should never happen
-                        raise Exception(
-                            f"Inconsistent database state for model version {model_version}. A single version is expected "
-                            f"per inmanta module. At least the two following versions are registered for module "
-                            f"{record["inmanta_module_name"]}: [{record["inmanta_module_version"]}, "
-                            f"{module_usage_info[str(record["inmanta_module_name"])][0]}]"
-                        )
-                    else:
-                        module_usage_info[str(record["inmanta_module_name"])][1].add(str(record["agent_name"]))
-                else:
-                    module_usage_info[str(record["inmanta_module_name"])] = (
-                        str(record["inmanta_module_version"]),
-                        {str(record["agent_name"])},
-                    )
-
-            return module_usage_info
 
     @classmethod
     async def register_modules_for_agents(
         cls,
         model_version: int,
         environment: uuid.UUID,
-        module_usage_info: dict[InmantaModuleName, tuple[InmantaModuleVersion, set[AgentName]]],
+        load_on_agents: Mapping[InmantaModuleName, LoadOnAgents],
+        base_version: Optional[int],
         connection: asyncpg.Connection,
     ) -> None:
         """
-        This is phase 2 of code registration. This method is expected to be called after the
-        InmantaModule.register_modules method that takes care of phase 1.
+        This is phase 3 of code registration. This method is expected to be called after the
+        ConfigurationModelModules.register_modules_for_version method that takes care of phase 2, which
+        pins every module this method registers an agent for.
 
-        For a given model version, register which agents use which modules.
+        For a given model version, register which agents load which modules.
 
         This method is meant to be used in a context where we want to use an already open
         asyncpg connection.
 
-        :param model_version: The model version for which to register modules per agent.
-        :param module_usage_info: Maps inmanta module names to a tuple of:
-            -   The version to register for this module
-            -   The set of agents using this module in this model version.
-        :param environment: The environment for which to register modules per agent.
+        :param model_version: The model version for which to register the load registrations.
+        :param environment: The environment for which to register the load registrations.
+        :param load_on_agents: Maps inmanta module names to the set of agents that load this module after
+            installation for this model version.
+        :param base_version: For a partial compile, the model version this one is based on. Its load registrations
+            are carried forward, at the module versions that phase 2 pinned for this model version.
         :param connection: The asyncpg connection to use.
         """
         query = f"""
-            INSERT INTO {AgentModules.__tablename__}(
+            INSERT INTO {cls.__tablename__}(
                 cm_version,
                 environment,
                 agent_name,
-                inmanta_module_name,
-                inmanta_module_version
+                inmanta_module_name
             ) VALUES(
                 $1,
                 $2,
                 $3,
-                $4,
-                $5
+                $4
+            );
+        """
+        carry_forward_query = f"""
+            INSERT INTO {cls.__tablename__}(
+                cm_version,
+                environment,
+                agent_name,
+                inmanta_module_name
             )
+            SELECT $1, environment, agent_name, inmanta_module_name
+            FROM {cls.__tablename__}
+            WHERE cm_version=$2 AND environment=$3
             ON CONFLICT DO NOTHING;
         """
         async with connection.transaction():
-            values = []
-            for inmanta_module_name, (inmanta_module_version, agents_to_register) in module_usage_info.items():
-                for agent_name in agents_to_register:
-                    values.append(
-                        (
-                            model_version,
-                            environment,
-                            agent_name,
-                            inmanta_module_name,
-                            inmanta_module_version,
-                        )
-                    )
-
             await connection.executemany(
                 query,
-                values,
+                [
+                    (model_version, environment, agent_name, inmanta_module_name)
+                    for inmanta_module_name, agents in load_on_agents.items()
+                    for agent_name in agents
+                ],
             )
+            if base_version is not None:
+                await connection.execute(carry_forward_query, model_version, base_version, environment)
 
     @classmethod
     async def delete_version(
@@ -790,9 +958,6 @@ class Configurationmodel(Base):
 
     version: Mapped[int] = mapped_column(Integer, primary_key=True)
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
-    undeployable: Mapped[list[str]] = mapped_column(ARRAY(String()), nullable=False)
-    skipped_for_undeployable: Mapped[list[str]] = mapped_column(ARRAY(String()), nullable=False)
-    is_suitable_for_partial_compiles: Mapped[bool] = mapped_column(Boolean, nullable=False)
     date: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(True))
     released: Mapped[Optional[bool]] = mapped_column(Boolean, server_default=text("false"))
     version_info: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONB)
@@ -810,8 +975,8 @@ class Configurationmodel(Base):
     unknownparameter: Mapped[list["Unknownparameter"]] = relationship(
         "Unknownparameter", back_populates="configurationmodel", viewonly=True
     )
-    agent_modules: Mapped[list["AgentModules"]] = relationship(
-        "AgentModules", back_populates="configurationmodel", viewonly=True
+    configurationmodel_modules: Mapped[list["ConfigurationModelModules"]] = relationship(
+        "ConfigurationModelModules", back_populates="configurationmodel", viewonly=True
     )
 
 
@@ -1146,10 +1311,30 @@ class Dryrun(Base):
     model: Mapped[int] = mapped_column(Integer, nullable=False)
     date: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(True))
     total: Mapped[Optional[int]] = mapped_column(Integer, server_default=text("0"))
-    todo: Mapped[Optional[int]] = mapped_column(Integer, server_default=text("0"))
-    resources: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    resource_filter: Mapped[Optional[dict[str, object]]] = mapped_column(JSONB)
+    context: Mapped[Optional[dict[str, object]]] = mapped_column(JSONB)
 
     configurationmodel: Mapped["Configurationmodel"] = relationship("Configurationmodel", back_populates="dryrun")
+    dryrun_resource: Mapped[list["DryrunResource"]] = relationship("DryrunResource", back_populates="dryrun")
+
+
+class DryrunResource(Base):
+    __tablename__ = "dryrun_resource"
+    __table_args__ = (
+        ForeignKeyConstraint(["dryrun_id"], ["dryrun.id"], ondelete="CASCADE", name="dryrun_resource_dryrun_id_fkey"),
+        PrimaryKeyConstraint("dryrun_id", "resource_id", name="dryrun_resource_pkey"),
+    )
+
+    dryrun_id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The dry run this result belongs to")
+    resource_id: Mapped[str] = mapped_column(String, primary_key=True, doc="The id of the resource, without version")
+    changes: Mapped[dict[str, object]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb"), doc="The changes the handler reported"
+    )
+    diff_status: Mapped[Optional[str]] = mapped_column(
+        String, doc="Why the resource was not dry-run, or None when its handler ran"
+    )
+
+    dryrun: Mapped["Dryrun"] = relationship("Dryrun", back_populates="dryrun_resource")
 
 
 class Report(Base):

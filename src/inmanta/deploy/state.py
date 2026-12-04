@@ -19,22 +19,28 @@ Contact: code@inmanta.com
 import contextlib
 import dataclasses
 import datetime
-import enum
 import itertools
-import typing
 import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Set
 from dataclasses import dataclass
-from enum import StrEnum
-from typing import Optional, Self, cast
+from typing import Optional, cast
 
 import asyncpg
 
 import inmanta.types
 from inmanta import const, resources
+from inmanta.dto.resource_state import AgentStatus as AgentStatus  # noqa: F401
+from inmanta.dto.resource_state import Blocked as Blocked
+from inmanta.dto.resource_state import Compliance as Compliance
+from inmanta.dto.resource_state import HandlerResult as HandlerResult
+from inmanta.dto.resource_state import ResourceState as ResourceState
+from inmanta.dto.resource_state import get_compliance_status as get_compliance_status  # noqa: F401
 from inmanta.types import ResourceIdStr
 from inmanta.util.collections import BidirectionalManyMapping
+
+# The resource state types live in inmanta.dto.resource_state so that the DTOs do not depend on the scheduler. They stay
+# importable from here.
 
 
 class RequiresProvidesMapping(BidirectionalManyMapping["ResourceIdStr", "ResourceIdStr"]):
@@ -53,31 +59,6 @@ class RequiresProvidesMapping(BidirectionalManyMapping["ResourceIdStr", "Resourc
         return self.reverse_mapping()
 
 
-class Compliance(StrEnum):
-    """
-    Status of a resource's operational status with respect to its latest desired state, to the best of our knowledge.
-    COMPLIANT: The operational state complies to latest resource intent as far as we know.
-    HAS_UPDATE: The resource intent has been updated since latest deploy attempt (if any),
-        meaning we are not yet managing the new intent.
-    NON_COMPLIANT: The resource intent has not been updated since latest deploy attempt (if any)
-        but we have reason to believe operational state might not comply with latest resource intent,
-        based on a deploy attempt / compliance check for that intent.
-    UNDEFINED: The resource status is undefined, because it has an unknown attribute. i.e. undefined status <=> undefined
-        intent.
-    """
-
-    COMPLIANT = enum.auto()
-    HAS_UPDATE = enum.auto()
-    NON_COMPLIANT = enum.auto()
-    UNDEFINED = enum.auto()
-
-    def is_dirty(self) -> bool:
-        """
-        Return True iff the status indicates the resource is not up-to-date and is ready to be deployed.
-        """
-        return self in [Compliance.HAS_UPDATE, Compliance.NON_COMPLIANT]
-
-
 @dataclass(frozen=True)
 class ResourceIntent:
     resource_id: "ResourceIdStr"
@@ -89,171 +70,6 @@ class ResourceIntent:
     def __post_init__(self) -> None:
         # use object.__setattr__ because this is a frozen dataclass, see dataclasses docs
         object.__setattr__(self, "id", resources.Id.parse_id(self.resource_id))
-
-
-class HandlerResult(StrEnum):
-    """
-    The result that the handler reported when processing a given resource.
-    This result may be for an older version than the latest desired state.
-    See Compliance for a resource's operational status with respect to its latest desired state.
-
-    NEW: Resource has never been processed by the handler before.
-    SUCCESSFUL: Handler processed the resource successfully.
-    FAILED: Handler failed when processing the resource.
-    SKIPPED: Handler skipped processing this resource.
-    """
-
-    NEW = enum.auto()
-    SUCCESSFUL = enum.auto()
-    FAILED = enum.auto()
-    SKIPPED = enum.auto()
-
-    @classmethod
-    def from_handler_resource_state(cls, handler_resource_state: const.HandlerResourceState) -> "HandlerResult":
-        match handler_resource_state:
-            case const.HandlerResourceState.deployed | const.HandlerResourceState.non_compliant:
-                return HandlerResult.SUCCESSFUL
-            case const.HandlerResourceState.skipped | const.HandlerResourceState.skipped_for_dependency:
-                return HandlerResult.SKIPPED
-            case const.HandlerResourceState.failed | const.HandlerResourceState.unavailable:
-                return HandlerResult.FAILED
-            case _ as resource_state:
-                raise Exception(f"Unexpected handler_resource_state {resource_state.name}")
-
-
-@typing.overload
-def get_compliance_status(
-    orphaned_after: None,
-    is_undefined: bool,
-    last_deployed_attribute_hash: str | None,
-    current_intent_attribute_hash: str | None,
-    last_handler_run_compliant: bool | None,
-) -> Compliance: ...
-
-
-@typing.overload
-def get_compliance_status(
-    orphaned_after: int,
-    is_undefined: bool,
-    last_deployed_attribute_hash: str | None,
-    current_intent_attribute_hash: str | None,
-    last_handler_run_compliant: bool | None,
-) -> None: ...
-
-
-@typing.overload
-def get_compliance_status(
-    orphaned_after: int | None,
-    is_undefined: bool,
-    last_deployed_attribute_hash: str | None,
-    current_intent_attribute_hash: str | None,
-    last_handler_run_compliant: bool | None,
-) -> Compliance | None: ...
-
-
-def get_compliance_status(
-    orphaned_after: int | None,
-    is_undefined: bool,
-    last_deployed_attribute_hash: str | None,
-    current_intent_attribute_hash: str | None,
-    last_handler_run_compliant: bool | None,
-) -> Compliance | None:
-    if orphaned_after is not None:
-        return None
-    elif is_undefined:
-        return Compliance.UNDEFINED
-    elif last_deployed_attribute_hash is None or current_intent_attribute_hash != last_deployed_attribute_hash:
-        return Compliance.HAS_UPDATE
-    elif last_handler_run_compliant:
-        return Compliance.COMPLIANT
-    return Compliance.NON_COMPLIANT
-
-
-class AgentStatus(StrEnum):
-    """
-    The status of the agent responsible of a given resource.
-
-    STARTED: Agent has been started.
-    STOPPING: Agent is stopping.
-    STOPPED: Agent has been stopped (previously called PAUSED).
-    """
-
-    STARTED = enum.auto()
-    STOPPING = enum.auto()
-    STOPPED = enum.auto()
-
-
-class Blocked(StrEnum):
-    """
-    BLOCKED: The resource will retain its blocked status within this model version. For example: A resource that has unknowns
-         or depends on a resource with unknowns.
-    NOT_BLOCKED: The resource is not blocked
-    TEMPORARILY_BLOCKED: The resource is blocked but may recover within the same version.
-        Concretely it is waiting for its dependencies to deploy successfully.
-    """
-
-    BLOCKED = enum.auto()
-    NOT_BLOCKED = enum.auto()
-    TEMPORARILY_BLOCKED = enum.auto()
-
-    def db_value(self: "Blocked") -> "Blocked":
-        """
-        Convert this blocked status to one appropriate for writing to the database.
-
-        This method exists to work around #8541 until a proper solution can be devised.
-        """
-        # TODO[#8541]: also persist TEMPORARILY_BLOCKED in database
-        if self is Blocked.TEMPORARILY_BLOCKED:
-            return Blocked.NOT_BLOCKED
-        return self
-
-
-@dataclass
-class ResourceState:
-    """
-    State of a resource. Consists of multiple independent (mostly) state vectors that make up the final state.
-
-    :param last_deployed: when was this resource last deployed
-    :param last_handler_run_compliant: Was the last deploy for this resource compliant.
-        None for resources that have yet to be deployed
-    """
-
-    compliance: Compliance
-    last_handler_run: HandlerResult
-    blocked: Blocked
-    last_deployed: datetime.datetime | None
-    last_handler_run_compliant: bool | None
-
-    def is_dirty(self) -> bool:
-        """
-        Return True iff the status indicates the resource is not up-to-date and is ready to be deployed.
-        """
-        return self.compliance.is_dirty()
-
-    def copy(self: Self) -> Self:
-        """
-        Returns a copy of this resource state object.
-        """
-        return dataclasses.replace(self)
-
-    def to_handler_state(self) -> const.ResourceState:
-        match self:
-            case ResourceState(compliance=Compliance.UNDEFINED):
-                return const.ResourceState.undefined
-            case ResourceState(blocked=Blocked.BLOCKED):
-                return const.ResourceState.skipped_for_undefined
-            case ResourceState(compliance=Compliance.HAS_UPDATE):
-                return const.ResourceState.available
-            case ResourceState(last_handler_run=HandlerResult.SKIPPED):
-                return const.ResourceState.skipped
-            case ResourceState(last_handler_run=HandlerResult.FAILED):
-                return const.ResourceState.failed
-            case ResourceState(compliance=Compliance.NON_COMPLIANT):
-                return const.ResourceState.non_compliant
-            case ResourceState(last_handler_run=HandlerResult.SUCCESSFUL):
-                return const.ResourceState.deployed
-            case _:
-                raise Exception(f"Unable to deduce handler state: {self}")
 
 
 @dataclass(kw_only=True)
@@ -483,11 +299,15 @@ class ModelState:
         else:
             self.dirty.discard(resource)
 
-    def update_requires(self, resource: "ResourceIdStr", requires: Set["ResourceIdStr"]) -> None:
+    def update_requires(self, resource: "ResourceIdStr", requires: Set["ResourceIdStr"]) -> bool:
         """
-        Update the requires relation for a resource. Updates the reverse relation accordingly.
+        Updates the requires relation for a resource, bidirectionally. In case of TEMPORARILY_BLOCKED resources, additionally
+        checks if the new requires are cause for unblocking. Returns True if the resource is unblocked in that manner.
 
-        When updating requires, also call update_transitive_state to ensure temporirly_blocked state is also updated
+        When updating requires in a model with undefined resources, make sure to also call update_transitive_state to ensure
+        BLOCKED state is also updated.
+
+        :return: True iff the resource becomes unblocked as a result of the new requires (TEMPORARILY_BLOCKED -> NOT_BLOCKED).
         """
         check_dependencies: bool = self.resource_state[resource].blocked is Blocked.TEMPORARILY_BLOCKED and bool(
             self.requires[resource] - requires
@@ -499,6 +319,8 @@ class ModelState:
         if check_dependencies and not self.should_skip_for_dependencies(resource):
             self.resource_state[resource].blocked = Blocked.NOT_BLOCKED
             self.dirty.add(resource)
+            return True
+        return False
 
     def drop(self, resource: "ResourceIdStr") -> None:
         """
@@ -689,7 +511,8 @@ class ModelState:
                 if is_hard_block:
                     is_blocked.add(to_be_blocked)
                 my_state = self.resource_state[to_be_blocked]
-                if my_state.blocked is not Blocked.BLOCKED:
+                if my_state.blocked is Blocked.BLOCKED:
+                    # The resource is already blocked and as such also its provides.
                     continue
                 else:
                     self._block_resource_transitive(to_be_blocked)

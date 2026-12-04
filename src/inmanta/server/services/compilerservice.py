@@ -43,12 +43,13 @@ import dateutil.parser
 import pydantic
 from asyncpg import Connection
 
-import inmanta.data.model as model
 import inmanta.server.services.environmentlistener
 from inmanta import config, const, data, protocol, server, tracing
 from inmanta.config import Config
 from inmanta.data import APILIMIT, InvalidSort
 from inmanta.data.dataview import CompileReportView
+from inmanta.dto import compile as dto_compile
+from inmanta.dto import environment as dto_environment
 from inmanta.env import PipCommandBuilder, PythonEnvironment, VenvActivationFailedError, VirtualEnv
 from inmanta.protocol import encode_token, methods, methods_v2
 from inmanta.protocol.common import ReturnValue
@@ -63,6 +64,9 @@ from inmanta.util import TaskMethod, ensure_directory_exist
 
 RETURNCODE_INTERNAL_ERROR = -1
 BUFFER_SIZE: int = 8192
+# Every write to a report stream rewrites the whole stored stream, so compiler output is written at most this often (s)
+# to improve performance.
+STREAM_FLUSH_INTERVAL: float = 1.0
 
 # Default environment variables that make git non-interactive. The compiler runs git in a subprocess
 # whose stdin is not a terminal, so git can never read an answer to a credential prompt. Without these,
@@ -108,6 +112,11 @@ class CompileRun:
         # When set, used to collect tail of std out
         self.tail_stdout: Optional[str] = None
         self.version: Optional[int] = None
+        # Compiler output not yet written to the db
+        self._out_buffer: str = ""
+        self._err_buffer: str = ""
+        # Keeps the writes of the buffers in order
+        self._flush_lock = asyncio.Lock()
 
     async def _error(self, message: str) -> None:
         assert self.stage is not None
@@ -157,6 +166,33 @@ class CompileRun:
         if part:
             await log_fnc(part)
 
+    async def _flush_streams(self) -> None:
+        """Write the buffered compiler output to the stage."""
+        async with self._flush_lock:
+            out, err = self._out_buffer, self._err_buffer
+            if not out and not err:
+                return
+            assert self.stage is not None
+            await self.stage.update_streams(out=out, err=err)
+            # Only drop what was written: the drain tasks may have added output during the write
+            self._out_buffer = self._out_buffer[len(out) :]
+            self._err_buffer = self._err_buffer[len(err) :]
+
+    async def _flush_streams_periodically(self, stop: asyncio.Event) -> None:
+        """
+        Write the buffered compiler output to the stage every STREAM_FLUSH_INTERVAL until stop is set, then once more.
+        A failed write is retried at the next interval.
+        """
+        while not stop.is_set():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), STREAM_FLUSH_INTERVAL)
+            try:
+                await self._flush_streams()
+            except Exception:
+                LOGGER.warning(
+                    "Failed to write the compiler output of compile %s to the database", self.request.id, exc_info=True
+                )
+
     async def drain_out(self, stream: asyncio.StreamReader) -> None:
         """Drain stdout from the subprocess and forward it to the stage.
 
@@ -167,10 +203,10 @@ class CompileRun:
         async def log_part(part: str) -> None:
             self._add_to_tail(part)
             COMPILER_LOGGER.log(const.LOG_LEVEL_TRACE, "%s %s Out:", self.request.id, part)
-            assert self.stage is not None
-            await self.stage.update_streams(out=part)
+            self._out_buffer += part
 
         await self._drain(stream, log_part)
+        await self._flush_streams()
 
     async def drain_err(self, stream: asyncio.StreamReader) -> None:
         """Drain stderr from the subprocess and forward it to the stage.
@@ -181,17 +217,23 @@ class CompileRun:
 
         async def log_part(part: str) -> None:
             COMPILER_LOGGER.log(const.LOG_LEVEL_TRACE, "%s %s Err:", self.request.id, part)
-            assert self.stage is not None
-            await self.stage.update_streams(err=part)
+            self._err_buffer += part
 
         await self._drain(stream, log_part)
+        await self._flush_streams()
 
     async def drain(self, sub_process: asyncio.subprocess.Process) -> int:
         with tracing.span("drain"):
             # pipe, so stream is actual, not optional
             out = cast(asyncio.StreamReader, sub_process.stdout)
             err = cast(asyncio.StreamReader, sub_process.stderr)
-            ret, _, _ = await asyncio.gather(sub_process.wait(), self.drain_out(out), self.drain_err(err))
+            stop_flushing = asyncio.Event()
+            flusher = asyncio.create_task(self._flush_streams_periodically(stop_flushing))
+            try:
+                ret, _, _ = await asyncio.gather(sub_process.wait(), self.drain_out(out), self.drain_err(err))
+            finally:
+                stop_flushing.set()
+                await flusher
             return ret
 
     async def _run_cmd_async(self, *cmd: str) -> str | None:
@@ -263,7 +305,7 @@ class CompileRun:
                 # The process is still running, kill it
                 sub_process.kill()
 
-    async def ensure_compiler_venv(self) -> None:
+    async def ensure_compiler_venv(self) -> bool:
         """ "
         Ensure we have a compiler venv in the project
 
@@ -272,6 +314,9 @@ class CompileRun:
         It is built as
         1. a `.env` symlink to
         2. a `.env-py3.12` versioned directory
+
+        :return: True iff a new, empty venv was created. In that case the Inmanta project still has to be
+                 installed into the venv.
         """
         assert os.path.exists(self._project_dir)
         project_dir = self._project_dir
@@ -284,14 +329,16 @@ class CompileRun:
         versioned_venv_dir = ".env-py" + python_version
         versioned_venv_dir_full = os.path.join(project_dir, versioned_venv_dir)
 
-        async def ensure_venv() -> None:
+        async def ensure_venv() -> bool:
             """
             Ensures that a compatible venv exists at .env-py<version>
+
+            :return: True iff a new, empty venv was created.
             """
             if os.path.exists(versioned_venv_dir_full):
                 virtual_env = VirtualEnv(versioned_venv_dir_full)
                 virtual_env.update_venv_version()
-                return
+                return False
 
             # migration from old .env
             if os.path.exists(venv_dir) and not os.path.islink(venv_dir):
@@ -304,7 +351,7 @@ class CompileRun:
                         os.rename(venv_dir, versioned_venv_dir_full)
                         await self._info(f"Moving existing venv from {venv_dir} to {versioned_venv_dir_full}")
                         # All done
-                        return
+                        return False
                 # python version doesn't match
                 os.rename(venv_dir, venv_dir + "_old")
                 await self._info(f"Discarding existing venv from {venv_dir} to {venv_dir}_old, Creating new")
@@ -313,6 +360,7 @@ class CompileRun:
             await self._info(f"Creating new venv at {versioned_venv_dir_full}")
             virtual_env = VirtualEnv(versioned_venv_dir_full)
             virtual_env.init_env()
+            return True
 
         async def link() -> None:
             """
@@ -331,10 +379,11 @@ class CompileRun:
 
             os.symlink(versioned_venv_dir, venv_dir)
 
-        await ensure_venv()
+        created_new_venv: bool = await ensure_venv()
         await link()
+        return created_new_venv
 
-    async def run(self, force_update: Optional[bool] = False) -> tuple[bool, Optional[model.CompileData]]:
+    async def run(self, force_update: Optional[bool] = False) -> tuple[bool, Optional[dto_compile.CompileData]]:
         """
         Runs this compile run.
 
@@ -448,13 +497,18 @@ class CompileRun:
 
             cmd = app_cli_args + export_command
 
+            # True iff a new, empty compiler venv was created during this compile run. Such a venv doesn't
+            # contain the Inmanta project yet.
+            created_new_venv: bool = False
+
             async def ensure_venv() -> Optional[data.Report]:
                 """
                 Ensure a venv is present at `venv_dir`.
                 """
+                nonlocal created_new_venv
                 await self._start_stage("Venv check", command="")
                 try:
-                    await self.ensure_compiler_venv()
+                    created_new_venv = await self.ensure_compiler_venv()
                 except Exception as e:
                     await self._error(message=str(e))
                     return await self._end_stage(returncode=1)
@@ -528,6 +582,8 @@ class CompileRun:
                     yield ensure_venv()
 
                     should_update: bool = force_update or self.request.force_update
+                    # A freshly created venv doesn't contain the Inmanta project yet, so it has to be installed.
+                    install_required: bool = created_new_venv
 
                     # switch branches
                     if repo_branch:
@@ -540,9 +596,7 @@ class CompileRun:
                                 ["git", "checkout", repo_branch],
                                 project_dir,
                             )
-                            if not should_update:
-                                # if we update, update procedure will install modules
-                                yield install_modules()
+                            install_required = True
 
                     # update project
                     if should_update:
@@ -550,7 +604,10 @@ class CompileRun:
                         if await self.get_upstream_branch():
                             yield self._run_compile_stage("Pulling updates", ["git", "pull"], project_dir)
                         yield uninstall_protected_inmanta_packages()
+                        # the update procedure installs the modules as well
                         yield update_modules()
+                    elif install_required:
+                        yield install_modules()
                 else:
                     if not repo_url:
                         await self._warning(f"Failed to compile: no project found in {project_dir} and no repository set.")
@@ -615,7 +672,7 @@ class CompileRun:
                 compile_data_json: str = file.read().decode()
                 if compile_data_json:
                     try:
-                        return success, model.CompileData.model_validate_json(compile_data_json)
+                        return success, dto_compile.CompileData.model_validate_json(compile_data_json)
                     except json.JSONDecodeError:
                         await warn(
                             "Failed to load compile data json for compile %s. Invalid json: '%s'"
@@ -1191,7 +1248,7 @@ class CompilerService(ServerSlice, inmanta.server.services.environmentlistener.E
             self._queue_count_cache -= 1
 
         # set force_update == True iff any compile request has force_update == True
-        compile_data: Optional[model.CompileData]
+        compile_data: Optional[dto_compile.CompileData]
         success, compile_data = await runner.run(force_update=any(c.force_update for c in chain([compile], merge_candidates)))
 
         version = runner.version
@@ -1269,14 +1326,14 @@ class CompilerService(ServerSlice, inmanta.server.services.environmentlistener.E
         return 200, {"report": report}
 
     @protocol.handle(methods_v2.get_compile_data, compile_id="id")
-    async def get_compile_data(self, compile_id: uuid.UUID) -> Optional[model.CompileData]:
+    async def get_compile_data(self, compile_id: uuid.UUID) -> Optional[dto_compile.CompileData]:
         compile: Optional[data.Compile] = await data.Compile.get_by_id(compile_id)
         if compile is None:
             raise NotFound("The given compile id does not exist")
         return compile.to_dto().compile_data
 
     @protocol.handle(methods.get_compile_queue, env="tid")
-    async def get_compile_queue(self, env: data.Environment) -> list[model.CompileRun]:
+    async def get_compile_queue(self, env: data.Environment) -> list[dto_compile.CompileRun]:
         """
         Get the current compiler queue on the server
         """
@@ -1294,7 +1351,7 @@ class CompilerService(ServerSlice, inmanta.server.services.environmentlistener.E
         end: Optional[datetime.datetime] = None,
         filter: Optional[dict[str, list[str]]] = None,
         sort: str = "requested.desc",
-    ) -> ReturnValue[Sequence[model.CompileReport]]:
+    ) -> ReturnValue[Sequence[dto_compile.CompileReport]]:
         try:
             handler = CompileReportView(env, limit, filter, sort, first_id, last_id, start, end)
             return await handler.execute()
@@ -1302,13 +1359,13 @@ class CompilerService(ServerSlice, inmanta.server.services.environmentlistener.E
             raise BadRequest(e.message) from e
 
     @protocol.handle(methods_v2.compile_details, env="tid")
-    async def compile_details(self, env: data.Environment, id: uuid.UUID) -> model.CompileDetails:
+    async def compile_details(self, env: data.Environment, id: uuid.UUID) -> dto_compile.CompileDetails:
         details = await data.Compile.get_compile_details(env.id, id)
         if not details:
             raise NotFound("The compile with the given id does not exist.")
         return details
 
-    async def environment_action_cleared(self, env: model.Environment) -> None:
+    async def environment_action_cleared(self, env: dto_environment.Environment) -> None:
         """
         Will be called when the environment is cleared
 
@@ -1316,7 +1373,7 @@ class CompilerService(ServerSlice, inmanta.server.services.environmentlistener.E
         """
         await self.recalculate_queue_count_cache()
 
-    async def environment_action_deleted(self, env: model.Environment) -> None:
+    async def environment_action_deleted(self, env: dto_environment.Environment) -> None:
         """
         Will be called when the environment is deleted
 

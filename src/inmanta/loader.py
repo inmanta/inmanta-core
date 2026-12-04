@@ -25,31 +25,41 @@ import os
 import pathlib
 import shutil
 import sys
+import traceback
 import types
 from collections import abc, defaultdict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence, Set
 from importlib.abc import FileLoader, MetaPathFinder
 from importlib.machinery import ModuleSpec, SourcelessFileLoader
 from itertools import chain
 from typing import TYPE_CHECKING, Optional
 
 from inmanta import const, module
-from inmanta.data.model import InmantaModule, ModuleSource
+from inmanta.dto.agent import AgentName
+from inmanta.dto.code import InmantaModule, InmantaModuleName, ModuleFileMetadata, ModuleSource
 from inmanta.stable_api import stable_api
-from inmanta.util import hash_file_streaming
+from inmanta.types import FailedInmantaModules, FailedPythonModules
+from inmanta.util import hash_file_streaming, parse_requirements
 
 VERSION_FILE = "version"
 MODULE_DIR = "modules"
 PLUGIN_DIR = "plugins"
 
+# Marks the versions of source installed modules that this orchestrator computes. The version of a module has to
+# identify everything that determines what the agent does with it, its install mode included, but an iso<10
+# orchestrator registered a source installed module at a plain content hash, without recording that mode. Without this
+# marker, a module whose source did not change would re-register at the version it already had, and the pre-existing
+# registration, whose install mode is unknown, would be kept: that model version would then be deployed with the
+# iso<10 compatibility path. This marker can be dropped in iso11, along with that compatibility path.
+SOURCE_INSTALL_VERSION_PREFIX = "src-"
+
 LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from inmanta.data.model import ModuleSourceMetadata
-    from inmanta.resources import Id, Resource
+    from inmanta.resources import Id
 
 
-def get_inmanta_module_name(python_module_name: str) -> str:
+def get_inmanta_module_name(python_module_name: str) -> InmantaModuleName:
     """Small utility to convert python module into inmanta module"""
     module_parts = python_module_name.split(".")
     if module_parts[0] != const.PLUGINS_PACKAGE:
@@ -65,93 +75,154 @@ class SourceNotFoundException(Exception):
 
 
 class CodeManager:
-    """This class is responsible for loading and packaging source code for types (resources, handlers, ...) that need to be
+    """
+    This class is responsible for collecting source code for types (resources, handlers, ...) that need to be
     available in a remote process (e.g. agent).
 
-    __file_info: Stores metadata about each individual source code file. The keys are file paths and the values
-                 in this dictionary are ``ModuleSource`` objects.
+    At initialization, uses the collection of all resources to determine for each agent which resource types
+    it is responsible for.
+
+    Registration happens in two steps. ``register_code()`` is called for every resource, handler, reference and mutator
+    class, to determine which agents load each module. ``register_modules()`` then registers every loaded module.
+    Finally, ``get_module_version_info()``, ``get_file_hashes()`` and ``get_file_content()`` can be used to
+    retrieve the module sources with appropriate metadata.
     """
 
-    def __init__(self) -> None:
-        # Old implementation
-        # Use by external code
-
-        # Map of [path, ModuleSource]
-        # To which python module do these python files belong
-        self.__file_info: dict[str, ModuleSource] = {}
-
-        self._types_to_agent: dict[str, set[str]] = defaultdict(set)
-
-        # Map of [inmanta_module_name, inmanta module]
-        self.module_version_info: dict[str, "InmantaModule"] = {}
-
-    def build_agent_map(self, resources: dict["Id", "Resource"]) -> None:
+    def __init__(self, resources: Collection["Id"]) -> None:
         """
-        Construct a map of which agents are registered to deploy which resource type.
-        This map is later used to construct a map of which agents need to load
-        which Inmanta module(s).
+        :param resources: Collection of all resources present in the current compile run.
         """
+        # Content of every file to upload to the server, python files and packaging files alike, keyed by content hash
+        self.__file_content: dict[str, bytes] = {}
+
+        self._types_to_agent: dict[str, set[AgentName]] = defaultdict(set)
+
         for id in resources:
             self._types_to_agent[id.entity_type].add(id.agent_name)
 
-    def register_code(self, type_name: str, instance: object) -> None:
-        """Register the given type_object under the type_name and register the source associated with this type object.
-        This method assumes the build_agent_map method was called first.
+        project = module.Project.get()
 
-        :param type_name: The inmanta type name for which the source of type_object will be registered.
-            For example std::testing::NullResource
-        :param instance: An instance for which the code needs to be registered.
+        # A map of {module_name: module} containing all modules that were loaded
+        # in the venv of the compiler. Keys are 'raw' Inmanta module names e.g. "std".
+        self._loaded_modules: Mapping[InmantaModuleName, "module.Module[module.ModuleMetadata]"] = project.modules
+
+        # The extras that the project's requirements select for each inmanta module. No metadata that reaches the agent
+        # holds them, so they are registered along with the module. Extras that one module selects on another need no
+        # registration: they are declared in the metadata of the selecting module, which pip reads on the agent.
+        self._project_extras: dict[InmantaModuleName, set[str]] = defaultdict(set)
+        for requirement in parse_requirements(project.get_all_python_requirements_as_list()):
+            if not requirement.name.startswith(module.ModuleV2.PKG_NAME_PREFIX):
+                continue
+            if requirement.marker is not None and not requirement.marker.evaluate():
+                continue
+            self._project_extras[module.ModuleV2Source.get_inmanta_module_name(requirement.name)].update(requirement.extras)
+
+        # The agents that load each inmanta module, collected by register_code
+        self._load_on_agents: dict[InmantaModuleName, set[AgentName]] = defaultdict(set)
+
+        # Map of [inmanta_module_name, inmanta module]
+        self.module_version_info: dict[InmantaModuleName, "InmantaModule"] = {}
+
+    def register_code(self, resource_entity_type: str, class_definition: type[object]) -> None:
         """
-        file_name = self.get_object_source(instance)
+        Register a class that is required for proper management of the given resource type. The agents that manage this
+        resource type load the inmanta module that defines the class. register_modules registers the module itself.
+
+        :param resource_entity_type: The inmanta type name (e.g. std::testing::NullResource) that needs class_definition.
+        :param class_definition: Definition of either a resource, a handler, a reference or a mutator class. This is the
+            actual decorated (e.g. by @resource) class defined inside a plugin.
+        """
+        file_name = self.get_object_source(class_definition)
         if file_name is None:
-            raise SourceNotFoundException(f"Unable to locate source code of instance {instance} for entity {type_name}")
+            raise SourceNotFoundException(
+                f"Unable to locate source code of definition {class_definition} for entity {resource_entity_type}"
+            )
 
         # get the module
-        module_name = get_inmanta_module_name(instance.__module__)
-        loaded_modules = module.Project.get().modules
+        module_name = get_inmanta_module_name(class_definition.__module__)
 
-        if module_name not in loaded_modules:
+        if module_name not in self._loaded_modules:
             raise SourceNotFoundException(
                 "Module %s is imported in plugin code but not in model code. Either remove the unused import, "
                 "or make sure to import the module in model code." % module_name
             )
 
-        self._register_inmanta_module(module_name, loaded_modules[module_name])
+        self._load_on_agents[module_name].update(self._types_to_agent.get(resource_entity_type, set()))
 
-        registered_agents: set[str] = self._types_to_agent.get(type_name, set())
-        self._update_agents_for_module(module_name, registered_agents)
-
-    def _register_inmanta_module(self, inmanta_module_name: str, module: "module.Module") -> None:
-        if inmanta_module_name in self.module_version_info:
-            # This module was already registered
-            return
-
-        module_sources: list[ModuleSource] = []
-
-        for absolute_path, fqn_module_name in module.get_plugin_files():
-            source_info = ModuleSource.from_path(absolute_path=absolute_path, name=fqn_module_name)
-            self.__file_info[absolute_path] = source_info
-            module_sources.append(source_info)
-
-        files_metadata = [module_source.metadata for module_source in module_sources]
-        requirements = self.get_inmanta_module_requirements(inmanta_module_name)
-
-        module_version = self.get_module_version(requirements, files_metadata)
-
-        self.module_version_info[inmanta_module_name] = InmantaModule(
-            name=inmanta_module_name,
-            version=module_version,
-            files_in_module=files_metadata,
-            requirements=list(requirements),
-            for_agents=[],
-        )
-
-    def _update_agents_for_module(self, inmanta_module_name: str, registered_agents: set[str]) -> None:
+    def register_modules(self) -> None:
         """
-        Helper method to add the given agents to the list of registered agents for the given Inmanta module.
+        Register every loaded module that has plugin code. Only the modules whose code register_code saw have agents that
+        load them.
+
+        The classes that register_code saw may import 'helper' modules that declare no resource, handler, reference or
+        mutator. No agent loads such a module, but it has to be installed.
+
+        A transported module is a v1 module or an editable installed v2 module, and the agents can only get its code from
+        the server. The server installs every transported module on every agent of the model version, so registering a
+        transported helper module makes it importable without loading it.
+
+        pip installs a package installed helper module on an agent as a dependency of the module that needs it.
+        Registering it pins it to the version that the compiler used.
+
+        A v1 module without a plugins directory is left out. It has no code to import, only the packaging files generated
+        for it.
         """
-        old_set: set[str] = set(self.module_version_info[inmanta_module_name].for_agents)
-        self.module_version_info[inmanta_module_name].for_agents = list(old_set.union(registered_agents))
+        for module_name, mod in self._loaded_modules.items():
+            if mod.get_plugin_dir() is not None:
+                self._register_inmanta_module(module_name, mod, load_on_agents=self._load_on_agents.get(module_name, set()))
+
+    def _register_inmanta_module(
+        self,
+        inmanta_module_name: InmantaModuleName,
+        module: "module.Module[module.ModuleMetadata]",
+        *,
+        load_on_agents: Set[AgentName],
+    ) -> None:
+        """
+        Register the metadata of the given Inmanta module in the module_version_info collection.
+
+        The code of a module that the agent can not install via pip (i.e. v1 module or editable installed v2 module) is
+        transported. A package installed v2 module is installed with pip instead.
+
+        :param load_on_agents: The agents that have to load the code of this module.
+        """
+        code_for_transport = module.get_code_for_transport()
+        if code_for_transport is not None:
+            # [editable install mode or legacy v1 module]
+            # Store the files of the module in the db:
+            #    - its python files;
+            #    - its packaging files (setup.cfg, pyproject.toml), which the agent needs to rebuild it as a python package.
+            files_metadata: list[ModuleFileMetadata] = []
+            for transported_path, content in code_for_transport.files:
+                content_hash = hashlib.new("sha1", content).hexdigest()
+                self.__file_content[content_hash] = content
+                files_metadata.append(ModuleFileMetadata(path=transported_path, hash_value=content_hash))
+
+            # The python requirements of the module are not registered separately: its setup.cfg declares them, for pip to
+            # resolve when the agent installs the module, and they are part of its version through that file.
+            module_version = self.get_module_version(files_metadata)
+
+            self.module_version_info[inmanta_module_name] = InmantaModule(
+                name=inmanta_module_name,
+                version=f"{SOURCE_INSTALL_VERSION_PREFIX}{module_version}",
+                files_in_module=files_metadata,
+                load_module_on_agents=list(load_on_agents),
+                editable_install=True,
+                extras=list(self._project_extras.get(inmanta_module_name, ())),
+            )
+        else:
+            # [package install mode]
+            # Store the pep 440 version of the module in the db. Neither the python files that make up this module nor
+            # its python requirements are stored: the agent installs the module with pip, which resolves the
+            # requirements, and discovers the python files in its venv.
+            self.module_version_info[inmanta_module_name] = InmantaModule(
+                name=inmanta_module_name,
+                version=str(module.version),
+                files_in_module=None,
+                load_module_on_agents=list(load_on_agents),
+                editable_install=False,
+                extras=list(self._project_extras.get(inmanta_module_name, ())),
+            )
 
     def get_object_source(self, instance: object) -> Optional[str]:
         """Get the path of the source file in which type_object is defined"""
@@ -161,84 +232,99 @@ class CodeManager:
             return None
 
     def get_file_hashes(self) -> Iterable[str]:
-        """Return the hashes of all source files"""
-        return (info.metadata.hash_value for info in self.__file_info.values())
+        """Return the hashes of all files that must be uploaded (python files and packaging files)"""
+        return self.__file_content.keys()
 
-    def get_module_version_info(self) -> dict[str, "InmantaModule"]:
+    def get_module_version_info(self) -> Mapping[InmantaModuleName, "InmantaModule"]:
         """Return all module version info"""
         return self.module_version_info
 
     @staticmethod
-    def get_inmanta_module_requirements(module_name: str) -> set[str]:
-        """Get the list of python requirements associated with this inmanta module"""
-        project: module.Project = module.Project.get()
-        mod: module.Module = project.modules[module_name]
-
-        if project.metadata.agent_install_dependency_modules:
-            _requires = mod.get_all_python_requirements_as_list()
-        else:
-            _requires = mod.get_strict_python_requirements_as_list()
-
-        return set(_requires)
-
-    @staticmethod
-    def get_module_version(requirements: set[str], module_sources: Sequence["ModuleSourceMetadata"]) -> str:
+    def get_module_version(module_files: Sequence[ModuleFileMetadata]) -> str:
+        """
+        Return the content-hash version of an inmanta module. It covers the path and content of each of its files, so
+        renaming or moving a file also yields a new version. Its packaging files are among them, so the python
+        requirements its setup.cfg declares are covered too.
+        """
         module_version_hash = hashlib.new("sha1")
 
-        for module_source in sorted(module_sources, key=lambda f: f.hash_value):
-            module_version_hash.update(module_source.hash_value.encode())
-
-        for requirement in sorted(requirements):
-            module_version_hash.update(str(requirement).encode())
+        for module_file in sorted(module_files, key=lambda f: f.path):
+            # End each field with NUL, which can't appear in a path or a hash, so that different files can't hash the same
+            # input
+            module_version_hash.update(f"{module_file.path}\0{module_file.hash_value}\0".encode())
 
         return module_version_hash.hexdigest()
 
     def get_file_content(self, hash: str) -> bytes:
-        """Get the file content for the given hash"""
-        for info in self.__file_info.values():
-            if info.metadata.hash_value == hash:
-                return info.source
+        """
+        Get the file content for the given hash
 
-        raise KeyError("No file found with this hash")
+        :raises KeyError: No file with this hash is registered.
+        """
+        return self.__file_content[hash]
+
+
+class ModuleImportException(Exception):
+    """Raised when a python module could not be imported during agent code loading."""
+
+    def __init__(self, base_exception: Exception, module_name: str):
+        self.message = f"Failed to import module source {module_name}:\n{str(base_exception)}.\n"
+        self.tb = "".join(traceback.format_tb(base_exception.__traceback__))
+        self.__cause__ = base_exception
+
+    def __str__(self) -> str:
+        return self.message + self.tb + "\n"
 
 
 class CodeLoader:
     """
     Class responsible for managing code loaded from modules received from the compiler
 
-    :param code_dir: The directory where the code is stored
+    :param code_dir: The directory where the code installed on disk is stored. It is only created once code is installed
+        there.
+    :param clean: Remove whatever code_dir holds from a previous run.
     """
 
     def __init__(self, code_dir: str, clean: bool = False) -> None:
         self.__code_dir = code_dir
-        self.__modules: dict[str, tuple[str, types.ModuleType]] = {}  # A map with all modules we loaded, and its hv
+        # A map with all modules we loaded, and its hv (None for modules loaded out of the venv)
+        self.__modules: dict[str, tuple[Optional[str], types.ModuleType]] = {}
+        # Whether this loader has already set up its module directory, see __prepare_on_disk_install
+        self.__on_disk_install_prepared: bool = False
 
-        self.__check_dir(clean)
-
-        self.mod_dir = os.path.join(self.__code_dir, MODULE_DIR)
-        PluginModuleFinder.configure_module_finder(modulepaths=[self.mod_dir], prefer=True)
-
-    def __check_dir(self, clean: bool = False) -> None:
-        """
-        Check if the code directory
-        """
         if clean and os.path.exists(self.__code_dir):
             shutil.rmtree(self.__code_dir)
 
-        # check for the code dir
-        if not os.path.exists(self.__code_dir):
-            os.makedirs(self.__code_dir, exist_ok=True)
+        self.mod_dir = os.path.join(self.__code_dir, MODULE_DIR)
 
-        # check for modules subdir
-        if not os.path.exists(os.path.join(self.__code_dir, MODULE_DIR)):
-            os.makedirs(os.path.join(self.__code_dir, MODULE_DIR), exist_ok=True)
+    def __prepare_on_disk_install(self) -> None:
+        """
+        Create the module directory and make the code this loader writes there importable, once.
 
-    def load_module(self, mod_name: str, hv: str) -> None:
+        The modules written to mod_dir are only importable through the PluginModuleFinder: mod_dir is never added to
+        sys.path. Both are set up lazily, from the on disk install path alone, so that an executor that loads all of its
+        modules out of its venv never creates the directory or installs the finder. Only a model version that was
+        exported by an iso<10 orchestrator takes that path, so this can be dropped along with that compatibility layer in
+        iso11 (#10592).
+
+        Configuring the finder is not idempotent: it replaces the module paths of a finder that is already in
+        sys.meta_path, which another component of the same process may have set up (the compiler configures it with the
+        module paths of its project). Do it once per loader rather than once per installed source, to keep that
+        interference to a minimum.
+        """
+        if self.__on_disk_install_prepared:
+            return
+        os.makedirs(self.mod_dir, exist_ok=True)
+        PluginModuleFinder.configure_module_finder(modulepaths=[self.mod_dir], prefer=True)
+        self.__on_disk_install_prepared = True
+
+    def load_module(self, mod_name: str, hv: Optional[str] = None) -> None:
         """
         Ensure the given module is loaded. Does not capture any import errors.
 
         :param mod_name: Name of the module to load
-        :param hv: hash value of the content of the module
+        :param hv: hash value of the content of the module, if it is known. Only the modules installed on disk pass one.
+            A module loaded out of this executor's venv passes None: its content is pinned by the venv itself.
 
         :raises Exception: When the provided hash value is different from the one in the cache for this module.
         """
@@ -246,7 +332,7 @@ class CodeLoader:
         # Importing a module -> only the first import loads the code
         # cache of loaded modules mechanism -> starts afresh when agent is restarted
         if mod_name in self.__modules:
-            if hv != self.__modules[mod_name][0]:
+            if hv is not None and hv != self.__modules[mod_name][0]:
                 raise Exception(f"The content of module {mod_name} changed since it was last imported.")
             LOGGER.debug("Module %s is already loaded", mod_name)
             return
@@ -259,6 +345,7 @@ class CodeLoader:
         """
         Ensure the given module source is available on disk.
         """
+        self.__prepare_on_disk_install()
         # if the module is new, or update
         if (
             module_source.metadata.name not in self.__modules
@@ -333,6 +420,101 @@ class CodeLoader:
         sources = set(module_sources)
         for module_source in sources:
             self.install_source(module_source)
+
+    def deploy_and_load(
+        self,
+        inmanta_modules_to_load: Sequence[InmantaModuleName],
+        logger: logging.Logger,
+        *,
+        legacy_on_disk_module_sources: Sequence[ModuleSource] = (),
+    ) -> FailedInmantaModules:
+        """
+        Make the code of the inmanta modules registered for this executor available and import the ones it has to load.
+
+        The code of an inmanta module normally lives in the venv of this executor: it was either pip installed from the
+        index or, for a module whose files are transported, rebuilt as an installable python package and pip installed in
+        editable mode. Such a module is imported by discovering its python files in the venv. A module of a model version
+        exported by an iso<10 orchestrator has its source written to disk instead, by this method, before it is imported
+        from there.
+
+        The on disk sources are all written first, before any module is imported, so that cross-module imports resolve
+        regardless of the order in which the sources are processed. Failures are collected per module and returned
+        rather than raised, so that a single broken module does not prevent the others from being loaded.
+
+        :param inmanta_modules_to_load: The names of the inmanta modules whose python code has to be imported.
+        :param logger: The executor-scoped logger to use when reporting install and import failures.
+        :param legacy_on_disk_module_sources: The python files of the modules of a model version exported by an iso<10
+            orchestrator, if any. This method writes them to the code_dir of this loader and imports them from there. They
+            are not pip installed in the venv, unlike the files of an editable module.
+        :return: The python modules that could not be installed or imported, grouped by inmanta module.
+        """
+        failed: FailedInmantaModules = defaultdict(dict)
+
+        on_disk_modules: set[InmantaModuleName] = {
+            module_source.get_inmanta_module_name() for module_source in legacy_on_disk_module_sources
+        }
+
+        # Write the transported source to disk, where the PluginModuleFinder picks it up. Failing to do so for one module
+        # does not prevent the others from being installed.
+        installed_sources: dict[InmantaModuleName, list[ModuleSource]] = defaultdict(list)
+        for module_source in legacy_on_disk_module_sources:
+            fq_module_name = module_source.get_fq_module_name()
+            inmanta_module_name = module_source.get_inmanta_module_name()
+            try:
+                self.install_source(module_source)
+                installed_sources[inmanta_module_name].append(module_source)
+            except Exception as e:
+                logger.info("Failed to install source on disk: %s", fq_module_name, exc_info=True)
+                failed[inmanta_module_name][fq_module_name] = e
+
+        for inmanta_module_name in inmanta_modules_to_load:
+            if inmanta_module_name in on_disk_modules:
+                # The python files of this module are the ones that were just written to disk. Only the sources that made
+                # it there can be imported; the ones that did not already have their install failure recorded.
+                for module_source in installed_sources[inmanta_module_name]:
+                    fq_module_name = module_source.get_fq_module_name()
+                    try:
+                        self.load_module(fq_module_name, module_source.metadata.hash_value)
+                    except Exception as e:
+                        logger.info("Failed to import source: %s", fq_module_name, exc_info=True)
+                        failed[inmanta_module_name][fq_module_name] = ModuleImportException(e, fq_module_name)
+            else:
+                # The module is installed in the venv: discover its python files there.
+                failed_python_modules = self.load_installed_inmanta_module(inmanta_module_name, logger)
+                if failed_python_modules:
+                    failed[inmanta_module_name].update(failed_python_modules)
+
+        return failed
+
+    def load_installed_inmanta_module(
+        self, inmanta_module_name: InmantaModuleName, logger: logging.Logger
+    ) -> FailedPythonModules:
+        """
+        Import all the python files of an inmanta module that is installed in this executor's venv, either as a package
+        or in editable mode. The files that make it up are discovered in the venv: no metadata about them is required.
+
+        :param inmanta_module_name: The name of the inmanta module to load, e.g. "std".
+        :param logger: The executor-scoped logger to use when reporting discovery and import failures.
+        :return: The python modules that could not be discovered or imported.
+        """
+        failed: FailedPythonModules = {}
+        top_level_module_name = f"{const.PLUGINS_PACKAGE}.{inmanta_module_name}"
+
+        try:
+            plugin_dir = get_installed_plugin_dir(inmanta_module_name)
+            plugin_files = list(discover_plugin_files(plugin_dir, inmanta_module_name))
+        except Exception as e:
+            logger.info("Failed to discover the python files of module %s", inmanta_module_name, exc_info=True)
+            return {top_level_module_name: e}
+
+        for _, fq_module_name in plugin_files:
+            try:
+                self.load_module(fq_module_name)
+            except Exception as e:
+                logger.info("Failed to import source: %s", fq_module_name, exc_info=True)
+                failed[fq_module_name] = ModuleImportException(e, fq_module_name)
+
+        return failed
 
 
 class PluginModuleLoader(FileLoader):
@@ -457,6 +639,75 @@ def convert_module_to_relative_path(full_mod_name: str) -> str:
         module_parts = module_parts[:-1]
 
     return os.path.join(*module_parts)
+
+
+def list_python_files(plugin_dir: str) -> list[str]:
+    """
+    Return the path of every .py and .pyc file in the given plugin directory. This method includes namespace packages and
+    excludes the `model`, `files` and `templates` directories, which a V2 module ships inside its python package.
+
+    Several files can define the same python module, e.g. x.py and x.pyc, or x.py and x/__init__.py. All of them are
+    returned: python picks the one to import, and the agent rebuilds the same tree, so it imports the same file as the
+    compiler.
+
+    :param plugin_dir: The directory that holds the python code of a single inmanta module.
+    """
+    files: list[str] = []
+
+    for dirpath, dirnames, filenames in os.walk(plugin_dir, topdown=True):
+        if dirpath == plugin_dir:
+            # A V2 module ships these directories inside its python package. Modify dirnames in-place to stop os.walk
+            # from descending into them. Only the top level ones are excluded: a nested directory with such a name is a
+            # regular python package.
+            dirnames[:] = [dir_name for dir_name in dirnames if dir_name not in ("model", "files", "templates")]
+
+        for filename in filenames:
+            file_path = os.path.join(dirpath, filename)
+
+            # Skip files in the default cache directory
+            if "__pycache__" in file_path:
+                continue
+
+            if os.path.splitext(file_path)[1] in (".py", ".pyc"):
+                files.append(file_path)
+
+    return files
+
+
+def discover_plugin_files(plugin_dir: str, inmanta_module_name: InmantaModuleName) -> Iterator[tuple[str, str]]:
+    """
+    Return a tuple (absolute_path, fq_python_module_name) for every python file in the given plugin directory.
+
+    :param plugin_dir: The directory that holds the python code of the given inmanta module.
+    :param inmanta_module_name: The name of the inmanta module the plugin directory belongs to, e.g. "std".
+    """
+    for file_path in list_python_files(plugin_dir):
+        relative_path = os.path.relpath(file_path, start=plugin_dir)
+        yield (
+            file_path,
+            convert_relative_path_to_module(os.path.join(inmanta_module_name, PLUGIN_DIR, relative_path)),
+        )
+
+
+def get_installed_plugin_dir(inmanta_module_name: InmantaModuleName) -> str:
+    """
+    Return the directory that holds the python code of the given inmanta module, as installed in the active python
+    environment.
+
+    :param inmanta_module_name: The name of the inmanta module to look up, e.g. "std".
+    :raises SourceNotFoundException: When the module is not installed in the active python environment.
+    """
+    package_name = f"{const.PLUGINS_PACKAGE}.{inmanta_module_name}"
+    try:
+        spec: Optional[ModuleSpec] = importlib.util.find_spec(package_name)
+    except (ImportError, ModuleNotFoundError):
+        # The inmanta_plugins namespace package itself doesn't exist
+        spec = None
+
+    if spec is None or spec.origin is None:
+        raise SourceNotFoundException(f"Python package {package_name} is not installed in {sys.prefix}")
+
+    return os.path.dirname(os.path.realpath(spec.origin))
 
 
 @stable_api

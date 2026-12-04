@@ -16,11 +16,15 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import reprlib
 import traceback
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 from inmanta import warnings
+
+# The classes below define an export method, which shadows this name in their annotation scopes. Annotations that
+# refer to this module are quoted so that they resolve against the module scope instead.
 from inmanta.ast import export
 from inmanta.execute.util import Unknown
 from inmanta.stable_api import stable_api
@@ -66,7 +70,7 @@ class Location(export.Exportable):
 
         return Location(self.file, min(self.lnr, other.lnr))
 
-    def export(self) -> export.Location:
+    def export(self) -> "export.Location":
         # Location is 1-based, export.Position spec is 0-based
         # whole line: range from line:0 to line+1:0
         range_start: export.Position = export.Position(line=self.lnr - 1, character=0)
@@ -122,7 +126,7 @@ class Range(Location):
                 end_char = self.end_char
             return Range(self.file, lnr, start_char, end_lnr, end_char)
 
-    def export(self) -> export.Location:
+    def export(self) -> "export.Location":
         range_start: export.Position = export.Position(line=self.lnr - 1, character=self.start_char - 1)
         range_end: export.Position = export.Position(line=self.end_lnr - 1, character=self.end_char - 1)
         result: export.Location = super().export()
@@ -611,7 +615,7 @@ class CompilerException(Exception, export.Exportable):
     def attach_compile_info(self, compiler: "Compiler") -> None:
         self.root_ns = compiler.get_ns()
 
-    def export(self) -> export.Error:
+    def export(self) -> "export.Error":
         location: Optional[Location] = self.get_location()
         module: Optional[str] = self.__class__.__module__
         name: str = self.__class__.__qualname__
@@ -782,7 +786,7 @@ class ExplicitPluginException(ExternalException):
         ExternalException.__init__(self, stmt, msg, cause)
         self.__cause__: PluginException
 
-    def export(self) -> export.Error:
+    def export(self) -> "export.Error":
         location: Optional[Location] = self.get_location()
         module: Optional[str] = self.__cause__.__class__.__module__
         name: str = self.__cause__.__class__.__qualname__
@@ -863,6 +867,68 @@ class TypingException(RuntimeException):
 
     def importantance(self) -> int:
         return 10
+
+
+# Bounded repr for dicts and lists embedded in error messages: reprlib truncates while building,
+# so the cost stays constant even for huge nested structures.
+_error_value_repr = reprlib.Repr()
+_error_value_repr.maxstring = 80
+_error_value_repr.maxother = 80
+
+
+def shorten_value_str(value: object, max_len: int = 200) -> str:
+    """
+    Bounded string representation of a value, for use in error messages. Keeps message construction
+    cheap and messages readable when the value is a large nested structure.
+    """
+    result: str = _error_value_repr.repr(value) if isinstance(value, (dict, list)) else f"{value}"
+    return result if len(result) <= max_len else result[:max_len] + "..."
+
+
+class InvalidValueException(RuntimeException):
+    """
+    A value does not match the expected type. The message is only built when it is read, from the value at that time:
+    union types try several types and discard most of these exceptions, and formatting a large value is expensive.
+    Exported and represented as its first base class outside this hierarchy, as before the message was built lazily.
+    """
+
+    def __init__(self, value: object, expected: Optional[str]) -> None:
+        RuntimeException.__init__(self, None, "")
+        self.value = value
+        self.expected = expected
+        self._msg: Optional[str] = None
+
+    @property
+    def msg(self) -> str:
+        if self._msg is None:
+            self._msg = f"Invalid value '{shorten_value_str(self.value)}', expected {self.expected}"
+        return self._msg
+
+    @msg.setter
+    def msg(self, msg: str) -> None:
+        self._msg = msg
+
+    def _reported_class(self) -> type[RuntimeException]:
+        return next(
+            cls
+            for cls in self.__class__.__mro__
+            if issubclass(cls, RuntimeException) and not issubclass(cls, InvalidValueException)
+        )
+
+    def export(self) -> "export.Error":
+        result: export.Error = super().export()
+        reported: type[RuntimeException] = self._reported_class()
+        result.type = f"{reported.__module__}.{reported.__qualname__}"
+        return result
+
+    def __repr__(self) -> str:
+        return f"{self._reported_class().__name__}({self.msg!r})"
+
+
+class InvalidValueTypingException(InvalidValueException, TypingException):
+    """
+    An InvalidValueException reported with the importance of a TypingException.
+    """
 
 
 class InvalidTypeAnnotation(TypingException):

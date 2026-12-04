@@ -20,18 +20,23 @@ Module defining the v1 rest api
 
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
 import inmanta.types
-from inmanta import const, data, resources
+from inmanta import const, resources
 from inmanta.const import ResourceState
-from inmanta.data import model
-from inmanta.data.model import InmantaModule, PipConfig
+from inmanta.dto.code import InmantaModule
+from inmanta.dto.compile import CompileRun
+from inmanta.dto.install import PipConfig
+from inmanta.dto.status import StatusResponse
 from inmanta.protocol import exceptions
 from inmanta.protocol.auth.decorators import auth
 from inmanta.protocol.common import ArgOption
 from inmanta.protocol.decorators import method, typedmethod
 from inmanta.types import JsonType, PrimitiveTypes, ResourceIdStr
+
+if TYPE_CHECKING:
+    from inmanta import data
 
 
 async def convert_environment(env: uuid.UUID, metadata: dict) -> "data.Environment":
@@ -39,6 +44,10 @@ async def convert_environment(env: uuid.UUID, metadata: dict) -> "data.Environme
 
     :meta private:
     """
+    # Imported here rather than at module scope: this getter only ever runs server side, while these method definitions are
+    # also imported by every client, including the compiler.
+    from inmanta import data
+
     metadata[const.INMANTA_URN + "env"] = str(env)
     env = await data.Environment.get_by_id(env)
     if env is None:
@@ -471,7 +480,7 @@ def put_version(
     tid: uuid.UUID,
     version: int,
     resources: list,
-    module_version_info: dict[str, InmantaModule],
+    module_version_info: Mapping[str, InmantaModule],
     resource_state: dict[inmanta.types.ResourceIdStr, Literal[ResourceState.available, ResourceState.undefined]] = {},
     unknowns: Sequence[Mapping[str, PrimitiveTypes]] | None = None,
     version_info: dict | None = None,
@@ -482,7 +491,7 @@ def put_version(
     """
     Store a new version of the configuration model
 
-    The version number must be obtained through the reserve_version call
+    The version number must be obtained through the reserve_version call.
 
     :param tid: The id of the environment
     :param version: The version of the configuration model
@@ -496,7 +505,7 @@ def put_version(
     :param module_version_info: Map of (module name, module version) to InmantaModule
     :param project_constraints: String of all the constraints set at the project level (if any) to be enforced during agent
         code install
-
+    :raises BadRequest: When the requires relationships of the resources contain a cycle.
     """
 
 
@@ -535,6 +544,12 @@ def deploy(
     :param tid: The id of the environment.
     :param agent_trigger_method: Indicates whether the agents should perform a full or an incremental deploy.
     :param agents: Optional, names of specific agents to trigger
+
+    :return: Returns the following status codes:
+            200: The deploy was triggered on the returned agents
+            404: No version is available, or none of the requested agents are present in the latest version
+            409: The environment is halted
+            503: The scheduler for this environment could not be reached
     """
 
 
@@ -574,18 +589,6 @@ def dryrun_report(tid: uuid.UUID, id: uuid.UUID):
     """
 
 
-@method(path="/dryrun/<id>", operation="PUT", agent_server=True, arg_options=ENV_OPTS, client_types=[const.ClientType.agent])
-def dryrun_update(tid: uuid.UUID, id: uuid.UUID, resource: str, changes: dict):
-    """
-    Store dryrun results at the server
-
-    :param tid: The id of the environment
-    :param id: The version dryrun to report
-    :param resource: The id of the resource
-    :param changes: The required changes
-    """
-
-
 # Method for requesting a dryrun from an agent
 
 
@@ -598,7 +601,7 @@ def dryrun_update(tid: uuid.UUID, id: uuid.UUID, resource: str, changes: dict):
     client_types=[],
     enforce_auth=False,
 )
-def do_dryrun(tid: uuid.UUID, id: uuid.UUID, agent: str, version: int):
+def do_dryrun(tid: uuid.UUID, id: uuid.UUID, agent: str, version: int, resources: Sequence[ResourceIdStr] | None = None):
     """
     Do a dryrun on an agent
 
@@ -606,6 +609,8 @@ def do_dryrun(tid: uuid.UUID, id: uuid.UUID, agent: str, version: int):
     :param id: The id of the dryrun
     :param agent: The agent to do the dryrun for
     :param version: The version of the model to dryrun
+    :param resources: Optional, the resources to execute the dryrun on. When omitted, all resources of the given
+        version are considered.
     """
 
 
@@ -1003,7 +1008,7 @@ def get_state(tid: uuid.UUID, agent: str) -> dict[str, bool]:
 
 @auth(auth_label=const.CoreAuthorizationLabel.STATUS_READ, read_only=True)
 @typedmethod(path="/serverstatus", operation="GET", client_types=[const.ClientType.api])
-def get_server_status() -> model.StatusResponse:
+def get_server_status() -> StatusResponse:
     """
     Get the status of the server
     """
@@ -1018,7 +1023,7 @@ def get_server_status() -> model.StatusResponse:
     api_version=1,
     envelope_key="queue",
 )
-def get_compile_queue(tid: uuid.UUID) -> list[model.CompileRun]:
+def get_compile_queue(tid: uuid.UUID) -> list[CompileRun]:
     """
     Get the current compiler queue on the server, ordered by increasing `requested` timestamp.
 

@@ -242,13 +242,10 @@ The code snippet below provides an example of a complete ``setup.cfg`` file:
     version = 3.7.1
     license = Apache 2.0
     compiler_version = 2020.2
-    freeze_recursive = false
-    freeze_operator = ~=
 
     [options]
     install_requires =
-      inmanta-modules-ip
-      inmanta-modules-net
-      inmanta-modules-platform
-      inmanta-modules-ssh
-      inmanta-modules-std
+      inmanta-module-ssh
+      inmanta-module-std
+      openstacksdk>=1.0
+      python-dateutil>=2.8,<3

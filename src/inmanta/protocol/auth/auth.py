@@ -217,9 +217,10 @@ def prune_jti_cache() -> None:
 
 async def validate_jti(claims: Optional[claim_type]) -> None:
     """
-    Enforce the token registry for tokens that carry a jti claim: such a token is accepted only if
-    its jti is present in the registry and not revoked. Tokens without a jti (agent/compiler service
-    tokens and legacy tokens) keep the stateless, signature-only validation and pass through unchanged.
+    Enforce the token registry for tokens issued by the signing configuration that carry a jti claim: such
+    a token is accepted only if its jti is present in the registry and not revoked. Tokens without a jti
+    (agent/compiler service tokens and legacy tokens) and tokens from an external identity provider keep the
+    stateless, signature-only validation and pass through unchanged.
 
     :raises Forbidden: if a jti-bearing token is unknown to the registry or has been revoked.
     """
@@ -227,6 +228,11 @@ async def validate_jti(claims: Optional[claim_type]) -> None:
         return
     jti = claims.get("jti")
     if not jti or not isinstance(jti, str):
+        return
+    # Only the signing configuration registers tokens. External identity providers put their own jti in
+    # every token. The issuer is trusted here: decode_token verified the signature with that issuer's key.
+    sign_config = AuthJWTConfig.get_sign_config()
+    if sign_config is None or claims.get("iss") != sign_config.issuer:
         return
 
     now = time.monotonic()
@@ -381,8 +387,9 @@ class AuthJWTConfig:
         else:
             cls._config_successfully_loaded = True
 
+    # The return annotation is quoted because this method shadows the builtins.list in the class' annotation scope.
     @classmethod
-    def list(cls) -> list[str]:
+    def list(cls) -> "list[str]":
         """
         Return a list of all defined auth jwt configurations. This method will load new sections if they were added
         since the last invocation.
@@ -549,6 +556,13 @@ class AuthJWTConfig:
         """
         Validate and parse RS256 algorithm configuration
         """
+        if self.sign:
+            # The server only has the public keys from the jwks_uri, so it cannot sign the tokens it issues itself.
+            raise ValueError(
+                f"{self.section} uses RS256 and cannot have sign=true. Use an HS256 section to sign the tokens"
+                " the server issues itself (e.g. for agents and compilers) and set sign=false on this section."
+            )
+
         if "jwks_uri" not in self._config:
             raise ValueError("jwks_uri is required for RS256 based providers in section %s" % self.section)
 

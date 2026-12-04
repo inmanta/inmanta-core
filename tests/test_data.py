@@ -195,7 +195,7 @@ async def test_project_cascade_delete(init_dataclasses_and_load_schema):
         await agent.insert()
 
         version = int(time.time())
-        cm = data.ConfigurationModel(version=version, environment=env.id, is_suitable_for_partial_compiles=False)
+        cm = data.ConfigurationModel(version=version, environment=env.id)
         await cm.insert()
         resource_set = await make_resource_set(env.id, [version])
 
@@ -304,7 +304,7 @@ async def test_environment_cascade_content_only(init_dataclasses_and_load_schema
     await agent.insert()
 
     version = int(time.time())
-    cm = data.ConfigurationModel(version=version, environment=env.id, is_suitable_for_partial_compiles=False)
+    cm = data.ConfigurationModel(version=version, environment=env.id)
     await cm.insert()
     resource_set = await make_resource_set(env.id, [version])
 
@@ -398,8 +398,8 @@ async def test_environment_set_setting_parameter(init_dataclasses_and_load_schem
 async def test_population_settings_dict_on_get_of_setting(init_dataclasses_and_load_schema):
     """
     Verify that executing the `Environment.get(<name_env_setting>)` method on an environment object which doesn't have the
-    <name_env_setting> in its settings dictionary, doesn't override the value of the setting with the default value in
-    the database when another transaction has written a value for this setting to the database.
+    <name_env_setting> in its settings dictionary, doesn't override the value of the setting in the database when another
+    transaction has written a value for this setting to the database.
     """
     # Create project and environment
     project = data.Project(name="proj")
@@ -413,7 +413,10 @@ async def test_population_settings_dict_on_get_of_setting(init_dataclasses_and_l
         expected_available_versions_to_keep.
         """
         async with data.Environment.get_connection() as connection:
-            query = f"SELECT setting->'{data.AVAILABLE_VERSIONS_TO_KEEP}' FROM {data.Environment.table_name()} WHERE id=$1"
+            query = (
+                f"SELECT settings->'settings'->'{data.AVAILABLE_VERSIONS_TO_KEEP}'->'value' "
+                f"FROM {data.Environment.table_name()} WHERE id=$1"
+            )
             result = await connection.fetchval(query, env.id)
             assert int(result) == expected_available_versions_to_keep
 
@@ -424,10 +427,11 @@ async def test_population_settings_dict_on_get_of_setting(init_dataclasses_and_l
     # Add AVAILABLE_VERSIONS_TO_KEEP key to settings dict
     await env_obj1.set(data.AVAILABLE_VERSIONS_TO_KEEP, 5)
 
-    assert assert_setting_in_db(5)
+    await assert_setting_in_db(5)
     # Make sure that get for AVAILABLE_VERSIONS_TO_KEEP on env_obj2 object doesn't override setting with default value.
-    assert await env_obj2.get(data.AVAILABLE_VERSIONS_TO_KEEP) == 5
-    assert assert_setting_in_db(5)
+    await env_obj2.get(data.AVAILABLE_VERSIONS_TO_KEEP)
+    await assert_setting_in_db(5)
+    assert await (await data.Environment.get_by_id(env.id)).get(data.AVAILABLE_VERSIONS_TO_KEEP) == 5
 
 
 async def test_agent_process(init_dataclasses_and_load_schema):
@@ -675,7 +679,6 @@ async def test_config_model(init_dataclasses_and_load_schema):
         date=datetime.datetime.now(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
     resource_set = await make_resource_set(env.id, [version])
@@ -706,7 +709,6 @@ async def test_model_list(init_dataclasses_and_load_schema):
             date=datetime.datetime.now(),
             total=0,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 
@@ -744,7 +746,6 @@ async def test_model_get_latest_version(init_dataclasses_and_load_schema):
             date=datetime.datetime.now(),
             total=0,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
         cms.append(cm)
@@ -778,7 +779,6 @@ async def test_model_get_list(init_dataclasses_and_load_schema):
                 date=datetime.datetime.now(),
                 total=0,
                 version_info={},
-                is_suitable_for_partial_compiles=False,
             )
             await cm.insert()
             resource_set = await make_resource_set(env.id, [i])
@@ -811,9 +811,7 @@ async def test_model_serialization(init_dataclasses_and_load_schema):
 
     version = int(time.time())
     now = datetime.datetime.now().astimezone()
-    cm = data.ConfigurationModel(
-        environment=env.id, version=version, date=now, total=1, version_info={}, is_suitable_for_partial_compiles=False
-    )
+    cm = data.ConfigurationModel(environment=env.id, version=version, date=now, total=1, version_info={})
     await cm.insert()
 
     resource_set = await make_resource_set(env.id, [version])
@@ -854,7 +852,6 @@ async def test_model_delete_cascade(init_dataclasses_and_load_schema):
             date=datetime.datetime.now(),
             total=0,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 
@@ -908,22 +905,12 @@ async def test_model_get_version_nr_latest_version(init_dataclasses_and_load_sch
     await env_prod.insert()
 
     now = datetime.datetime.now()
-    await data.ConfigurationModel(
-        environment=env_dev.id, version=4, total=0, date=now, released=True, is_suitable_for_partial_compiles=False
-    ).insert()
-    await data.ConfigurationModel(
-        environment=env_dev.id, version=7, total=0, date=now, released=True, is_suitable_for_partial_compiles=False
-    ).insert()
-    await data.ConfigurationModel(
-        environment=env_dev.id, version=9, total=0, date=now, released=False, is_suitable_for_partial_compiles=False
-    ).insert()
+    await data.ConfigurationModel(environment=env_dev.id, version=4, total=0, date=now, released=True).insert()
+    await data.ConfigurationModel(environment=env_dev.id, version=7, total=0, date=now, released=True).insert()
+    await data.ConfigurationModel(environment=env_dev.id, version=9, total=0, date=now, released=False).insert()
 
-    await data.ConfigurationModel(
-        environment=env_prod.id, version=15, total=0, date=now, released=False, is_suitable_for_partial_compiles=False
-    ).insert()
-    await data.ConfigurationModel(
-        environment=env_prod.id, version=11, total=0, date=now, released=False, is_suitable_for_partial_compiles=False
-    ).insert()
+    await data.ConfigurationModel(environment=env_prod.id, version=15, total=0, date=now, released=False).insert()
+    await data.ConfigurationModel(environment=env_prod.id, version=11, total=0, date=now, released=False).insert()
 
     assert await data.ConfigurationModel.get_version_nr_latest_version(env_dev.id) == 7
     assert await data.ConfigurationModel.get_version_nr_latest_version(env_prod.id) is None
@@ -956,7 +943,6 @@ async def test_get_resources(init_dataclasses_and_load_schema):
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm1.insert()
 
@@ -1001,7 +987,6 @@ async def test_model_get_resources_for_version(init_dataclasses_and_load_schema)
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
     resource_set = await make_resource_set(env.id, [version])
@@ -1026,7 +1011,6 @@ async def test_model_get_resources_for_version(init_dataclasses_and_load_schema)
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -1051,7 +1035,6 @@ async def test_model_get_resources_for_version(init_dataclasses_and_load_schema)
             total=1,
             version_info={},
             released=True,
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 
@@ -1140,7 +1123,6 @@ async def test_get_resources_in_latest_version(init_dataclasses_and_load_schema)
             total=2,
             version_info={},
             released=True,
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
         resource_set = await make_resource_set(env.id, [version])
@@ -1172,7 +1154,6 @@ async def test_get_resources_in_latest_version(init_dataclasses_and_load_schema)
         total=2,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
     resources = await data.Resource.get_resources_in_latest_version_as_dto(
@@ -1195,7 +1176,6 @@ async def test_model_get_resources_for_version_optional_args(init_dataclasses_an
         date=datetime.datetime.now(),
         total=3,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -1248,7 +1228,6 @@ async def test_escaped_resources(init_dataclasses_and_load_schema):
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm1.insert()
     resource_set = await make_resource_set(env.id, [version])
@@ -1284,7 +1263,6 @@ async def test_resource_hash(init_dataclasses_and_load_schema):
             total=1,
             version_info={},
             released=True,
-            is_suitable_for_partial_compiles=False,
         )
         await cm1.insert()
 
@@ -1350,7 +1328,6 @@ async def test_resource_action(init_dataclasses_and_load_schema):
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -1437,7 +1414,6 @@ async def test_resource_action_get_logs(init_dataclasses_and_load_schema):
         date=datetime.datetime.now().astimezone(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -1531,7 +1507,6 @@ async def test_data_document_recursion(init_dataclasses_and_load_schema):
         date=datetime.datetime.now(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -1576,7 +1551,6 @@ async def test_get_updated_before_active_env(init_dataclasses_and_load_schema, h
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm1.insert()
 
@@ -1670,21 +1644,56 @@ async def test_dryrun(init_dataclasses_and_load_schema):
         date=datetime.datetime.now(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
-    dryrun = await data.DryRun.create(env.id, version, 10, 5)
+    dryrun = await data.DryRun.create(env.id, version, total=10)
+    dryrun_summary = await data.DryRun.get_dryrun(env.id, dryrun.id)
+    assert dryrun_summary is not None
+    assert dryrun_summary.todo == 10
 
-    resource_version_id = "std::testing::NullResource[agent1,name=motd],v=%s" % version
-    dryrun_data = {"id": resource_version_id, "changes": {}}
-    await data.DryRun.update_resource(dryrun.id, resource_version_id, dryrun_data)
+    resource_id = ResourceIdStr("std::testing::NullResource[agent1,name=motd]")
+    await data.DryRun.add_results(dryrun.id, [data.DryRunResult(resource_id=resource_id, changes={})])
+    dryrun_summary = await data.DryRun.get_dryrun(env.id, dryrun.id, model=version)
+    assert dryrun_summary is not None
+    assert dryrun_summary.todo == 9
+    assert await data.DryRun.get_dryrun(env.id, dryrun.id, model=version + 1) is None
+    assert await data.DryRun.get_dryrun(uuid.uuid4(), dryrun.id) is None
 
-    dryrun_retrieved = await data.DryRun.get_by_id(dryrun.id)
-    assert dryrun_retrieved.todo == 4
-    key = str(uuid.uuid5(dryrun.id, resource_version_id))
-    assert dryrun_retrieved.resources[key]["changes"] == {}
-    assert dryrun_retrieved.resources[key]["id"] == resource_version_id
+    # A resource that already has a result keeps it and is not counted twice
+    other_resource_id = ResourceIdStr("std::testing::NullResource[agent1,name=issue]")
+    undefined_resource_id = ResourceIdStr("std::testing::NullResource[agent1,name=undefined]")
+    await data.DryRun.add_results(
+        dryrun.id,
+        [
+            data.DryRunResult(resource_id=resource_id, changes={"name": {"current": "a", "desired": "b"}}),
+            data.DryRunResult(resource_id=other_resource_id, changes={"name": {"current": "c", "desired": "d"}}),
+            data.DryRunResult(resource_id=undefined_resource_id, changes={}, diff_status=model.ResourceDiffStatus.undefined),
+        ],
+    )
+    dryrun_summary = await data.DryRun.get_dryrun(env.id, dryrun.id)
+    assert dryrun_summary is not None
+    assert dryrun_summary.todo == 7
+    assert await data.DryRun.get_results(dryrun.id) == [
+        data.DryRunResult(resource_id=other_resource_id, changes={"name": {"current": "c", "desired": "d"}}),
+        data.DryRunResult(resource_id=resource_id, changes={}),
+        data.DryRunResult(resource_id=undefined_resource_id, changes={}, diff_status=model.ResourceDiffStatus.undefined),
+    ]
+
+    # Deleting a dry run deletes its results, and results that arrive after the delete are dropped
+    await data.DryRun.delete_dryruns(environment=env.id, model=version)
+    assert await data.DryRun.get_dryrun(env.id, dryrun.id) is None
+    assert await data.DryRun.get_results(dryrun.id) == []
+    await data.DryRun.add_results(dryrun.id, [data.DryRunResult(resource_id=resource_id, changes={})])
+    assert await data.DryRun.get_results(dryrun.id) == []
+
+    # Dropping the results doesn't abort the transaction of the caller
+    async with data.DryRun.get_connection() as connection:
+        async with connection.transaction():
+            await data.DryRun.add_results(
+                dryrun.id, [data.DryRunResult(resource_id=resource_id, changes={})], connection=connection
+            )
+            assert await data.DryRun.get_results(dryrun.id, connection=connection) == []
 
 
 async def test_reports_append(init_dataclasses_and_load_schema):
@@ -1880,9 +1889,16 @@ async def test_match_tables_in_db_against_table_definitions_in_orm(
         "role_assignment",
         "resource_set_configuration_model",
         "resource_diff",
+        "dryrun_resource",
     }
     # The following tables are not in the classes list, they are managed via the sqlalchemy ORM.
-    sql_alchemy_tables: set[str] = {"inmanta_module", "module_files", "agent_modules", "token"}
+    sql_alchemy_tables: set[str] = {
+        "inmanta_module",
+        "module_files",
+        "configurationmodel_modules",
+        "agent_modules",
+        "token",
+    }
     assert len(table_names_in_classes_list) + len(join_tables) + len(sql_alchemy_tables) == len(table_names_in_database)
     for item in table_names_in_classes_list:
         # The DB table name for the User class is named inmanta_user
@@ -1921,7 +1937,6 @@ async def test_purge_log_and_diff(postgresql_client, init_dataclasses_and_load_s
             total=1,
             version_info={},
             released=True,
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
         resource_set = await make_resource_set(env.id, [version])
@@ -2068,7 +2083,6 @@ async def test_resources_json(init_dataclasses_and_load_schema):
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -2125,7 +2139,6 @@ async def test_query_resource_actions_simple(init_dataclasses_and_load_schema):
         date=datetime.datetime.now(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -2137,7 +2150,6 @@ async def test_query_resource_actions_simple(init_dataclasses_and_load_schema):
             date=datetime.datetime.now() + datetime.timedelta(minutes=i),
             total=1,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 
@@ -2332,7 +2344,6 @@ async def test_query_resource_actions_non_unique_timestamps(init_dataclasses_and
         date=datetime.datetime.now(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
     # Add multiple versions of model
@@ -2343,7 +2354,6 @@ async def test_query_resource_actions_non_unique_timestamps(init_dataclasses_and
             date=datetime.datetime.now(),
             total=1,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 

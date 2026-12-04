@@ -38,12 +38,13 @@ from inmanta.agent import executor
 from inmanta.agent.code_manager import CodeManager
 from inmanta.const import HandlerResourceState
 from inmanta.data import Environment
-from inmanta.data.model import Discrepancy, SchedulerStatusReport
 from inmanta.deploy import timers, work
 from inmanta.deploy.persistence import ToDbUpdateManager
 from inmanta.deploy.state import AgentStatus, Blocked, Compliance, HandlerResult, ModelState, ResourceIntent, ResourceState
 from inmanta.deploy.tasks import Deploy, DryRun, RefreshFact, Task
 from inmanta.deploy.work import TaskPriority
+from inmanta.dto.diff import ResourceDiffStatus
+from inmanta.dto.scheduler import Discrepancy, SchedulerStatusReport
 from inmanta.protocol import Client
 from inmanta.resources import Id
 from inmanta.server.extensions import BoolFeature
@@ -303,6 +304,8 @@ class TaskRunner:
                 continue
             task.cancel()
         self.status = AgentStatus.STOPPING
+        # wake up the runner if it is waiting for work, so it does not run the next task before it sees the new status
+        self._scheduler._work.agent_queues.put_poison_pill(self.endpoint, reason="Agent stopped")
 
     async def stop(self) -> None:
         async with self._notify_lock:
@@ -474,7 +477,7 @@ class ResourceScheduler(TaskManager):
         for worker in self._workers.values():
             await worker.stop()
         # Then wake them up to receive the stop
-        self._work.agent_queues.send_shutdown()
+        self._work.agent_queues.put_poison_pill_all()
 
     async def join(self) -> None:
         await asyncio.gather(*[worker.join() for worker in self._workers.values()])
@@ -558,20 +561,18 @@ class ResourceScheduler(TaskManager):
                     provides=self._state.requires.provides_view(),
                     new_agent_notify=self._create_agent,
                 )
-            initialized_version: int = self._state.version
             # Set running flag because we're ready to start accepting tasks.
             # Set before scheduling first tasks because many methods (e.g. read_version) skip silently when not running
             LOGGER.debug("Scheduler initialization: resuming deploy operations and reading latest model version")
             self._running = True
             await self.read_version(connection=con)
 
-            if self._state.version == initialized_version:
-                # no new version was present. Simply trigger a deploy for everything that's not in a known good state
-                LOGGER.debug("Scheduler initialization: triggering deploy")
-                await self.deploy(
-                    reason="the resource scheduler was started",
-                    priority=TaskPriority.INTERVAL_DEPLOY,
-                )
+            # Trigger a deploy for everything that's not in a known good state in addition to those triggered by read_version()
+            LOGGER.debug("Scheduler initialization: triggering deploy")
+            await self.deploy(
+                reason="the resource scheduler was started",
+                priority=TaskPriority.INTERVAL_DEPLOY,
+            )
             LOGGER.debug("Scheduler initialization: setting up initial deploy timers")
             # Now that the scheduler state is initialized, we can set the timers:
             #  * Configuring per-resource timers requires the scheduler to be initialized
@@ -663,21 +664,37 @@ class ResourceScheduler(TaskManager):
             self._timer_manager.stop_timers(to_deploy)
             self._work.deploy_with_context(to_deploy, reason=reason, priority=priority, deploying=self._deploying_latest)
 
-    async def dryrun(self, dry_run_id: uuid.UUID, version: int) -> None:
+    async def dryrun(self, dry_run_id: uuid.UUID, version: int, resources: Optional[Collection[ResourceIdStr]] = None) -> None:
+        """
+        Trigger a dry-run
+
+        Undefined resources and the resources of a paused agent are not dry-run: their result is saved in one write.
+
+        :param dry_run_id: The id of the dry-run to report the results on.
+        :param version: The version of the model to dry-run.
+        :param resources: If given, dry-run only the resources in this collection. Otherwise dry-run all resources of the
+            given model version. Resources in this collection that are not part of the given model version are ignored.
+        """
         if not self._running:
             LOGGER.debug("Ignoring dry-run request for halted resource scheduler")
             return
 
         paused_agents = await self.all_paused_agents()
+        in_scope: Optional[Set[ResourceIdStr]] = set(resources) if resources is not None else None
 
         LOGGER.debug("Triggering dry-run %s for version %d", str(dry_run_id), version)
         model: ModelVersion = await self._get_single_model_version_from_db(version=version)
+        skipped_resources: dict[ResourceIdStr, ResourceDiffStatus] = {}
         for resource, resource_intent in model.resources.items():
+            if in_scope is not None and resource not in in_scope:
+                continue
+
             if resource in model.undefined:
+                skipped_resources[resource] = ResourceDiffStatus.undefined
                 continue
 
             if resource_intent.id.agent_name in paused_agents:
-                # Paused agents are handled on the calling side
+                skipped_resources[resource] = ResourceDiffStatus.agent_down
                 continue
 
             self._work.agent_queues.queue_put_nowait(
@@ -693,6 +710,9 @@ class ResourceScheduler(TaskManager):
                 ),
                 priority=TaskPriority.DRYRUN,
             )
+
+        if skipped_resources:
+            await self.state_update_manager.dryrun_update_skipped_resources(dry_run_id, skipped_resources)
 
     async def get_facts(self, resource_id: Id) -> None:
         if not self._running:
@@ -816,9 +836,9 @@ class ResourceScheduler(TaskManager):
     ) -> None:
         """
         Update model state and scheduled work based on the latest released version in the database,
-        e.g. when a new version is released. Triggers a deploy after updating internal state:
+        e.g. when a new version is released. Triggers a deploy for affected resources after updating internal state:
         - schedules new or updated resources to be deployed
-        - schedules any resources that are not in a known good state.
+        - schedules any resources that became unblocked as a result
         - rearranges deploy tasks by requires if required
 
         :param connection: Connection to use for db operations. Should not be in a transaction context.
@@ -984,6 +1004,14 @@ class ResourceScheduler(TaskManager):
             intent_changes,
         )
 
+    async def get_redeploy_failed_on_export(self, *, connection: Optional[asyncpg.connection.Connection] = None) -> bool:
+        """
+        Return the value of the redeploy_failed_on_export environment setting.
+        """
+        environment: Optional[data.Environment] = await data.Environment.get_by_id(self.environment, connection=connection)
+        assert environment is not None
+        return typing.cast(bool, await environment.get(data.REDEPLOY_FAILED_ON_EXPORT, connection=connection))
+
     async def _new_version(
         self,
         new_versions: Sequence[ModelVersion],
@@ -1110,6 +1138,10 @@ class ResourceScheduler(TaskManager):
         # assert invariants of the constructed sets
         assert len(intent_changes) == len(deleted.keys() | new | updated) == len(deleted) + len(new) + len(updated)
         assert len(became_defined | became_undefined) == (len(became_defined) + len(became_undefined))
+        new_intent: Set[ResourceIdStr] = new | updated  # subset of intent_changes that reflect *new* intent (incl undefined)
+
+        # Fetch this setting before acquiring the lock, because everything below the lock is synchronous.
+        redeploy_failed_resources: bool = await self.get_redeploy_failed_on_export(connection=connection)
 
         # pass control to IO loop once more before we acquire the lock
         await asyncio.sleep(0)
@@ -1133,13 +1165,14 @@ class ResourceScheduler(TaskManager):
                             del self._state.resource_sets[resource_set]
             else:
                 self._state.resource_sets = {name: set(s) for name, s in model.resource_sets.items()}
+
             # update resource intent
             for resource in up_to_date_resources:
                 # Registers resource and removes from the dirty set
                 self._state.update_resource(
                     model.resources[resource], known_compliant=True, last_deployed=last_deploy_time.get(resource, None)
                 )
-            for resource in new | updated:
+            for resource in new_intent:
                 # update resource state and dirty set
                 self._state.update_resource(
                     model.resources[resource],
@@ -1147,16 +1180,13 @@ class ResourceScheduler(TaskManager):
                     undefined=resource in model.undefined,
                     last_deployed=last_deploy_time.get(resource, None),
                 )
+
+            unskipped: set[ResourceIdStr] = set()  # TEMPORARILY_BLOCKED -> NOT_BLOCKED
             # update requires
             for resource in added_requires.keys() | dropped_requires.keys():
-                self._state.update_requires(resource, model.requires[resource])
-
-            # update transitive state
-            transitive_unblocked, transitive_blocked = self._state.update_transitive_state(
-                new_undefined=became_undefined,
-                verify_blocked=added_requires.keys(),
-                verify_unblocked=became_defined | dropped_requires.keys(),
-            )
+                res_unskipped: bool = self._state.update_requires(resource, model.requires[resource])
+                if res_unskipped:
+                    unskipped.add(resource)
             # update TEMPORARILY_BLOCKED (skipped-for-dependencies) state
             # for resources with a dependency for which state was reset
             resources_with_reset_requires: Set[ResourceIdStr] = set(
@@ -1172,27 +1202,46 @@ class ResourceScheduler(TaskManager):
                     and not self._state.should_skip_for_dependencies(resource)
                 ):
                     self._state.resource_state[resource].blocked = Blocked.NOT_BLOCKED
+                    self._state.dirty.add(resource)
+                    unskipped.add(resource)
+
+            transitive_unblocked: Set[ResourceIdStr]  # BLOCKED -> NOT_BLOCKED
+            transitive_blocked: Set[ResourceIdStr]  # NOT_BLOCKED / TEMPORARILY_BLOCKED -> BLOCKED
+            # update transitive state
+            transitive_unblocked, transitive_blocked = self._state.update_transitive_state(
+                new_undefined=became_undefined,
+                verify_blocked=added_requires.keys(),
+                verify_unblocked=became_defined | dropped_requires.keys(),
+            )
 
             # Update set of in-progress deploys that became unmanaged
             self._deploying_unmanaged.update(self._deploying_latest & (new | deleted.keys()))
             # Update set of in-progress non-stale deploys by trimming resources with new state
             self._deploying_latest.difference_update(intent_changes.keys(), transitive_blocked)
 
-            # Remove timers for resources that are:
-            #    - in the dirty set (because they will be picked up by the scheduler eventually)
-            #    - blocked: must not be deployed
-            #    - deleted from the model
-            self._timer_manager.stop_timers(self._state.dirty | became_undefined | transitive_blocked)
-            self._timer_manager.remove_timers(deleted.keys())
-            # Install timers for initial up-to-date resources. They are up-to-date now,
-            # but we want to make sure we periodically repair them.
-            self._timer_manager.update_timers(
-                up_to_date_resources | ((transitive_unblocked | resources_with_reset_requires) - self._state.dirty)
-            )
+            # intersection with self._state dirty because
+            # - new_intent may contain undefineds
+            # - unskipped may be transitively_blocked
+            # - transitive_unblocked may be up to date if it was only blocked for a short time
+            deploy_triggers: Set[ResourceIdStr]
+            if redeploy_failed_resources:
+                deploy_triggers = self._state.dirty
+            else:
+                deploy_triggers = (new_intent | unskipped | transitive_unblocked) & self._state.dirty
 
-            # ensure deploy for ALL dirty resources, not just the new ones
+            # Remove timers for resources that are:
+            #    - about to be triggered for deploy
+            #    - blocked: must not be deployed at all
+            #    - deleted from the model
+            self._timer_manager.stop_timers(deploy_triggers | became_undefined | transitive_blocked)
+            self._timer_manager.remove_timers(deleted.keys())
+            # Install timers for up-to-date resources without existing timers. They are up-to-date now,
+            # but we want to make sure we periodically repair them.
+            self._timer_manager.update_timers(up_to_date_resources | (transitive_unblocked - self._state.dirty))
+
+            # trigger deploys for affected resources
             self._work.deploy_with_context(
-                self._state.dirty,
+                deploy_triggers,
                 reason=reason,
                 priority=TaskPriority.NEW_VERSION_DEPLOY,
                 deploying=self._deploying_latest,
