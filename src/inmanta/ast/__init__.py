@@ -16,6 +16,7 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import reprlib
 import traceback
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
@@ -868,6 +869,22 @@ class TypingException(RuntimeException):
         return 10
 
 
+# Bounded repr for dicts and lists embedded in error messages: reprlib truncates while building,
+# so the cost stays constant even for huge nested structures.
+_error_value_repr = reprlib.Repr()
+_error_value_repr.maxstring = 80
+_error_value_repr.maxother = 80
+
+
+def shorten_value_str(value: object, max_len: int = 200) -> str:
+    """
+    Bounded string representation of a value, for use in error messages. Keeps message construction
+    cheap and messages readable when the value is a large nested structure.
+    """
+    result: str = _error_value_repr.repr(value) if isinstance(value, (dict, list)) else f"{value}"
+    return result if len(result) <= max_len else result[:max_len] + "..."
+
+
 class InvalidValueException(RuntimeException):
     """
     A value does not match the expected type. The message is only built when it is read, from the value at that time:
@@ -884,7 +901,7 @@ class InvalidValueException(RuntimeException):
     @property
     def msg(self) -> str:
         if self._msg is None:
-            self._msg = f"Invalid value '{self.value}', expected {self.expected}"
+            self._msg = f"Invalid value '{shorten_value_str(self.value)}', expected {self.expected}"
         return self._msg
 
     @msg.setter
