@@ -5430,8 +5430,7 @@ class ResourceSet(BaseDocument):
         :param connection: The connection to use.
         :return: Maps the id of a resource to the ids of the removed resources it requires.
         """
-        # The CTEs are materialized and use set differences, so that each of them is evaluated only once. Otherwise, the
-        # planner may re-evaluate them for every resource set of the new version when the table statistics are outdated.
+        # The CTE is materialized and uses a set difference, so that it is evaluated only once.
         removed_resources_query = """
             WITH replaced_resource_sets AS MATERIALIZED (
                 -- The resource sets that were updated or deleted by the partial export
