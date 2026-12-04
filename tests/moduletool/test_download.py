@@ -251,6 +251,48 @@ def test_project_download(pip_index: str, snippetcompiler_clean, install: bool):
     )
 
 
+@pytest.mark.parametrize("downloadpath", ["mylibs", None])
+def test_project_download_relative_downloadpath(
+    pip_index: str, snippetcompiler_clean, tmp_path, downloadpath: str | None
+) -> None:
+    """
+    Verify that `inmanta project download` resolves a relative downloadpath, and the default libs directory, relative to
+    the project directory rather than the current working directory.
+    """
+    snippetcompiler_clean.setup_for_snippet(
+        snippet="",
+        install_project=False,
+        python_requires=[module.InmantaModuleRequirement.parse("minimalv2module").get_python_package_requirement()],
+        use_pip_config_file=False,
+        index_url=pip_index,
+    )
+    project_dir: str = snippetcompiler_clean.project_dir
+    project_yml: str = os.path.join(project_dir, "project.yml")
+    with open(project_yml) as fh:
+        lines: list[str] = fh.read().splitlines()
+    downloadpath_lines: list[int] = [i for i, line in enumerate(lines) if line.strip().startswith("downloadpath:")]
+    assert len(downloadpath_lines) == 1
+    index: int = downloadpath_lines[0]
+    if downloadpath is None:
+        del lines[index]
+    else:
+        indent: str = lines[index][: len(lines[index]) - len(lines[index].lstrip())]
+        lines[index] = f"{indent}downloadpath: {downloadpath}"
+    with open(project_yml, "w") as fh:
+        fh.write("\n".join(lines) + "\n")
+    snippetcompiler_clean.reset()
+    assert snippetcompiler_clean.project is not module.Project.get()
+    assert module.Project.get().downloadpath == downloadpath
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.chdir(tmp_path)
+        moduletool.ProjectTool().download(install=False)
+
+    expected_dir: str = downloadpath if downloadpath is not None else "libs"
+    assert os.listdir(os.path.join(project_dir, expected_dir)) == ["minimalv2module"]
+    assert not os.listdir(tmp_path)
+
+
 @pytest.mark.parametrize("add_constraint_project_yml", [True, False])
 @pytest.mark.parametrize("already_installed", [True, False])
 def test_project_download_with_version_constraint(

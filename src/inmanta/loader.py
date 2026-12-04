@@ -151,25 +151,20 @@ class CodeManager:
 
     def register_modules(self) -> None:
         """
-        Register every loaded module that has plugin code. Only the modules whose code register_code saw have agents that
-        load them.
+        Register every loaded module. Only the modules whose code register_code saw have agents that load them.
 
         The classes that register_code saw may import 'helper' modules that declare no resource, handler, reference or
         mutator. No agent loads such a module, but it has to be installed.
 
-        A transported module is a v1 module or an editable installed v2 module, and the agents can only get its code from
-        the server. The server installs every transported module on every agent of the model version, so registering a
-        transported helper module makes it importable without loading it.
+        A transported module is an editable installed module, and the agents can only get its code from the server. The
+        server installs every transported module on every agent of the model version, so registering a transported helper
+        module makes it importable without loading it.
 
         pip installs a package installed helper module on an agent as a dependency of the module that needs it.
         Registering it pins it to the version that the compiler used.
-
-        A v1 module without a plugins directory is left out. It has no code to import, only the packaging files generated
-        for it.
         """
         for module_name, mod in self._loaded_modules.items():
-            if mod.get_plugin_dir() is not None:
-                self._register_inmanta_module(module_name, mod, load_on_agents=self._load_on_agents.get(module_name, set()))
+            self._register_inmanta_module(module_name, mod, load_on_agents=self._load_on_agents.get(module_name, set()))
 
     def _register_inmanta_module(
         self,
@@ -181,14 +176,14 @@ class CodeManager:
         """
         Register the metadata of the given Inmanta module in the module_version_info collection.
 
-        The code of a module that the agent can not install via pip (i.e. v1 module or editable installed v2 module) is
-        transported. A package installed v2 module is installed with pip instead.
+        The code of a module that the agent can not install via pip (i.e. an editable installed module) is transported.
+        A package installed module is installed with pip instead.
 
         :param load_on_agents: The agents that have to load the code of this module.
         """
         code_for_transport = module.get_code_for_transport()
         if code_for_transport is not None:
-            # [editable install mode or legacy v1 module]
+            # [editable install mode]
             # Store the files of the module in the db:
             #    - its python files;
             #    - its packaging files (setup.cfg, pyproject.toml), which the agent needs to rebuild it as a python package.
@@ -308,9 +303,8 @@ class CodeLoader:
         iso11 (#10592).
 
         Configuring the finder is not idempotent: it replaces the module paths of a finder that is already in
-        sys.meta_path, which another component of the same process may have set up (the compiler configures it with the
-        module paths of its project). Do it once per loader rather than once per installed source, to keep that
-        interference to a minimum.
+        sys.meta_path, which another loader of the same process may have set up. Do it once per loader rather than once
+        per installed source, to keep that interference to a minimum.
         """
         if self.__on_disk_install_prepared:
             return
