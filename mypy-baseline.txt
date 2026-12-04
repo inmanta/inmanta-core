@@ -419,8 +419,6 @@ src/inmanta/data/dataview.py:0: error: Argument "name" to "Parameter" has incomp
 src/inmanta/data/dataview.py:0: error: Argument "notify_failed_compile" to "CompileReport" has incompatible type "object"; expected "bool | None"  [arg-type]
 src/inmanta/data/dataview.py:0: error: Argument "partial" to "CompileReport" has incompatible type "object"; expected "bool"  [arg-type]
 src/inmanta/data/dataview.py:0: error: Argument "paused" to "Agent" has incompatible type "object"; expected "bool"  [arg-type]
-src/inmanta/data/dataview.py:0: error: Argument "process_id" to "Agent" has incompatible type "object"; expected "UUID | None"  [arg-type]
-src/inmanta/data/dataview.py:0: error: Argument "process_name" to "Agent" has incompatible type "object"; expected "str | None"  [arg-type]
 src/inmanta/data/dataview.py:0: error: Argument "read" to "Notification" has incompatible type "object"; expected "bool"  [arg-type]
 src/inmanta/data/dataview.py:0: error: Argument "remote_id" to "CompileReport" has incompatible type "object"; expected "UUID | None"  [arg-type]
 src/inmanta/data/dataview.py:0: error: Argument "removed_resource_sets" to "CompileReport" has incompatible type "object"; expected "list[str]"  [arg-type]
