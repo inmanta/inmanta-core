@@ -48,7 +48,7 @@ import packaging.utils
 import packaging.version
 from inmanta import const
 from inmanta.ast import CompilerException
-from inmanta.dto.pip import LEGACY_PIP_DEFAULT, PipConfig
+from inmanta.dto.install import LEGACY_PIP_DEFAULT, PipConfig
 from inmanta.stable_api import stable_api
 from inmanta.util import parse_requirement, strtobool
 from packaging.utils import NormalizedName, canonicalize_name

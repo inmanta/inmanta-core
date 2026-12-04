@@ -1,5 +1,5 @@
 """
-Copyright 2019 Inmanta
+Copyright 2026 Inmanta
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -17,7 +17,6 @@ Contact: code@inmanta.com
 """
 
 import datetime
-import json
 import typing
 import uuid
 from collections import defaultdict
@@ -29,65 +28,13 @@ import asyncpg
 from asyncpg import Record
 from pydantic import ConfigDict, field_validator
 
-import inmanta
-from inmanta import const, references, resources, util
-from inmanta.deploy.state import Blocked, Compliance, HandlerResult
+from inmanta import const, resources
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult
 from inmanta.types import BaseModel as BaseModel
 from inmanta.types import JsonType
 from inmanta.types import ResourceIdStr as ResourceIdStr
 from inmanta.types import ResourceType as ResourceType
 from inmanta.types import ResourceVersionIdStr as ResourceVersionIdStr
-
-
-def _without_references(value: object) -> object:
-    """The value with every reference replaced by None, also the ones nested in lists and dicts"""
-    match value:
-        case references.Reference():
-            return None
-        case list():
-            return [_without_references(v) for v in value]
-        case dict():
-            return {k: _without_references(v) for k, v in value.items()}
-        case _:
-            return value
-
-
-class AttributeStateChange(BaseModel):
-    """
-    Changes in the attribute
-    """
-
-    current: Optional[object] = None
-    desired: Optional[object] = None
-
-    @field_validator("current", "desired")
-    @classmethod
-    def check_serializable(cls, v: Optional[object]) -> Optional[object]:
-        """
-        Verify whether the value is serializable (https://github.com/inmanta/inmanta-core/issues/3470). A reference, e.g. a
-        lazy reference the handler didn't resolve, is reported as None.
-        """
-        v = _without_references(v)
-        try:
-            util.json_encode(v)
-        except TypeError:
-            if inmanta.RUNNING_TESTS:
-                # Fail the test when the value is not serializable
-                raise Exception(f"Failed to serialize attribute {v}")
-            else:
-                # In production, try to cast the non-serializable value to str to prevent the handler from failing.
-                return str(v)
-        return v
-
-    def __getstate__(self) -> str:
-        # make pickle use json to keep from leaking stuff
-        # Will make the objects into json-like things
-        # This method exists only to keep IPC light compatible with the json based RPC
-        return util.json_encode(self)
-
-    def __setstate__(self, state: str) -> None:
-        # This method exists only to keep IPC light compatible with the json based RPC
-        self.__dict__.update(json.loads(state))
 
 
 class ResourceMinimal(BaseModel):

@@ -44,10 +44,10 @@ from inmanta.dto.environment import (
     Project,
     ProtectedBy,
 )
+from inmanta.dto.install import PipConfig
 from inmanta.dto.log import ResourceLog
 from inmanta.dto.notification import Notification
 from inmanta.dto.parameter import Fact, Parameter
-from inmanta.dto.pip import PipConfig
 from inmanta.dto.resource import (
     LatestReleasedResource,
     ReleasedResourceDetails,
@@ -56,7 +56,8 @@ from inmanta.dto.resource import (
     VersionedResource,
     VersionedResourceDetails,
 )
-from inmanta.dto.scheduler import DataBaseReport, SchedulerStatusReport
+from inmanta.dto.scheduler import SchedulerStatusReport
+from inmanta.dto.status import DataBaseReport
 from inmanta.graphql.rest_filter import ResourceFilterArg
 from inmanta.graphql.result import GraphQLResult
 from inmanta.protocol import methods
