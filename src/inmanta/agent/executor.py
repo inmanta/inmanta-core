@@ -42,10 +42,10 @@ from inmanta.agent import config as cfg
 from inmanta.agent import resourcepool
 from inmanta.agent.handler import HandlerContext
 from inmanta.const import Change
-from inmanta.data import LogLine
 from inmanta.dto.code import ModuleSource
 from inmanta.dto.diff import AttributeStateChange
 from inmanta.dto.install import PipConfig
+from inmanta.dto.log import LogLine
 from inmanta.env import PythonEnvironment
 from inmanta.resources import Id
 from inmanta.types import JsonType, ResourceIdStr, ResourceVersionIdStr
