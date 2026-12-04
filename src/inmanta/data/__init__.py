@@ -5562,9 +5562,8 @@ class ResourceSet(BaseDocument):
         :param connection: The connection to use.
         :return: Maps the id of a resource to the ids of the removed resources it requires.
         """
-        # The CTEs are materialized and use set differences, so that each of them is evaluated only once. Otherwise, the
-        # planner may re-evaluate them for every resource set of the new version when the table statistics are outdated.
-        query = """
+        # The CTE is materialized and uses a set difference, so that it is evaluated only once.
+        removed_resources_query = """
             WITH replaced_resource_sets AS MATERIALIZED (
                 -- The resource sets that were updated or deleted by the partial export
                 SELECT base_rscm.resource_set
@@ -5576,37 +5575,52 @@ class ResourceSet(BaseDocument):
                 FROM public.resource_set_configuration_model AS rscm
                 WHERE rscm.environment=$1
                     AND rscm.model=$2
-            ), removed_resources AS MATERIALIZED (
-                -- The resources of the replaced resource sets that are not present in the updated resource sets
-                SELECT base_r.resource_id
-                FROM replaced_resource_sets AS replaced
-                INNER JOIN public.resource AS base_r
-                    ON base_r.environment=$1
-                    AND base_r.resource_set=replaced.resource_set
-                EXCEPT
-                SELECT r.resource_id
-                FROM public.resource AS r
-                WHERE r.environment=$1
-                    AND r.resource_set=ANY($4::uuid[])
             )
-            SELECT r.resource_id AS resource_id_dependent, removed.resource_id AS resource_id_dependency
-            FROM removed_resources AS removed
-            -- This containment query is served by the resource_attributes_index GIN index
+            -- The resources of the replaced resource sets that are not present in the updated resource sets
+            SELECT base_r.resource_id
+            FROM replaced_resource_sets AS replaced
+            INNER JOIN public.resource AS base_r
+                ON base_r.environment=$1
+                AND base_r.resource_set=replaced.resource_set
+            EXCEPT
+            SELECT r.resource_id
+            FROM public.resource AS r
+            WHERE r.environment=$1
+                AND r.resource_set=ANY($4::uuid[])
+        """
+        # The removed resources are passed as an array parameter, so that the membership test is a hashed filter on each
+        # requires relationship. A join is not used, because the planner can't estimate the size of the new version.
+        requires_to_deleted_resources_query = """
+            SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
+            FROM public.resource_set_configuration_model AS rscm
             INNER JOIN public.resource AS r
-                ON r.environment=$1
-                AND r.attributes @> jsonb_build_object('requires', jsonb_build_array(removed.resource_id))
-            INNER JOIN public.resource_set_configuration_model AS rscm
-                ON rscm.environment=r.environment
-                AND rscm.resource_set=r.resource_set
+                ON r.environment=rscm.environment
+                AND r.resource_set=rscm.resource_set
+            CROSS JOIN LATERAL jsonb_array_elements_text(
+                COALESCE(r.attributes->'requires', '[]'::jsonb)
+            ) AS req(resource_id_dependency)
+            WHERE rscm.environment=$1
                 AND rscm.model=$2
+                AND rscm.resource_set <> ALL($3::uuid[])
+                AND req.resource_id_dependency = ANY($4::text[])
         """
         with pyformance.timer("sql.get_requires_on_removed_resources").time():
-            records = await cls._fetch_query(
-                query,
+            removed = await cls._fetch_query(
+                removed_resources_query,
                 cls._get_value(environment),
                 cls._get_value(version),
                 cls._get_value(base_version),
                 cls._get_value(list(resource_set_ids)),
+                connection=connection,
+            )
+            if not removed:
+                return {}
+            records = await cls._fetch_query(
+                requires_to_deleted_resources_query,
+                cls._get_value(environment),
+                cls._get_value(version),
+                cls._get_value(list(resource_set_ids)),
+                [record["resource_id"] for record in removed],
                 connection=connection,
             )
         result: dict[ResourceIdStr, set[ResourceIdStr]] = defaultdict(set)
