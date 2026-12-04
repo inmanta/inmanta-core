@@ -16,35 +16,63 @@ This page describes how to deploy an Inmanta server in a HA setup and how to per
         version.
 
 
+Choosing the right type of availability requires careful consideration of various trade-offs. The orchestrator is not part of
+the datapath. When it is not running it will not affect the services in the network, it only affects the ability to make changes
+in the network. This means that the main consideration for choosing the right type of availability comes from how users interact
+with the web console and/or the APIs.
+
+The Inmanta server stores its state in a PostgreSQL database and can recover entirely after a restart of the orchestrator
+processes based on the state in the database. As such, the PostgreSQL database should be deployed in an available setup, to
+ensure the durability of the state of the Inmanta Orchestrator. However, high availability is not a strict requirement.
+
+
+.. figure:: /administrators/images/ha_architecture.png
+   :width: 100%
+   :align: center
+
+   The three types of availability
+
+There are three types of availability possible:
+
+* None: in case of failure the entire intent can be lost. It can only be restored by giving the orchestrator the same intent and
+  let it step through the lifecycle of each service in its service inventory. The deployment consists of a single orchestrator
+  instance and a single database. These can run on the same or different machines.
+* Durable: in case of failure of the orchestrator no data is lost, however the API of the orchestrator is not available. The
+  deployment consists of a single orchestrator instance that connects to a primary PostgreSQL database. This primary streams all
+  changes to a standby PostgreSQL server. Database transactions only return when both databases have stored the changes durably.
+  Depending on the deployment, the failover can be done manually or fully automated.
+* High-available: in case of failure no data is lost and only during the failover the APIs might be unavailable for a few
+  seconds. This deployment consists of an active orchestrator and a standby orchestrator instance. The standby instance is
+  inactive and activates only when there is no active orchestrator. Both connect to a PostgreSQL cluster with at least 3 nodes.
+  Database transactions only return when at least 2 out of 3 databases have stored the change durably. Depending on the deployment,
+  the failover can be done manually or fully automated.
+
+Durable availability provides for almost all types of deployments a good trade-off between setup and operational complexity and
+the availability and durability guarantees. This setup has a number of properties:
+
+* It ensure durability by only returning operations like API calls when both database instances has confirmed that the changes
+  have been stored on disk.
+* It is possible to use a tool such as pgpool to loadbalance read-only database queries to the standby node. However, this is
+  out of scope of this manual.
+* It does not provide any additional availability, it even slightly reduces it: both database servers need to be up and
+  responsive to process write queries. If the standby node is down, the master node will block on any write query. Read queries
+  continue to be served until the database pool is exhausted.
+
+If both durability and higher availability are required, a setup with at least 3 databases is required. This is out of scope for
+this documentation. Please contact support for assistance on this topic.
+
 Setup a HA PostgreSQL cluster
 #############################
 
-The Inmanta server stores its state in a PostgreSQL database. As such, the PostgreSQL database should be deployed in a high
-available setup, to ensure the durability of the state of the Inmanta Orchestrator. This page describes how to setup a two node
-PosgreSQL cluster, consisting of a master node and a warm standby. The master node performs synchronous replication to the
-standby node. When the master node fails, the standby can be promoted to the new master node by performing a manual action.
-
-This setup has a number of properties:
-
-* It ensure durability by only returning operations like API calls when both database instances has confirmed that the
-  changes have been stored on disk.
-* It is possible to use a tool such as pgpool to loadbalance read-only database queries to the standby node. However, this is
-  out of scope of this manual.
-* It does not provide any additionaly availability, it even slighly reduces it: both database servers need to be up and
-  responsive to process write queries. If the standby node is down, the master node will block on any write query. Read
-  queries continue to be served until the database pool is exhausted.
-
-For almost all types of deployments it provides a good trade-off between setup and operational complexity and the availability
-and durability guarantees. If both durability and higher availability are required, a setup with at least 3 databases is required.
-This is out of scope for this documentation. Please contact support for assistance on this topic.
+This page describes how to setup a two node PosgreSQL cluster, consisting of a master node and a warm standby. The master node
+performs synchronous replication to the standby node. When the master node fails, the standby can be promoted to the new master
+node by performing a manual action.
 
 Prerequisites
 -------------
 
-* **Master node:** The master node has been setup according to :ref:`step 2<install-step-2>` and :ref:`step 3<install-step-3>`
-  of the Inmanta installation documentation.
-* **Standby node:** The standby node should only have a PostgreSQL installation, so only :ref:`step 2<install-step-2>` of the
-  Inmanta installation documentation should be executed.
+* **Master node:** The master node has been setup according to the :ref:`Inmanta installation documentation<install-server>` and a PostgreSQL database according to the :ref:`PostgreSQL installation documentation<postgresql-install-doc>`.
+* **Standby node:** The standby node should only have a PostgreSQL installation, so only step 1 of the :ref:`PostgreSQL installation documentation<postgresql-install-doc>` should be executed.
 
 Configure the master node
 -------------------------
@@ -145,9 +173,9 @@ service on the standby node.
 Monitoring
 ----------
 
-This setup requires both database to be up to be up and functional. It is highly recommended to monitor this the availability of
+This setup requires both database to be up to be up and functional. It is highly recommended to monitor the availability of
 the database and the replication status. For most monitoring systems (such as nagios/icinga or promotheus/alertmanager) there
-are plugins avilable to do this in an efficient manner.
+are plugins available to do this in an efficient manner.
 
 Failover PostgreSQL
 ###################
@@ -214,6 +242,10 @@ Failover an Inmanta server
 
 This section describes different ways to failover an Inmanta server.
 
+The commands in this section assume the rootless setup of the :ref:`install-server` procedure: they run as the ``inmanta``
+user, with ``systemctl --user`` and the unit files in ``/home/inmanta/.config/containers/systemd/``. When the orchestrator
+runs as root, run them as root without the ``--user`` option, with the unit files in ``/etc/containers/systemd/``.
+
 Failover an Inmanta server to the warm standby PostgreSQL instance
 ------------------------------------------------------------------
 
@@ -224,27 +256,26 @@ First, stop the orchestrator by stopping the ``inmanta-server`` service.
 
 .. code-block:: sh
 
-  $ sudo systemctl stop inmanta-server
+  $ systemctl --user stop inmanta-server.service
 
 
 Promote the standby node to a master node by following the procedure mentioned in Section :ref:`ha-setup-manual-failover`.
-When the promotion is finished, the Inmanta server can be reconfigured to start using the new master node. Do this by
-adjusting ``database.host`` setting the ``/etc/inmanta/inmanta.d/database.cfg`` file:
+When the promotion is finished, the Inmanta server can be reconfigured to start using the new master node. The
+:ref:`install-server` procedure sets the database host with the ``INMANTA_DATABASE_HOST`` environment variable in the
+``inmanta-server.container`` file. Environment variables take precedence over the
+configuration files, so change the database host there:
 
 .. code-block:: text
 
-  [database]
-  host=<ip-address-new-master-node>
-  name=inmanta
-  username=inmanta
-  password=<password>
+  Environment=INMANTA_DATABASE_HOST=<ip-address-new-master-node>
 
 
-Now, start the Inmanta orchestrator again:
+Now, reload the unit files and start the Inmanta orchestrator again:
 
 .. code-block:: sh
 
-  $ sudo systemctl start inmanta-server
+  $ systemctl --user daemon-reload
+  $ systemctl --user start inmanta-server.service
 
 
 Start a new orchestrator on warm standby PostgreSQL instance
@@ -256,19 +287,21 @@ simultaneously. It is also possible to failover the Inmanta server when the Post
 Before starting the failover process, it's important to ensure that the original Inmanta server is fully disabled. This is
 required to prevent the situation where two orchestrators are performing configuration changes on the same infrastructure
 simultaneously. Disabling the Inmanta orchestrator can be done by stopping the machine running the Inmanta server or
-disabling the ``inmanta-server`` service using the following commands:
+stopping the ``inmanta-server`` service. Podman generates this service from the ``inmanta-server.container`` file, so
+``systemctl disable`` does not work on it. To make sure it does not start again when the host boots, remove the
+``[Install]`` section from the ``inmanta-server.container`` file and reload the unit files:
 
 .. code-block:: sh
 
-  $ sudo systemctl stop inmanta-server
-  $ sudo systemctl disable inmanta-server
+  $ systemctl --user stop inmanta-server.service
+  $ systemctl --user daemon-reload
 
 
 *The following step should only be executed when the PostgreSQL master node has failed.*
 
 Next, promote the standby PostgreSQL node to the new master node using the procedure in Section
 :ref:`ha-setup-manual-failover`. When the (new) master node is up, a new Inmanta server can be installed according the
-procedure mention in the :ref:`install-server` section. In the ``/etc/inmanta/inmanta.d/database.cfg`` configuration file,
-the ``database.host`` setting should contain the IP address of the new PostgreSQL master node.
+procedure mention in the :ref:`install-server` section. Set the ``INMANTA_DATABASE_HOST`` environment variable in its
+``inmanta-server.container`` file to the IP address of the new PostgreSQL master node.
 
 When the Inmanta server is up and running, a recompile should be done for each existing configuration model.

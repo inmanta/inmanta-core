@@ -16,23 +16,24 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import asyncio
 import enum
+import functools
 import gzip
 import importlib
 import inspect
 import io
-import json
 import logging
 import re
 import time
+import typing
 import uuid
 from collections import defaultdict
-from collections.abc import Coroutine, Iterable, MutableMapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from datetime import datetime
 from enum import Enum
-from functools import partial
 from inspect import Parameter
-from typing import TYPE_CHECKING, Any, Callable, Generic, Optional, TypeVar, Union, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, Generic, Iterator, Optional, Protocol, TypeVar, Union, cast, get_type_hints
 from urllib import parse
 
 import docstring_parser
@@ -42,17 +43,23 @@ from pydantic import ValidationError
 from pydantic.main import create_model
 from tornado import web
 
-from inmanta import const, execute, types, util
-from inmanta.data.model import BaseModel, DateTimeNormalizerModel
-from inmanta.protocol import auth
-from inmanta.protocol.exceptions import BadRequest, BaseHttpException
+import typing_extensions
+from inmanta import const, types, util
+from inmanta.protocol import exceptions
+from inmanta.protocol.auth import auth
+from inmanta.protocol.auth.decorators import AuthorizationMetadata
 from inmanta.protocol.openapi import model as openapi_model
 from inmanta.stable_api import stable_api
-from inmanta.types import ArgumentTypes, HandlerType, JsonType, MethodType, ReturnTypes
+from inmanta.types import ArgumentTypes, BaseModel, DateTimeNormalizerModel, HandlerType, JsonType, ReturnTypes
 
 if TYPE_CHECKING:
-    from .endpoints import CallTarget
+    from inmanta.protocol.rest.client import RESTClient
 
+
+# These live in inmanta.util so that low level code, in particular the DTOs, can encode itself without depending on the
+# protocol layer. Kept importable here because that is where they have always been part of the API.
+custom_json_encoder = util.protocol_json_encoder
+json_encode = util.json_encode
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -67,19 +74,31 @@ UTF8_CHARSET = "charset=UTF-8"
 HTML_CONTENT_WITH_UTF8_CHARSET = f"{HTML_CONTENT}; {UTF8_CHARSET}"
 
 
+R = typing_extensions.TypeVar("R", bound=types.ReturnTypes, covariant=True, default=types.ReturnTypes)
+V = typing_extensions.TypeVar("V", bound=types.SimpleTypes, covariant=True, default=types.SimpleTypes)
+
+
 class CallContext:
     """A context variable that provides more information about the current call context"""
 
-    request_headers: dict[str, str]
+    request_headers: Mapping[str, str]
     auth_token: Optional[auth.claim_type]
     auth_username: Optional[str]
+    # The peer IP of the connection (the direct client, or the reverse proxy when the API is
+    # fronted by one). None when it could not be determined (e.g. internal calls).
+    remote_ip: Optional[str]
 
     def __init__(
-        self, request_headers: dict[str, str], auth_token: Optional[auth.claim_type], auth_username: Optional[str]
+        self,
+        request_headers: Mapping[str, str],
+        auth_token: Optional[auth.claim_type],
+        auth_username: Optional[str],
+        remote_ip: Optional[str] = None,
     ) -> None:
         self.request_headers = request_headers
         self.auth_token = auth_token
         self.auth_username = auth_username
+        self.remote_ip = remote_ip
 
 
 class ArgOption:
@@ -89,7 +108,7 @@ class ArgOption:
 
     def __init__(
         self,
-        getter: Callable[[Any, dict[str, str]], Coroutine[Any, Any, Any]],
+        getter: Callable[[Any, dict[str, str]], types.AsyncioCoroutine[Any]],
         # Type is Any to Any because it transforms from method to handler but in the current typing there is no link
         header: Optional[str] = None,
         reply_header: bool = True,
@@ -110,7 +129,9 @@ class Request:
     A protocol request
     """
 
-    def __init__(self, url: str, method: str, headers: dict[str, str], body: Optional[JsonType]) -> None:
+    def __init__(
+        self, url: str, method: str, headers: dict[str, str], body: Optional[JsonType], reply_id: Optional[uuid.UUID] = None
+    ) -> None:
         self._url = url
         self._method = method
         self._headers = headers
@@ -118,7 +139,7 @@ class Request:
         # Reply ID is used to send back the result
         # If None, no reply is expected
         #  i.e. this call will immediately return, potentially even before the request is dispatched
-        self._reply_id: Optional[uuid.UUID] = None
+        self.reply_id: uuid.UUID | None = reply_id
 
     @property
     def body(self) -> Optional[JsonType]:
@@ -136,27 +157,19 @@ class Request:
     def method(self) -> str:
         return self._method
 
-    def set_reply_id(self, reply_id: uuid.UUID) -> None:
-        self._reply_id = reply_id
-
-    def get_reply_id(self) -> Optional[uuid.UUID]:
-        return self._reply_id
-
-    reply_id = property(get_reply_id, set_reply_id)
-
     def to_dict(self) -> JsonType:
         return_dict: JsonType = {"url": self._url, "headers": self._headers, "body": self._body, "method": self._method}
-        if self._reply_id is not None:
-            return_dict["reply_id"] = self._reply_id
+        if self.reply_id is not None:
+            return_dict["reply_id"] = self.reply_id
 
         return return_dict
 
     @classmethod
     def from_dict(cls, value: JsonType) -> "Request":
+        """Rebuild a request from a dict"""
         reply_id: Optional[str] = None
         if "reply_id" in value:
-            reply_id = cast(str, value["reply_id"])
-            del value["reply_id"]
+            reply_id = cast(str, value.pop("reply_id"))
 
         req = Request(**value)
 
@@ -309,6 +322,19 @@ class UrlPath:
     def path(self) -> str:
         return self._path
 
+    @property
+    def variables(self) -> Sequence[str]:
+        """The names of the variables in the path"""
+        return self._vars
+
+    @property
+    def openapi_path(self) -> str:
+        """Return the path with variables in OpenAPI {var} notation."""
+        path = self._path
+        for var in self._vars:
+            path = path.replace(f"<{var}>", f"{{{var}}}")
+        return path
+
     def generate_path(self, variables: dict[str, str]) -> str:
         """Create a path with all variables substituted"""
         path = self._path
@@ -339,10 +365,34 @@ class InvalidMethodDefinition(Exception):
 
 
 VALID_URL_ARG_TYPES = (Enum, uuid.UUID, str, float, int, bool, datetime)
-VALID_SIMPLE_ARG_TYPES = (BaseModel, Enum, uuid.UUID, str, float, int, bool, datetime, bytes, pydantic.AnyUrl)
+VALID_SIMPLE_ARG_TYPES = (
+    BaseModel,
+    Enum,
+    uuid.UUID,
+    str,
+    float,
+    int,
+    bool,
+    datetime,
+    bytes,
+    pydantic.AnyUrl,
+    pydantic.SecretStr,
+)
 
 
-class MethodProperties:
+class VersionMatch(str, Enum):
+    lowest = "lowest"
+    """ Select the lowest available version of the method
+    """
+    highest = "highest"
+    """ Select the highest available version of the method
+    """
+    exact = "exact"
+    """ Select the exact version of the method
+    """
+
+
+class MethodProperties(Generic[R]):
     """
     This class stores the information from a method definition
     """
@@ -361,12 +411,44 @@ class MethodProperties:
                 f"Method {properties.function.__name__} already has a "
                 f"method definition for api path {properties.path} and API version {properties.api_version}"
             )
+        if (
+            cls.methods[properties.function_name]
+            and cls.methods[properties.function_name][-1].authorization_metadata is not None
+        ):
+            raise Exception(
+                f"Method {properties.function_name} has a @method/@typedmethod annotation above an @auth annotation."
+                " The @auth method always needs to be defined above the @method/@typedmethod annotations."
+            )
 
-        cls.methods[properties.function.__name__].append(properties)
+        cls.methods[properties.function_name].append(properties)
+
+    @classmethod
+    def select_method(
+        cls, name: str, match_constraint: VersionMatch = VersionMatch.lowest, exact_version: int = 0
+    ) -> Optional["MethodProperties"]:
+        """Select a method to call with the given name and using the given match constraint
+
+        :param name: The name of the method to select
+        :param match_constraint: How to decide which version to match against
+        :param exact_version: The exact version to match against in case of VersionMatch.exact
+        """
+        if name not in cls.methods:
+            return None
+
+        methods = cls.methods[name]
+
+        if match_constraint is VersionMatch.lowest:
+            return min(methods, key=lambda x: x.api_version)
+        elif match_constraint is VersionMatch.highest:
+            return max(methods, key=lambda x: x.api_version)
+        elif match_constraint is VersionMatch.exact:
+            return next((m for m in methods if m.api_version == exact_version), None)
+
+        return None
 
     def __init__(
         self,
-        function: MethodType,
+        function: Callable[..., R | ReturnValue[R]],
         path: str,
         operation: str,
         reply: bool,
@@ -375,7 +457,6 @@ class MethodProperties:
         server_agent: bool,
         api: Optional[bool],
         agent_server: bool,
-        validate_sid: Optional[bool],
         client_types: list[const.ClientType],
         api_version: int,
         api_prefix: str,
@@ -385,6 +466,10 @@ class MethodProperties:
         strict_typing: bool = True,
         enforce_auth: bool = True,
         varkw: bool = False,
+        token_param: str | None = None,
+        document_in_service_swagger: bool = False,
+        include_response_in_docs_swagger: bool = True,
+        allow_env_scoped_tokens: bool = False,
     ) -> None:
         """
         Decorator to identify a method as a RPC call. The arguments of the decorator are used by each transport to build
@@ -396,7 +481,6 @@ class MethodProperties:
         :param api: This is a call from the client to the Server (True if not server_agent and not agent_server)
         :param server_agent: This is a call from the Server to the Agent (reverse http channel through long poll)
         :param agent_server: This is a call from the Agent to the Server
-        :param validate_sid: This call requires a valid session, true by default if agent_server and not api
         :param client_types: The allowed client types for this call
         :param arg_options: Options related to arguments passed to the method. The key of this dict is the name of the arg
                             to which the options apply.
@@ -411,12 +495,19 @@ class MethodProperties:
         :param varkw: If true, additional arguments are allowed and will be dispatched to the handler. The handler is
                       responsible for the validation.
         :param reply: If False, this is a fire-and-forget query: we will not wait for any result, just deliver the call
+        :param token_param: The parameter that contains the authorization token or None if the authorization token
+                            should be retrieved from the Authorization header.
+        :param document_in_service_swagger: (LSM extension only, ignored otherwise) This parameter controls whether this
+            endpoint should be documented in the swagger served by the `lsm_services_openapi_docs` endpoint for each service
+            of the catalog.
+        :param include_response_in_docs_swagger: This parameter controls whether the response for this endpoint should be
+            documented in the swagger served in the `REST API reference` section of the Inmanta documentation.
+        :param allow_env_scoped_tokens: If the API endpoint is not scoped to a specific environment and the legacy authorization
+                                       provider is used, indicates whether the API call should be allowed for environment-scoped
+                                       tokens.
         """
         if api is None:
             api = not server_agent and not agent_server
-
-        if validate_sid is None:
-            validate_sid = agent_server and not api
 
         assert not (enforce_auth and server_agent), "Can not authenticate the return channel"
 
@@ -429,7 +520,6 @@ class MethodProperties:
         self._server_agent = server_agent
         self._api: bool = api
         self._agent_server = agent_server
-        self._validate_sid: bool = validate_sid
         self._client_types = client_types
         self._api_version = api_version
         self._api_prefix = api_prefix
@@ -438,9 +528,13 @@ class MethodProperties:
         self._strict_typing = strict_typing
         self._enforce_auth = enforce_auth
         self.function = function
+        self.function_name = function.__name__
         self._varkw: bool = varkw
         self._varkw_name: Optional[str] = None
-        self._return_type: Optional[type] = None
+        self._return_type: Optional[type[R]] = None
+        self.token_param = token_param
+        self.document_in_service_swagger = document_in_service_swagger
+        self.include_response_in_docs_swagger = include_response_in_docs_swagger
 
         self._parsed_docstring = docstring_parser.parse(text=function.__doc__, style=docstring_parser.DocstringStyle.REST)
         self._docstring_parameter_map = {p.arg_name: p.description for p in self._parsed_docstring.params}
@@ -453,6 +547,65 @@ class MethodProperties:
         self._validate_function_types(typed)
         self.argument_validator = self.arguments_to_pydantic()
 
+        if not hasattr(self.function, "__method_properties__"):
+            self.function.__method_properties__ = []
+        self.function.__method_properties__.append(self)
+
+        self.authorization_metadata: AuthorizationMetadata | None = None
+        self.allow_env_scoped_tokens: bool = allow_env_scoped_tokens
+
+    @classmethod
+    def get_open_policy_agent_data(cls) -> dict[str, object]:
+        """
+        Return the information about the different endpoints that exist
+        in the format used as data to Open Policy Agent.
+        """
+        endpoints = {}
+        for method_properties_list in cls.methods.values():
+            for method_properties in method_properties_list:
+                auth_metadata = method_properties.authorization_metadata
+                if auth_metadata is None:
+                    continue
+                endpoint_id = f"{method_properties.operation} {method_properties.get_full_path()}"
+                environment_param = (
+                    method_properties._get_argument_name_for_policy_engine(auth_metadata.environment_param)
+                    if auth_metadata.environment_param
+                    else None
+                )
+                endpoints[endpoint_id] = {
+                    "client_types": [c.value for c in method_properties.client_types],
+                    "auth_label": auth_metadata.auth_label.value,
+                    "read_only": auth_metadata.read_only,
+                    "environment_param": environment_param,
+                }
+        return {"endpoints": endpoints}
+
+    def _get_argument_name_for_policy_engine(self, arg_name: str) -> str:
+        """
+        Return the name for the given argument as it should be fed into the access policy.
+
+        :param arg_name: The name of the argument as mentioned in the method annotated with @method or @typedmethod.
+        """
+        if arg_name in self.arg_options and self.arg_options[arg_name].header:
+            # Make sure we use the name of the header if the parameter was set using a header.
+            # The data in the access policy needs to be structured like on the API, because
+            # that is the structure that end-users know.
+            header_name = self.arg_options[arg_name].header
+            assert header_name is not None  # Make mypy happy
+            return header_name
+        else:
+            return arg_name
+
+    def is_external_interface(self) -> bool:
+        """
+        Returns False iff this endpoint is exclusively used by other software components
+        (agent, scheduler, compiler, etc.).
+        """
+        if self._agent_server or self._server_agent:
+            return False
+        machine_to_machine_client_types = {const.ClientType.agent, const.ClientType.compiler}
+        return len(set(self.client_types) - machine_to_machine_client_types) > 0
+
     @property
     def varkw(self) -> bool:
         """Does the method allow for a variable number of key/value arguments."""
@@ -463,10 +616,15 @@ class MethodProperties:
         return self._enforce_auth
 
     @property
-    def return_type(self) -> type:
+    def return_type(self) -> type[R]:
         if self._return_type is None:
             raise InvalidMethodDefinition("Only typed methods have a return type")
         return self._return_type
+
+    @functools.cached_property
+    def return_type_adapter(self) -> pydantic.TypeAdapter[R]:
+        """Return a cached TypeAdapter for this method's return type."""
+        return pydantic.TypeAdapter(self.return_type)
 
     def validate_arguments(self, values: dict[str, Any]) -> dict[str, Any]:
         """
@@ -476,11 +634,11 @@ class MethodProperties:
         """
         try:
             out = self.argument_validator(**values)
-            return {f: getattr(out, f) for f in out.model_fields.keys()}
+            return {f: getattr(out, f) for f in self.argument_validator.model_fields.keys()}
         except ValidationError as e:
             error_msg = f"Failed to validate argument\n{str(e)}"
             LOGGER.exception(error_msg)
-            raise BadRequest(error_msg, {"validation_errors": e.errors()})
+            raise exceptions.BadRequest(error_msg, {"validation_errors": e.errors()})
 
     def arguments_to_pydantic(self) -> type[pydantic.BaseModel]:
         """
@@ -497,7 +655,7 @@ class MethodProperties:
                 return (param.annotation, None)
 
         return create_model(
-            f"{self.function.__name__}_arguments",
+            f"{self.function_name}_arguments",
             **{param.name: to_tuple(param) for param in sig.parameters.values() if param.name != self._varkw_name},
             __base__=DateTimeNormalizerModel,
         )
@@ -525,7 +683,11 @@ class MethodProperties:
         # TODO: body and get does not work
         self._path.validate_vars(type_hints.keys(), str(self.function))
 
+        if self.token_param is not None and self.token_param not in type_hints:
+            raise InvalidMethodDefinition(f"token_param ({self.token_param}) is missing in parameters of method.")
+
         if not typed:
+            self._return_type = typing.Any  # type: ignore
             return
 
         # now validate the arguments and return type
@@ -559,7 +721,7 @@ class MethodProperties:
 
         self._return_type = self._validate_return_type(type_hints["return"], strict=self.strict_typing)
 
-    def _validate_return_type(self, arg_type: type, *, strict: bool = True) -> type:
+    def _validate_return_type(self, arg_type: type, *, strict: bool = True) -> type[R]:
         """Validate the return type"""
         # Note: we cannot call issubclass on a generic type!
         arg = "return type"
@@ -575,7 +737,7 @@ class MethodProperties:
         if is_return_value_type(arg_type):
             return_type = typing_inspect.get_args(arg_type, evaluate=True)[0]
             self._validate_type_arg(arg, return_type, strict=strict, allow_none_type=True)
-            return return_type
+            return return_type  # type: ignore
 
         elif (
             not typing_inspect.is_generic_type(arg_type)
@@ -608,9 +770,11 @@ class MethodProperties:
                 in_url=in_url,
             )
 
-        if arg_type is Any:
+        if arg_type is Any or arg_type is object:
             if strict:
-                raise InvalidMethodDefinition(f"Invalid type for argument {arg}: Any type is not allowed in strict mode")
+                raise InvalidMethodDefinition(
+                    f"Invalid type for argument {arg}: {arg_type.__name__} type is not allowed in strict mode"
+                )
             return
 
         if typing_inspect.is_union_type(arg_type):
@@ -626,13 +790,23 @@ class MethodProperties:
                 if n > 1:
                     raise InvalidMethodDefinition(f"Union of argument {arg} can contain only one generic {name}")
 
+        elif isinstance(arg_type, type) and types.issubclass(
+            arg_type, VALID_URL_ARG_TYPES if in_url else VALID_SIMPLE_ARG_TYPES
+        ):
+            # A concrete class that is a valid simple type. This is checked before the generic
+            # branch because some concrete types (e.g. pydantic SecretStr) subclass a Generic base
+            # and would otherwise be misdetected as an unparameterized generic.
+            pass
+
         elif typing_inspect.is_generic_type(arg_type):
             orig = typing_inspect.get_origin(arg_type)
             assert orig is not None  # Make mypy happy
             is_literal_type: bool = typing_inspect.is_literal_type(orig)
 
-            if not is_literal_type and not types.issubclass(orig, (list, dict)):
-                raise InvalidMethodDefinition(f"Type {arg_type} of argument {arg} can only be generic List, Dict or Literal")
+            if not is_literal_type and orig not in (list, dict, Sequence, Mapping):
+                raise InvalidMethodDefinition(
+                    f"Type {arg_type} of argument {arg} can only be generic list / Sequence, dict / Mapping or Literal"
+                )
 
             args = typing_inspect.get_args(arg_type, evaluate=True)
             if len(args) == 0:
@@ -646,7 +820,7 @@ class MethodProperties:
             elif len(args) == 1:  # A generic list
                 unsubscripted_arg = typing_inspect.get_origin(args[0]) if typing_inspect.get_origin(args[0]) else args[0]
                 assert unsubscripted_arg is not None  # Make mypy happy
-                if in_url and (types.issubclass(unsubscripted_arg, dict) or types.issubclass(unsubscripted_arg, list)):
+                if in_url and (unsubscripted_arg in (list, dict, Sequence, Mapping)):
                     raise InvalidMethodDefinition(
                         f"Type {arg_type} of argument {arg} is not allowed for {self.operation}, "
                         f"lists of dictionaries and lists of lists are not supported for GET requests"
@@ -662,7 +836,7 @@ class MethodProperties:
                     typing_inspect.get_origin(args[1]) if typing_inspect.get_origin(args[1]) else args[1]
                 )
                 assert unsubscripted_dict_value_arg is not None  # Make mypy happy
-                if in_url and (typing_inspect.is_union_type(args[1]) or types.issubclass(unsubscripted_dict_value_arg, dict)):
+                if in_url and (typing_inspect.is_union_type(args[1]) or unsubscripted_dict_value_arg in (dict, Mapping)):
                     raise InvalidMethodDefinition(
                         f"Type {arg_type} of argument {arg} is not allowed for {self.operation}, "
                         f"nested dictionaries and union types for dictionary values are not supported for GET requests"
@@ -701,10 +875,6 @@ class MethodProperties:
     @property
     def timeout(self) -> Optional[int]:
         return self._timeout
-
-    @property
-    def validate_sid(self) -> bool:
-        return self._validate_sid
 
     @property
     def agent_server(self) -> bool:
@@ -778,7 +948,7 @@ class MethodProperties:
         try:
             module = importlib.import_module(module_path)
             cls = module.__getattribute__(cls_name)
-            if not inspect.isclass(cls) or BaseHttpException not in cls.mro():
+            if not inspect.isclass(cls) or not issubclass(cls, exceptions.BaseHttpException):
                 return 500
             cls_instance = cls()
             return cls_instance.to_status()
@@ -827,14 +997,25 @@ class MethodProperties:
         url = "/%s/v%d" % (self._api_prefix, self._api_version)
         return url + self._path.generate_regex_path()
 
-    def get_call_url(self, msg: dict[str, str]) -> str:
+    def get_full_path(self) -> str:
+        """
+        Return the path of this endpoint including the api prefix and version number.
+        """
+        return f"/{self._api_prefix}/v{self._api_version}{self._path.path}"
+
+    def get_openapi_path(self) -> str:
+        """Return the full path with OpenAPI {var} notation for path parameters."""
+        return f"/{self._api_prefix}/v{self._api_version}{self._path.openapi_path}"
+
+    def get_call_url(self, msg: Mapping[str, object]) -> str:
         """
         Create a calling url for the client
         """
         url = "/%s/v%d" % (self._api_prefix, self._api_version)
-        return url + self._path.generate_path({k: parse.quote(str(v), safe="") for k, v in msg.items()})
+        # Only format the path parameters: the other arguments can be large, e.g. a request body.
+        return url + self._path.generate_path({k: parse.quote(str(msg[k]), safe="") for k in self._path.variables if k in msg})
 
-    def build_call(self, args: list[object], kwargs: dict[str, object] = {}) -> Request:
+    def build_call(self, args: Sequence[object], kwargs: Mapping[str, object] = {}) -> Request:
         """
         Build a call from the given arguments. This method returns the url, headers, and body for the call.
         """
@@ -889,7 +1070,7 @@ class MethodProperties:
     def _encode_dict_for_get(
         self, query_param_name: str, query_param_value: dict[str, Union[Any, list[Any]]]
     ) -> dict[str, str]:
-        """Dicts are encoded in the following manner: param = {'ab': 1, 'cd': 2} to param.abc=1&param.cd=2"""
+        """Dicts are encoded in the following manner: param = {'ab': 1, 'cd': 2} to param.ab=1&param.cd=2"""
         sub_dict = {f"{query_param_name}.{key}": value for key, value in query_param_value.items()}
         return sub_dict
 
@@ -907,6 +1088,21 @@ class MethodProperties:
             return openapi_model.ParameterType.query
         else:
             return None
+
+    @typing.overload
+    def is_pageable[T: types.SimpleTypes](self: "MethodProperties[list[T]]") -> typing.Literal[True]: ...
+
+    @typing.overload
+    def is_pageable(self: "MethodProperties[types.SinglePageTypes]") -> typing.Literal[False]: ...
+
+    @typing.overload
+    def is_pageable(self) -> bool: ...  # catch-all for unknown parameter types and non-list sequence types
+
+    def is_pageable(self) -> bool:
+        """
+        Returns True iff this is a pageable method, i.e. if its return type is a list.
+        """
+        return self.return_type is list or typing.get_origin(self.return_type) is list
 
 
 class UrlMethod:
@@ -958,19 +1154,18 @@ class UrlMethod:
     def get_operation(self) -> str:
         return self._properties.operation
 
+    def get_path(self) -> str:
+        """
+        Returns the path part of the URL. Parameters in this path are templated using the <param> notation.
+        """
+        return self._properties.get_full_path()
+
+    def get_openapi_path(self) -> str:
+        """Returns the path with OpenAPI {var} notation."""
+        return self._properties.get_openapi_path()
+
 
 # Util functions
-def custom_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, util.JSONSerializable]:
-    """
-    A custom json encoder that knows how to encode other types commonly used by Inmanta
-    """
-    if isinstance(o, execute.util.Unknown):
-        return const.UNKNOWN_STRING
-
-    # handle common python types
-    return util.api_boundary_json_encoder(o, tz_aware)
-
-
 def attach_warnings(code: int, value: Optional[JsonType], warnings: Optional[list[str]]) -> tuple[int, JsonType]:
     if value is None:
         value = {}
@@ -979,12 +1174,6 @@ def attach_warnings(code: int, value: Optional[JsonType], warnings: Optional[lis
         warns = meta.setdefault("warnings", [])
         warns.extend(warnings)
     return code, value
-
-
-def json_encode(value: object, tz_aware: bool = True) -> str:
-    """Our json encode is able to also serialize other types than a dict."""
-    # see json_encode in tornado.escape
-    return json.dumps(value, default=partial(custom_json_encoder, tz_aware=tz_aware)).replace("</", "<\\/")
 
 
 def gzipped_json(value: JsonType) -> tuple[bool, Union[bytes, str]]:
@@ -1008,18 +1197,51 @@ def shorten(msg: str, max_len: int = 10) -> str:
 
 
 @stable_api
-class Result:
+class Result(Generic[R]):
     """
     A result of a method call
     """
 
-    def __init__(self, code: int = 0, result: Optional[JsonType] = None) -> None:
+    code: int
+    """HTTP response code."""
+
+    def __init__(
+        self,
+        code: int = 0,
+        result: Optional[JsonType] = None,
+        *,
+        client: Optional["RESTClient"] = None,
+        method_properties: Optional[MethodProperties[R]] = None,
+        environment: Optional[str] = None,
+    ) -> None:
+        """
+        :param code: HTTP response code.
+        :param result: HTTP response as a dictionary.
+        :param client: A client that can perform HTTP requests.
+        :param method_properties: The MethodProperties of the method called initially to produce this result.
+        :param environment: The environment in which the initial call was performed, if any.
+        """
         self._result = result
         self.code = code
-        """
-        The result code of the method call.
-        """
-        self._callback: Optional[Callable[["Result"], None]] = None
+        self._client: Optional["RESTClient"] = client
+
+        self._callback: Optional[Callable[["Result[R]"], None]] = None
+        self._method_properties: Optional[MethodProperties[R]] = method_properties
+        self._environment = environment
+
+    @property
+    def method_properties(self) -> MethodProperties[R]:
+        if self._method_properties is None:
+            raise Exception(
+                "This Result object does not support paging. Make sure you "
+                "set the client and method_properties parameters when constructing "
+                "a Result object manually (e.g. outside of a regular API call)."
+            )
+        return self._method_properties
+
+    @method_properties.setter
+    def method_properties(self, value: MethodProperties[R]) -> None:
+        self._method_properties = value
 
     def get_result(self) -> Optional[JsonType]:
         """
@@ -1052,22 +1274,387 @@ class Result:
             time.sleep(0.1)
             count += 0.1
 
-    def callback(self, fnc: Callable[["Result"], None]) -> None:
+    def callback(self, fnc: Callable[["Result[R]"], None]) -> None:
         """
         Set a callback function that is to be called when the result is ready.
         """
         self._callback = fnc
 
-
-class SessionManagerInterface:
-    """
-    An interface for a sessionmanager
-    """
-
-    def validate_sid(self, sid: uuid.UUID) -> bool:
+    def value(self) -> R:
         """
-        Check if the given sid is a valid session
-        :param sid: The session id
-        :return: True if the session is valid
+        Returns the value wrapped in this result, parsed as the method's return type. Only works for typed methods.
+        If paged, returns only the values for the page represented by this result. To get all results, see
+        :meth:`inmanta.protocol.common.PageableResult.all`.
+
+        Converts return codes to http exceptions where applicable.
+
+        :raises BaseHttpException: when return code is not 200
         """
-        raise NotImplementedError()
+        if self.code != 200:
+            exc_mapping: Mapping[int, type[exceptions.BaseHttpException]] = {
+                400: exceptions.BadRequest,
+                401: exceptions.UnauthorizedException,
+                403: exceptions.Forbidden,
+                404: exceptions.NotFound,
+                409: exceptions.Conflict,
+                500: exceptions.ServerError,
+                503: exceptions.ShutdownInProgress,
+            }
+            exception: type[exceptions.BaseHttpException] = exc_mapping.get(self.code, exceptions.ServerError)
+
+            raise (
+                exception(message=self.result.get("message", None), details=self.result.get("error_details", None))
+                if self.result is not None
+                else exception()
+            )
+
+        warnings: Optional[object] = self.result.get("metadata", {}).get("warnings", None) if self.result is not None else None
+        if warnings is not None:
+            if not isinstance(warnings, list):
+                raise exceptions.BadRequest("Invalid warnings metadata attached to method response.")
+            for warning in warnings:
+                if not isinstance(warning, str):
+                    raise exceptions.BadRequest("Invalid warnings metadata attached to method response.")
+                LOGGER.warning(warning)
+
+        if self.method_properties.return_type is type(None):
+            return None
+
+        # typed methods always require an envelope key
+        if self.result is None or self.method_properties.envelope_key not in self.result:
+            raise exceptions.BadRequest("No data was provided in the body. Make sure to only use typed methods.")
+
+        try:
+            ta = self.method_properties.return_type_adapter
+        except InvalidMethodDefinition:
+            raise exceptions.BadRequest("Typed client can only be used with typed methods.")
+
+        return ta.validate_python(self.result[self.method_properties.envelope_key])
+
+    @typing.overload
+    def pageable[V: types.SimpleTypes](self: "Result[list[V]]") -> "PageableResult[V]": ...
+
+    @typing.overload
+    def pageable(self: "Result[types.SinglePageTypes]") -> typing.NoReturn: ...
+
+    @typing.overload
+    def pageable(self) -> object: ...  # catch-all for unknown parameter types and non-list sequence types
+
+    def pageable(self) -> object:
+        """
+        Converts this result to a pageable result, if the result type is pageable.
+
+        Internal method.
+        """
+        if not self.method_properties.is_pageable():
+            raise Exception(f"This result object for type {self.method_properties.return_type} is not pageable")
+        return PageableResult(
+            self.code,
+            self._result,
+            client=self._client,
+            # type ignore because it can't be statically proven that method properties has the appropriate type
+            method_properties=self._method_properties,  # type: ignore
+            environment=self._environment,
+        )
+
+
+@stable_api
+class PageableResult(Result[list[V]], Generic[V]):
+    """
+    Result for a list value, that offers methods for paging.
+    """
+
+    async def all(self) -> AsyncIterator[V]:
+        """
+        Returns an async iterator over all values returned by this call. Follows paging links if there are any.
+        Values are processed and validated as in ``value()``, i.e. iterates over the value as returned by the API method,
+        without wrapping in a ``Result`` object. If there are pages, simply chains results from multiple pages after each other.
+        """
+        page: "PageableResult[V]"
+        async for page in self._pages():
+            unwrapped: Sequence[V] = page.value()
+            for item in unwrapped:
+                yield item
+
+    def all_sync(self, *, timeout: int = 120, ioloop: Optional[asyncio.AbstractEventLoop] = None) -> Iterator[V]:
+        """
+        Returns an iterator over all values returned by this call. For detailed behavior, see ``all()``.
+
+        In an async context, call ``all()`` instead.
+
+        :param timeout: The number of seconds to wait on each API call.
+        """
+        page: "PageableResult[V]"
+        async_pages: AsyncIterator["PageableResult[V]"] = self._pages()
+
+        while True:
+            try:
+                page = util.wait_sync(anext(async_pages), timeout=timeout, ioloop=ioloop)
+            except StopAsyncIteration:
+                return
+            except TimeoutError:
+                raise ConnectionRefusedError()
+            yield from page.value()
+
+    async def _pages(self) -> AsyncIterator["PageableResult[V]"]:
+        """
+        Returns an async iterator over pages, starting from this one.
+        """
+        result: Optional["PageableResult[V]"] = self
+        while result is not None:
+            yield result
+            result = await result.next_page()
+
+    async def next_page(self) -> Optional["PageableResult[V]"]:
+        if self._client is None:
+            raise Exception(
+                "The next_page() method cannot be called on this Result object. Make sure you "
+                "set the client and method_properties parameters when constructing "
+                "a Result object manually (e.g. outside of a regular API call)."
+            )
+
+        if not self.result:
+            return None
+
+        next_link_url = self.result.get("links", {}).get("next")
+        if not next_link_url:
+            return None
+
+        headers = {const.INMANTA_MT_HEADER: self._environment} if self._environment else {}
+        request = Request(url=next_link_url, method="GET", headers=headers, body=None)
+        result: Result[list[V]] = await self._client.execute_request(request, self.method_properties)
+
+        return result.pageable()
+
+
+class ClientCall(Awaitable[Result[R]]):
+    """
+    A client method call, pending a result. Can be awaited to get a Result, and offers helper methods to access the value
+    wrapped in that result so that helper methods can be simply chained on the client method call, rather than to have to nest
+    awaits.
+
+    This is a stateful, intermediate object, and it is not meant to be stored for calling multiple methods on it.
+    """
+
+    def __init__(self, result: Awaitable[Result[R]]) -> None:
+        self._first_result: Awaitable[Result[R]] = result
+
+    @typing.overload
+    @staticmethod
+    def create[V: types.SimpleTypes](
+        result: Awaitable[Result[list[V]]], *, properties: MethodProperties[list[V]]
+    ) -> "PageableClientCall[V]": ...
+
+    @typing.overload
+    @staticmethod
+    def create[T: types.ReturnTypes](result: Awaitable[Result[T]], *, properties: MethodProperties[T]) -> "ClientCall[T]": ...
+
+    @staticmethod
+    def create[T: types.ReturnTypes](result: Awaitable[Result[T]], *, properties: MethodProperties[T]) -> "ClientCall[T]":
+        """
+        Creates a ClientCall object from a result awaitable. Determines whether to create a plain or a pageable client call
+        instance based on the associated method properties object.
+        """
+        return PageableClientCall(result) if properties.is_pageable() else ClientCall(result)  # type: ignore
+
+    async def value(self) -> R:
+        """
+        Returns the value wrapped in this result, parsed as the method's return type. Only works for typed methods.
+        If paged, returns only the values for the page represented by this result. To get all results, see `all()`.
+
+        Converts return codes to http exceptions where applicable.
+
+        :raises BaseHttpException: when return code is not 200
+        """
+        return (await self).value()
+
+    def sync(self, *, timeout: int = 120, ioloop: Optional[asyncio.AbstractEventLoop] = None) -> Result[R]:
+        """
+        Returns a result in a synchronous context. Must not be called from an async context.
+        """
+        try:
+            return util.wait_sync(self, timeout=timeout, ioloop=ioloop)
+        except TimeoutError:
+            raise ConnectionRefusedError()
+
+    def __await__(self) -> types.AsyncioGenerator[Result[R]]:
+        return self._first_result.__await__()
+
+
+class PageableClientCall(ClientCall[list[V]], Awaitable[PageableResult[V]]):
+    """
+    A client method call for a pageable result.
+    """
+
+    def __await__(self) -> types.AsyncioGenerator[PageableResult[V]]:
+        async def wrap_pageable() -> PageableResult[V]:
+            result: Result[list[V]] = await self._first_result
+            return result.pageable()
+
+        return wrap_pageable().__await__()
+
+    def sync(self, *, timeout: int = 120, ioloop: Optional[asyncio.AbstractEventLoop] = None) -> PageableResult[V]:
+        try:
+            awaitable: Awaitable[PageableResult[V]] = self  # type: ignore
+            return util.wait_sync(awaitable, timeout=timeout, ioloop=ioloop)
+        except TimeoutError:
+            raise ConnectionRefusedError()
+
+    async def all(self) -> AsyncIterator[V]:
+        """
+        Returns an async iterator over all values returned by this call. Follows paging links if there are any.
+        Values are processed and validated as in `value()`, i.e. iterates over the value as returned by the API method,
+        without wrapping in a `Result` object. If there are pages, simply chains results from multiple pages after each other.
+        """
+        async for v in (await self).all():
+            yield v
+
+    def all_sync(self, *, timeout: int = 120, ioloop: Optional[asyncio.AbstractEventLoop] = None) -> Iterator[V]:
+        """
+        Returns an iterator over all values returned by this call. For detailed behavior, see `all()`.
+
+        In an async context, call `all()` instead.
+
+        :param timeout: The number of seconds to wait on each API call.
+        """
+        yield from self.sync(timeout=timeout, ioloop=ioloop).all_sync(timeout=timeout, ioloop=ioloop)
+
+
+class AnnotatedHandler(Protocol):
+    """Structural type for callables decorated with inmanta.protocol.decorators.handle.
+
+    The handle decorator attaches the __protocol_method__, __protocol_mapping__ and
+    __api_version__ attributes to the wrapped (async) function. This Protocol describes that
+    augmented shape — and matches inmanta.types.HandlerType for the call signature — so
+    call-site type checks don't have to fall back to Callable[..., Any].
+    """
+
+    __protocol_method__: Callable[..., object]
+    __protocol_mapping__: dict[str, str]
+    __api_version__: int | None
+
+    def __call__(self, *args: object, **kwargs: object) -> types.AsyncioCoroutine[types.Apireturn]: ...
+
+
+class CallTarget:
+    """
+    A baseclass for all classes that are target for protocol calls / methods
+    """
+
+    _op_mapping_cache: dict[str, dict[str, "UrlMethod"]]
+
+    def _get_endpoint_metadata(self) -> dict[str, list[tuple[str, AnnotatedHandler]]]:
+        total_dict = {
+            method_name: method
+            for method_name, method in inspect.getmembers(self)
+            if callable(method) and method_name[0] != "_"
+        }
+
+        methods: dict[str, list[tuple[str, AnnotatedHandler]]] = defaultdict(list)
+        for name, attr in total_dict.items():
+            if hasattr(attr, "__protocol_method__"):
+                methods[attr.__protocol_method__.__name__].append((name, attr))
+
+        return methods
+
+    def _build_op_mapping(self) -> dict[str, dict[str, UrlMethod]]:
+        """
+        Build a mapping between urls, ops and methods.
+
+        This is called once and cached by get_op_mapping(). The mapping is stable after
+        initialization because handler annotations and MethodProperties are set at import time.
+        """
+        url_map: dict[str, dict[str, UrlMethod]] = defaultdict(dict)
+
+        # Loop over all methods in this class that have a handler annotation. The handler annotation refers to a method
+        # definition. This method definition defines how the handler is invoked.
+        for method, handler_list in self._get_endpoint_metadata().items():
+            for method_handlers in handler_list:
+                # Go over all method annotation on the method associated with the handler
+                for properties in MethodProperties.methods[method]:
+                    url = properties.get_listen_url()
+
+                    handler = method_handlers[1]
+                    # Associate the method with the handler if:
+                    # - the handler does not specific a method version
+                    # - the handler specifies a method version and the method version matches the method properties
+                    if handler.__api_version__ is None or properties.api_version == handler.__api_version__:
+                        # there can only be one
+                        if url in url_map and properties.operation in url_map[url]:
+                            raise Exception(f"A handler is already registered for {properties.operation} {url}. ")
+
+                        url_map[url][properties.operation] = UrlMethod(properties, self, handler, method_handlers[0])
+        return url_map
+
+    def get_op_mapping(self) -> dict[str, dict[str, UrlMethod]]:
+        """
+        Get the mapping between urls, ops and methods. The result is cached after the first call.
+        """
+        # Use AttributeError-based caching instead of __init__ to avoid adding an __init__ to this
+        # mixin class. CallTarget is used in diamond inheritance hierarchies (ServerSlice,
+        # SessionEndpoint) where adding __init__ would require verifying cooperative super().__init__()
+        # calls in all subclasses.
+        try:
+            return self._op_mapping_cache
+        except AttributeError:
+            pass
+        cache: dict[str, dict[str, UrlMethod]] = self._build_op_mapping()
+        self._op_mapping_cache = cache
+        return cache
+
+
+def typed_process_response(method_properties: MethodProperties, response: Result) -> types.ReturnTypes:
+    """Convert the response into a proper type and restore exception if any"""
+
+    def _raise_exception(exception_class: type[exceptions.BaseHttpException], result: Optional[types.JsonType]) -> None:
+        """Raise an exception based on the provided status"""
+        if result is None:
+            raise exception_class()
+
+        message = result.get("message", None)
+        details = result.get("error_details", None)
+
+        raise exception_class(message=message, details=details)
+
+    match response.code:
+        case 200:
+            # typed methods always require an envelope key
+            if response.result is None or method_properties.envelope_key not in response.result:
+                raise exceptions.BadRequest("No data was provided in the body. Make sure to only use typed methods.")
+
+            if method_properties.return_type is None:
+                return None
+
+            try:
+                ta = method_properties.return_type_adapter
+            except InvalidMethodDefinition:
+                raise exceptions.BadRequest("Typed client can only be used with typed methods.")
+
+            return ta.validate_python(response.result[method_properties.envelope_key])
+
+        case 400:
+            _raise_exception(exceptions.BadRequest, response.result)
+
+        case 401:
+            _raise_exception(exceptions.UnauthorizedException, response.result)
+
+        case 403:
+            _raise_exception(exceptions.Forbidden, response.result)
+
+        case 404:
+            _raise_exception(exceptions.NotFound, response.result)
+
+        case 409:
+            _raise_exception(exceptions.Conflict, response.result)
+
+        case 500:
+            _raise_exception(exceptions.ServerError, response.result)
+
+        case 503:
+            _raise_exception(exceptions.ShutdownInProgress, response.result)
+
+        case _:
+            _raise_exception(exceptions.ServerError, response.result)
+
+    # make mypy happy, it cannot deduce that all the cases will always raise an exception
+    return None

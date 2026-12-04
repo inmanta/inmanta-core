@@ -25,8 +25,11 @@ A South Bound integration always consists of three parts:
 * The :term:`resource scheduler` will spawn :term:`executors<executor>` that will load the :term:`handler<handler>` code in order to enforce the :term:`desired state` on the managed infrastructure.
 
 
+.. _resources:
+
 Resource
 ^^^^^^^^
+
 A resource is represented by a Python class that is registered with Inmanta using the
 :func:`@resource<inmanta.resources.resource>` decorator. This decorator decorates a class that inherits from
 the :class:`~inmanta.resources.Resource` class.
@@ -109,10 +112,10 @@ Facts are properties of the environment whose values are not managed by the orch
 Facts are either used as input in a model, e.g. a virtual machine provider provides an ip and the model then uses this
 ip to run a service, or used for reporting purposes.
 
-Retrieving a fact in the model is done with the `std::getfact() <../reference/modules/std.html#std.getfact>`_
+Retrieving a fact in the model is done with the `std::getfact() <../reference/modules/std/autodoc.html#std.getfact>`_
 function.
 
-Example taken from the `openstack Inmanta module <https://github.com/inmanta/openstack>`_:
+Example taken from the `openstack Inmanta adapter <../reference/modules/openstack/README.html>`_:
 
 .. code-block:: inmanta
     :linenos:

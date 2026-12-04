@@ -17,8 +17,11 @@ Contact: code@inmanta.com
 """
 
 import asyncio
+import base64
 import datetime
 import functools
+import glob
+import http.server
 import logging
 import os
 import platform
@@ -26,10 +29,12 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
+import threading
 import uuid
 from asyncio import Semaphore
 from collections import abc
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 
 import py.path
 import pytest
@@ -39,13 +44,14 @@ import inmanta.ast.export as ast_export
 import inmanta.data.model as model
 import inmanta.util
 import utils
-from inmanta import config, data
-from inmanta.const import INMANTA_REMOVED_SET_ID, ParameterSource
+from inmanta import config, const, data
+from inmanta.const import INMANTA_LAST_COMPILE_MARKER, INMANTA_REMOVED_SET_ID, ParameterSource
 from inmanta.data import APILIMIT, Compile, Report
 from inmanta.data.model import PipConfig
 from inmanta.env import PythonEnvironment, VirtualEnv
 from inmanta.export import cfg_env
-from inmanta.protocol import Result
+from inmanta.protocol.auth import auth
+from inmanta.protocol.common import Result
 from inmanta.server import SLICE_COMPILER, SLICE_SERVER, protocol
 from inmanta.server.bootloader import InmantaBootloader
 from inmanta.server.protocol import Server
@@ -53,12 +59,18 @@ from inmanta.server.services.compilerservice import CompilerService, CompileRun,
 from inmanta.server.services.notificationservice import NotificationService
 from inmanta.util import ensure_directory_exist
 from server.conftest import EnvironmentFactory
-from utils import LogSequence, log_contains, report_db_index_usage, retry_limited, wait_for_version
+from utils import (
+    LogSequence,
+    PipIndex,
+    log_contains,
+    log_doesnt_contain,
+    report_db_index_usage,
+    retry_limited,
+    run_compile_and_wait_until_compile_is_done,
+    wait_for_version,
+)
 
 logger = logging.getLogger("inmanta.test.server.compilerservice")
-
-if TYPE_CHECKING:
-    from conftest import CompileRunnerMock
 
 
 @pytest.fixture
@@ -87,6 +99,7 @@ async def compile_and_assert(
     env_vars={},
     update=False,
     exporter_plugin=None,
+    reinstall: bool = False,
 ) -> tuple[CompileRun, abc.Mapping[str, object]]:
     """
     Create a compile data object and run it. Returns the compile run itself and the reports for each stage.
@@ -100,6 +113,7 @@ async def compile_and_assert(
         used_environment_variables=env_vars,
         force_update=update,
         exporter_plugin=exporter_plugin,
+        reinstall_project_and_venv=reinstall,
     )
     await compile.insert()
 
@@ -517,6 +531,238 @@ async def test_compile_runner(environment_factory: EnvironmentFactory, server, c
 
 
 @pytest.mark.slowtest
+@pytest.mark.parametrize("no_agent", [True])
+async def test_compile_runner_repo_url_changed(environment_factory: EnvironmentFactory, server, client, tmpdir) -> None:
+    """
+    When the repo_url of an environment changes, the compiler service should detect that the origin
+    of the checkout present in the project directory no longer matches the configured repo_url and
+    perform a clean checkout (wipe the project directory and clone the new repository).
+
+    A recompile with an unchanged repo_url must NOT trigger this clean checkout.
+    """
+    marker_print = "_INM_MM:"
+    marker_print_other = "_INM_MM_OTHER:"
+
+    def make_main(marker: str) -> str:
+        return f"""
+    import std::testing
+    std::print("{marker} hello")
+
+    std::testing::NullResource(name="test")
+        """
+
+    other_factory = EnvironmentFactory(dir=str(tmpdir.join("environment_factory_other")), project_name="test_other")
+
+    # Two independent git repositories (different repo_url), each with its own marker.
+    env = await environment_factory.create_environment(make_main(marker_print))
+    env_other = await other_factory.create_environment(make_main(marker_print_other))
+
+    # Sanity check: the two environments really point at different repositories.
+    assert env.repo_url != env_other.repo_url
+
+    project_work_dir = os.path.join(tmpdir, "work")
+    ensure_directory_exist(project_work_dir)
+
+    def _compile_and_assert(env):
+        return compile_and_assert(env=env, client=client, project_work_dir=project_work_dir, export=False)
+
+    # First compile: clones the first repository into an empty project directory.
+    compile, stages = await _compile_and_assert(env)
+    assert stages["Cloning repository"]["returncode"] == 0
+    assert f"{marker_print} hello" in stages["Recompiling configuration model"]["outstream"]
+
+    # Recompile with the same repo_url: the checkout must be reused, no clean checkout is performed.
+    compile, stages = await _compile_and_assert(env)
+    assert "Cloning repository" not in stages
+    assert "because the repo url has changed" not in stages["Init"]["outstream"]
+    assert f"{marker_print} hello" in stages["Recompiling configuration model"]["outstream"]
+
+    # Compile with a different repo_url in the same project directory: the compiler service must
+    # detect the changed repo url, wipe the project directory and clone the new repository.
+    compile, stages = await _compile_and_assert(env_other)
+    assert "because the repo url has changed" in stages["Init"]["outstream"]
+    assert stages["Cloning repository"]["returncode"] == 0
+    assert f"{marker_print_other} hello" in stages["Recompiling configuration model"]["outstream"]
+
+    # The checkout in the project directory now points at the new repository.
+    remote_url = subprocess.check_output(["git", "remote", "get-url", "origin"], cwd=project_work_dir, encoding="utf-8").strip()
+    assert remote_url == env_other.repo_url
+
+
+@pytest.fixture
+def unauthenticated_git_repo() -> abc.Iterator[str]:
+    """
+    Serve a local HTTP endpoint that rejects every request with a 401, mimicking a git repository that
+    requires authentication. Yields a repository URL pointing at it.
+    """
+
+    class _Unauthorized(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="git"')
+            self.end_headers()
+            self.wfile.write(b"denied\n")
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _Unauthorized)
+    server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    server_thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}/repo.git"
+    finally:
+        httpd.shutdown()
+        server_thread.join()
+
+
+@pytest.mark.slowtest
+@pytest.mark.parametrize("no_agent", [True])
+async def test_compile_runner_clone_auth_failure(
+    server: Server, client: protocol.Client, tmpdir: py.path.local, unauthenticated_git_repo: str
+) -> None:
+    """
+    When cloning a repository that requires authentication and no credentials are available, git must
+    not block trying to prompt for a username. The compiler subprocess has no terminal, so an interactive
+    prompt fails with the confusing "could not read Username for '...': No such device or address".
+
+    The compiler service must run git non-interactively so that the real authentication error surfaces
+    instead. See GIT_NON_INTERACTIVE_ENV in the compiler service.
+    """
+    project = data.Project(name="test_clone_auth")
+    await project.insert()
+    env = data.Environment(name="dev", project=project.id, repo_url=unauthenticated_git_repo, repo_branch="")
+    await env.insert()
+
+    compile = data.Compile(
+        remote_id=uuid.uuid4(),
+        environment=env.id,
+        do_export=False,
+        requested_environment_variables={},
+        used_environment_variables={},
+    )
+    await compile.insert()
+
+    project_work_dir = os.path.join(tmpdir, "work")
+    ensure_directory_exist(project_work_dir)
+
+    cr = CompileRun(compile, project_work_dir)
+    await cr.run()
+
+    result = await client.get_report(compile.id)
+    assert result.code == 200
+    stages = {stage["name"]: stage for stage in result.result["report"]["reports"]}
+
+    clone_stage = stages["Cloning repository"]
+    assert clone_stage["returncode"] != 0
+    errstream = clone_stage["errstream"]
+    # The real authentication error is surfaced ...
+    assert "Authentication failed" in errstream
+    # ... instead of the confusing message caused by git trying to prompt without a terminal.
+    assert "could not read Username" not in errstream
+
+
+@pytest.fixture
+def netrc_authenticated_git_repo(tmp_path_factory) -> abc.Iterator[tuple[str, str]]:
+    """
+    Serve a git repository over HTTP behind HTTP Basic authentication. Yields a tuple of the repository
+    URL and the path to a HOME directory that contains a .netrc file with valid credentials for it.
+    """
+    user, password = "user", "pass"
+    repo_root = str(tmp_path_factory.mktemp("git_repo"))
+    src_dir = os.path.join(repo_root, "src")
+    bare_dir = os.path.join(repo_root, "repo.git")
+    subprocess.check_call(["git", "init", "-q", src_dir])
+    subprocess.check_call(["git", "-C", src_dir, "config", "user.email", "unit@test.example"])
+    subprocess.check_call(["git", "-C", src_dir, "config", "user.name", "Unit"])
+    with open(os.path.join(src_dir, "marker.txt"), "w") as fd:
+        fd.write("content")
+    subprocess.check_call(["git", "-C", src_dir, "add", "marker.txt"])
+    subprocess.check_call(["git", "-C", src_dir, "commit", "-q", "-m", "init"])
+    # A bare checkout with server info can be cloned over plain (dumb) HTTP by a static file server.
+    subprocess.check_call(["git", "clone", "-q", "--bare", src_dir, bare_dir])
+    subprocess.check_call(["git", "-C", bare_dir, "update-server-info"])
+
+    expected_auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+
+    class _AuthHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, directory=bare_dir, **kwargs)
+
+        def do_GET(self) -> None:
+            if self.headers.get("Authorization") != expected_auth:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="git"')
+                self.end_headers()
+                self.wfile.write(b"denied\n")
+                return
+            super().do_GET()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _AuthHandler)
+    server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    server_thread.start()
+
+    home_dir = str(tmp_path_factory.mktemp("git_home"))
+    netrc_file = os.path.join(home_dir, ".netrc")
+    with open(netrc_file, "w") as fd:
+        fd.write(f"machine 127.0.0.1 login {user} password {password}\n")
+    os.chmod(netrc_file, 0o600)
+
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}/", home_dir
+    finally:
+        httpd.shutdown()
+        server_thread.join()
+
+
+@pytest.mark.slowtest
+@pytest.mark.parametrize("no_agent", [True])
+async def test_compile_runner_clone_with_netrc(
+    server: Server,
+    client: protocol.Client,
+    tmpdir: py.path.local,
+    monkeypatch: pytest.MonkeyPatch,
+    netrc_authenticated_git_repo: tuple[str, str],
+) -> None:
+    """
+    A server-side checkout of a repository that requires authentication succeeds when the credentials
+    are provided through a .netrc file. The empty credentials fed by the GIT_ASKPASS=true default (see
+    GIT_NON_INTERACTIVE_ENV) must not shadow the credentials found in the .netrc file.
+    """
+    repo_url, home_dir = netrc_authenticated_git_repo
+    # git (through curl) reads .netrc from $HOME; point it at the directory holding our test .netrc.
+    monkeypatch.setenv("HOME", home_dir)
+
+    project = data.Project(name="test_clone_netrc")
+    await project.insert()
+    env = data.Environment(name="dev", project=project.id, repo_url=repo_url, repo_branch="")
+    await env.insert()
+
+    compile = data.Compile(
+        remote_id=uuid.uuid4(),
+        environment=env.id,
+        do_export=False,
+        requested_environment_variables={},
+        used_environment_variables={},
+    )
+    await compile.insert()
+
+    project_work_dir = os.path.join(tmpdir, "work")
+    ensure_directory_exist(project_work_dir)
+
+    # Exercise the clone stage directly: this is the git command the compiler service runs, and it is
+    # the only stage that needs to authenticate against the repository.
+    cr = CompileRun(compile, project_work_dir)
+    report = await cr._run_compile_stage("Cloning repository", ["git", "clone", repo_url, "."], project_work_dir)
+
+    assert report.returncode == 0, report.errstream
+    assert os.path.exists(os.path.join(project_work_dir, "marker.txt"))
+
+
+@pytest.mark.slowtest
 async def test_server_side_compile_with_ssl_enabled(
     tmpdir, request, environment_factory: EnvironmentFactory, server_multi, client_multi, environment_multi
 ) -> None:
@@ -549,6 +795,120 @@ ssl={str(not ssl_enabled_on_server).lower()}
 
     compile, stages = await compile_and_assert(env=env, client=client_multi, project_work_dir=project_work_dir, export=True)
     assert all(stage["returncode"] == 0 for stage in stages.values())
+
+
+@pytest.mark.slowtest
+async def test_config_loading_errors_during_compile_are_saved(
+    tmpdir, request, environment_factory: EnvironmentFactory, server, client, monkeypatch
+) -> None:
+    """
+    Test that config loading errors during a compile are saved, to the compile logs.
+    """
+
+    project_work_dir = os.path.join(tmpdir, "work")
+    ensure_directory_exist(project_work_dir)
+
+    main_cf = """
+import std::testing
+std::testing::NullResource(name="test")
+    """.strip()
+
+    original_config = """
+[server]
+auth=true
+auth_additional_header=Jwt-Assertion
+
+[auth_jwt_test]
+algorithm=HS256
+sign=false
+client_types=agent,compiler
+key=eciwliGyqECVmXtIkNpfVrtBLutZiITZKSKYhogeHMM
+expire=0
+issuer=https://localhost:8888/
+audience=https://localhost:8888/
+
+[auth_jwt_test2]
+algorithm=HS256
+sign=false
+client_types=agent,compiler
+key=eciwliGyqECVmXtIkNpfVrtBLutZiITZKSKYhogeHMM
+expire=0
+issuer=https://localhost:8881/
+audience=https://localhost:8888/
+            """
+
+    # Add .inmanta file with inverse SSL config as the server itself.
+    config_file = os.path.join(tmpdir, "auth.cfg")
+    with open(config_file, "w+", encoding="utf-8") as fd:
+        fd.write(original_config)
+
+    config.Config.load_config(config_file)
+    env = await environment_factory.create_environment(main=main_cf)
+
+    compile = data.Compile(
+        remote_id=uuid.uuid4(),
+        environment=env.id,
+        force_update=False,
+    )
+    await compile.insert()
+
+    # compile with export
+    cr = CompileRun(compile, project_work_dir)
+    await cr.run()
+
+    c = await data.Compile.get_report(compile.id)
+    assert c["reports"][-1]["errstream"] == """One auth_jwt section should have sign set to true:
+auth_jwt_test -> sign=False
+auth_jwt_test2 -> sign=False
+"""
+
+    with open(config_file, "a+", encoding="utf-8") as fd:
+        fd.write("""
+[auth_jwt_test3]
+algorithm=HS256
+sign=true
+client_types=agent,compiler
+key=eciwliGyqECVmXtIkNpfVrtBLutZiITZKSKYhogeHMM
+expire=0
+issuer=https://localhost:8882/
+audience=https://localhost:8888/
+
+[auth_jwt_test4]
+algorithm=HS256
+sign=true
+client_types=agent,compiler
+key=eciwliGyqECVmXtIkNpfVrtBLutZiITZKSKYhogeHMM
+expire=0
+issuer=https://localhost:8883/
+audience=https://localhost:8888/
+
+                """)
+    config.Config.load_config(config_file)
+    # compile with export
+    cr = CompileRun(compile, project_work_dir)
+    await cr.run()
+
+    c = await data.Compile.get_report(compile.id)
+    assert c["reports"][-1]["errstream"] == """Only one auth_jwt section may have sign set to true, found 2 instances instead:
+auth_jwt_test -> sign=False
+auth_jwt_test2 -> sign=False
+auth_jwt_test3 -> sign=True
+auth_jwt_test4 -> sign=True
+"""
+
+    monkeypatch.setenv(f"{auth.ENV_AUTH_JWT_PREFIX}TEST_SIGN", "true")
+    config.Config.load_config(config_file)
+    # compile with export
+    cr = CompileRun(compile, project_work_dir)
+    await cr.run()
+
+    c = await data.Compile.get_report(compile.id)
+    assert c["reports"][-1]["errstream"] == """Only one auth_jwt section may have sign set to true, found 3 instances instead:
+auth_jwt_test -> sign=True
+auth_jwt_test2 -> sign=False
+auth_jwt_test3 -> sign=True
+auth_jwt_test4 -> sign=True
+"""
 
 
 @pytest.mark.slowtest
@@ -750,6 +1110,21 @@ async def test_server_recompile(server, client, environment, monkeypatch):
     """
     Test a recompile on the server and verify recompile triggers
     """
+    # Put settings in-place to test the feature that updates the environment_settings set in the project.yml file.
+    result = await client.environment_settings_set(tid=environment, id=data.RESOURCE_ACTION_LOGS_RETENTION, value=5)
+    assert result.code == 200
+    result = await client.environment_setting_get(tid=environment, id=data.ENVIRONMENT_METRICS_RETENTION)
+    assert result.code == 200
+    assert result.result["data"]["settings"][data.ENVIRONMENT_METRICS_RETENTION] == 336
+    result = await client.environment_setting_get(tid=environment, id=data.NOTIFICATION_RETENTION)
+    assert result.code == 200
+    assert result.result["data"]["settings"][data.NOTIFICATION_RETENTION] == 365
+    # Assert no protected environment settings
+    result = await client.environment_settings_list(tid=environment)
+    assert result.code == 200
+    for s in result.result["data"]["definition"].values():
+        assert not s["protected"]
+        assert s["protected_by"] is None
 
     project_dir = os.path.join(server.get_slice(SLICE_SERVER)._server_storage["server"], str(environment), "compiler")
     project_source = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "project")
@@ -769,15 +1144,13 @@ async def test_server_recompile(server, client, environment, monkeypatch):
 
     # add main.cf
     with open(os.path.join(project_dir, "main.cf"), "w", encoding="utf-8") as fd:
-        fd.write(
-            f"""
+        fd.write(f"""
         import std::testing
 
         host = std::Host(name="test", os=std::linux)
         std::testing::NullResource(name=host.name)
         std::print(std::get_env("{key_env_var}"))
-"""
-        )
+""")
 
     logger.info("request a compile")
     result = await client.notify_change(environment)
@@ -787,6 +1160,28 @@ async def test_server_recompile(server, client, environment, monkeypatch):
     versions = await wait_for_version(client, environment, 1, compile_timeout=40)
     assert versions["versions"][0]["total"] == 1
     assert versions["versions"][0]["version_info"]["export_metadata"]["type"] == "api"
+
+    # Verify that the environment settings were updated correctly
+    result = await client.environment_setting_get(tid=environment, id=data.RESOURCE_ACTION_LOGS_RETENTION)
+    assert result.code == 200
+    # This setting is not present in the project.yml file, so it should not be changed.
+    assert result.result["data"]["settings"][data.RESOURCE_ACTION_LOGS_RETENTION] == 5
+    result = await client.environment_setting_get(tid=environment, id=data.ENVIRONMENT_METRICS_RETENTION)
+    assert result.code == 200
+    assert result.result["data"]["settings"][data.ENVIRONMENT_METRICS_RETENTION] == 100
+    result = await client.environment_setting_get(tid=environment, id=data.NOTIFICATION_RETENTION)
+    assert result.code == 200
+    assert result.result["data"]["settings"][data.NOTIFICATION_RETENTION] == 200
+    # Assert protection
+    result = await client.environment_settings_list(tid=environment)
+    assert result.code == 200
+    for setting_name, s in result.result["data"]["definition"].items():
+        if setting_name in {data.ENVIRONMENT_METRICS_RETENTION, data.NOTIFICATION_RETENTION}:
+            assert s["protected"]
+            assert model.ProtectedBy(s["protected_by"]) == model.ProtectedBy.project_yml
+        else:
+            assert not s["protected"]
+            assert s["protected_by"] is None
 
     # get compile reports and make sure the environment variables are not logged
     reports = await client.get_reports(environment)
@@ -897,12 +1292,10 @@ async def test_server_recompile_param_fact_v2(server, client, environment):
 
     # add main.cf
     with open(os.path.join(project_dir, "main.cf"), "w", encoding="utf-8") as fd:
-        fd.write(
-            """
+        fd.write("""
 import std::testing
 std::testing::NullResource(name='test')
-"""
-        )
+""")
 
     logger.info("request a compile")
     result = await client.notify_change(environment)
@@ -982,37 +1375,6 @@ std::testing::NullResource(name='test')
     assert versions["count"] == 5
 
 
-async def run_compile_and_wait_until_compile_is_done(
-    compiler_service: CompilerService,
-    compiler_queue: queue.Queue["CompileRunnerMock"],
-    env_id: uuid.UUID,
-    fail: Optional[bool] = None,
-    fail_on_pull=False,
-) -> "CompileRunnerMock":
-    """
-    Unblock the first compile in the compiler queue and wait until the compile finishes.
-    """
-    # prevent race conditions where compile request is not yet in queue
-    await retry_limited(lambda: not compiler_queue.empty(), timeout=10)
-    run = compiler_queue.get(block=True)
-    if fail is not None:
-        run._make_compile_fail = fail
-    run._make_pull_fail = fail_on_pull
-
-    current_task = compiler_service._env_to_compile_task[env_id]
-    run.block = False
-
-    def _is_compile_finished() -> bool:
-        if env_id not in compiler_service._env_to_compile_task:
-            return True
-        if current_task is not compiler_service._env_to_compile_task[env_id]:
-            return True
-        return False
-
-    await retry_limited(_is_compile_finished, timeout=10)
-    return run
-
-
 async def test_compileservice_queue(mocked_compiler_service_block: queue.Queue, server, client, environment):
     """
     Test the inspection of the compile queue. The compile runner is mocked out so the "started" field does not have the
@@ -1031,7 +1393,12 @@ async def test_compileservice_queue(mocked_compiler_service_block: queue.Queue, 
     # request a compile
     remote_id1 = uuid.uuid4()
     await compilerslice.request_recompile(
-        env=env, force_update=False, do_export=False, remote_id=remote_id1, env_vars={"my_unique_var": "1"}
+        env=env,
+        force_update=False,
+        do_export=False,
+        remote_id=remote_id1,
+        env_vars={"my_unique_var": "1"},
+        links={"self": ["my-link"]},
     )
 
     # api should return one
@@ -1041,6 +1408,8 @@ async def test_compileservice_queue(mocked_compiler_service_block: queue.Queue, 
     result = await client.get_compile_queue(environment)
     assert len(result.result["queue"]) == 1
     assert result.result["queue"][0]["remote_id"] == str(remote_id1)
+    # Assert that links are present in the compile queue
+    assert result.result["queue"][0]["links"] == {"self": ["my-link"]}
     assert result.code == 200
     # None in the queue, all running
     await retry_limited(lambda: compilerslice._queue_count_cache == 0, 10)
@@ -1268,12 +1637,18 @@ async def test_compilerservice_halt(
 ) -> None:
     compilerslice: CompilerService = server.get_slice(SLICE_COMPILER)
 
+    # Wait until the compiler service is ready to process compiles.
+    # As long as the compiler service is not fully ready,
+    # is_compiling() will always return False.
+    await retry_limited(lambda: compilerslice.fully_ready, timeout=10)
+
     result = await client.get_compile_queue(environment)
     assert result.code == 200
     assert len(result.result["queue"]) == 0
     assert compilerslice._queue_count_cache == 0
 
-    await client.halt_environment(environment)
+    result = await client.halt_environment(environment)
+    assert result.code == 200
 
     env = await data.Environment.get_by_id(environment)
     assert env is not None
@@ -1287,7 +1662,8 @@ async def test_compilerservice_halt(
     result = await client.is_compiling(environment)
     assert result.code == 204
 
-    await client.resume_environment(environment)
+    result = await client.resume_environment(environment)
+    assert result.code == 200
     result = await client.is_compiling(environment)
     assert result.code == 200
 
@@ -1568,6 +1944,7 @@ async def test_git_uses_environment_variables(environment_factory: EnvironmentFa
     assert "trace: " in report.errstream
 
 
+@pytest.mark.parametrize("no_agent", [True])
 @pytest.mark.parametrize(
     "recompile_backoff,expected_log_message,expected_log_level",
     [
@@ -1742,6 +2119,12 @@ async def test_notification_on_failed_exporting_compile(
     compile_failed_notification = next((item for item in result.result["data"] if item["title"] == "Compilation failed"), None)
     assert compile_failed_notification
     assert str(compile_id) in compile_failed_notification["uri"]
+    assert compile_id == uuid.UUID(compile_failed_notification["compile_id"])
+
+    result = await client.get_notification(tid=env.id, notification_id=compile_failed_notification["id"])
+    assert result.code == 200
+    assert str(compile_id) in result.result["data"]["uri"]
+    assert compile_id == uuid.UUID(result.result["data"]["compile_id"])
 
 
 async def test_notification_on_failed_pull_during_compile(
@@ -1847,8 +2230,8 @@ async def test_uninstall_python_packages(
 
 
 async def test_compiler_service_export_with_specified_exporter_plugin(
-    environment_factory: EnvironmentFactory, modules_dir, server, client, tmpdir, caplog
-):
+    environment_factory: EnvironmentFactory, modules_v2_dir: str, server, client, tmpdir, caplog
+) -> None:
     """
     Check that compiler service accepts specific exporter plugin as argument for both exporting and non-exporting compiles
     """
@@ -1876,13 +2259,14 @@ def {exporter_name}(exporter: Exporter) -> None:
     print("{exporter_name} ran")
         """
 
-    module_template: str = os.path.join(modules_dir, "minimalv1module")
+    module_template: str = os.path.join(modules_v2_dir, "minimalv2module")
+    index = PipIndex(artifact_dir=str(tmpdir.join("index")))
 
-    environment_factory.add_v1_module(
-        used_module_name, plugin_code=make_plugin_code(used_exporter), template_dir=module_template
+    environment_factory.add_v2_module(
+        used_module_name, plugin_code=make_plugin_code(used_exporter), template_dir=module_template, index=index
     )
-    environment_factory.add_v1_module(
-        unused_module_name, plugin_code=make_plugin_code(unused_exporter), template_dir=module_template
+    environment_factory.add_v2_module(
+        unused_module_name, plugin_code=make_plugin_code(unused_exporter), template_dir=module_template, index=index
     )
 
     project_work_dir = os.path.join(tmpdir, "work")
@@ -2041,8 +2425,31 @@ class Mockreport:
         pass
 
 
+class DummyCompileRequest:
+    def __init__(self) -> None:
+        self.id = uuid.uuid4()
+
+
+class CapturingReport:
+    """Keeps the report streams in memory and counts the writes to them. The first failing_writes writes raise."""
+
+    def __init__(self, failing_writes: int = 0) -> None:
+        self.out: str = ""
+        self.err: str = ""
+        self.writes: int = 0
+        self.failing_writes = failing_writes
+
+    async def update_streams(self, out: str = "", err: str = "") -> None:
+        if self.failing_writes > 0:
+            self.failing_writes -= 1
+            raise Exception("Database write failed")
+        self.out += out
+        self.err += err
+        self.writes += 1
+
+
 async def test_venv_use_and_reuse(tmp_path, caplog):
-    caplog.at_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG)
 
     # Set up mock
     project = tmp_path / "project"
@@ -2067,7 +2474,7 @@ async def test_venv_upgrade_version_match(tmp_path, caplog):
     1. Make a venv in the old layout and upgrade it
     2. Test we can handle re-creation of the venv
     """
-    caplog.at_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG)
 
     # Set up mock
     project = tmp_path / "project"
@@ -2098,7 +2505,7 @@ async def test_venv_upgrade_version_match(tmp_path, caplog):
 async def test_venv_upgrade_version_mismatch(tmp_path, caplog):
     # Make fake venv of wrong version
 
-    caplog.at_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG)
 
     # Old setup
     project = tmp_path / "project2"
@@ -2117,3 +2524,409 @@ async def test_venv_upgrade_version_mismatch(tmp_path, caplog):
     await run.ensure_compiler_venv()
     log_contains(caplog, "inmanta.server.services.compilerservice", logging.INFO, "Discarding existing venv from")
     assert (project / ".env").exists()
+
+
+@pytest.mark.parametrize("stale_version", [True, False])
+async def test_venv_upgrade_managed_files(tmp_path, caplog, stale_version: bool):
+    """
+    An existing versioned compiler venv whose version marker is stale (created by a newer/older
+    inmanta) or missing (created by an inmanta predating the version marker) should have its
+    inmanta-managed files regenerated and its version marker bumped, without recreating the venv
+    from scratch.
+
+    :param stale_version: If True, simulate a venv with an outdated version marker. If False,
+        simulate a venv predating the version marker (marker file absent).
+    """
+    caplog.set_level(logging.DEBUG)
+
+    project = tmp_path / "project"
+    project.mkdir()
+    venv = project / ".env"
+    run = CompileRun(None, str(project))
+    run.stage = Mockreport()
+
+    # Create an up-to-date compiler venv
+    await run.ensure_compiler_venv()
+    assert venv.exists()
+
+    python_version = ".".join(platform.python_version_tuple()[0:2])
+    versioned_venv_dir_full = project / (".env-py" + python_version)
+    version_file = versioned_venv_dir_full / const.VENV_VERSION_FILE
+
+    # Sanity check: a freshly created venv is marked with the current version
+    assert version_file.read_text().strip() == str(PythonEnvironment.VENV_VERSION)
+
+    # Locate the inmanta-managed .pth file
+    pth_files = glob.glob(
+        str(versioned_venv_dir_full / "lib" / "python*" / "site-packages" / "inmanta-inherit-from-parent-venv.pth")
+    )
+    assert len(pth_files) == 1
+    pth_file = pth_files[0]
+
+    # Drop a sentinel file to later assert the venv was updated in place rather than recreated
+    sentinel = versioned_venv_dir_full / "sentinel"
+    sentinel.write_text("keep me")
+
+    # Simulate an out-of-date venv: overwrite the managed .pth file with stale content (as produced
+    # by an older inmanta) and either staledate or drop the version marker
+    stale_pth_content = "import site; site.addsitedir('/some/stale/path')"
+    with open(pth_file, "w") as fh:
+        fh.write(stale_pth_content)
+    if stale_version:
+        version_file.write_text("1")
+        assert version_file.read_text().strip() != str(PythonEnvironment.VENV_VERSION)
+    else:
+        version_file.unlink()
+        assert not version_file.exists()
+
+    caplog.clear()
+    await run.ensure_compiler_venv()
+
+    # The venv was upgraded in place, not recreated
+    assert sentinel.exists()
+    log_doesnt_contain(caplog, "inmanta.server.services.compilerservice", logging.INFO, "Creating new venv at")
+    log_contains(caplog, "inmanta.server.services.compilerservice", logging.INFO, "Found existing venv")
+
+    # The stale .pth file was overwritten with freshly generated content and the version marker is
+    # bumped back to the current version
+    assert os.path.exists(pth_file)
+    with open(pth_file) as fh:
+        new_pth_content = fh.read()
+    assert new_pth_content != stale_pth_content
+    assert "/some/stale/path" not in new_pth_content
+    assert version_file.read_text().strip() == str(PythonEnvironment.VENV_VERSION)
+
+
+@pytest.mark.slowtest
+@pytest.mark.parametrize("no_agent", [True])
+async def test_install_project_after_python_version_change(
+    environment_factory: EnvironmentFactory, server, client, tmpdir
+) -> None:
+    """
+    When the Python version of the Inmanta server changes, the compiler service creates a new compiler venv.
+    Verify that the project is installed in that new venv.
+    """
+    main_cf = """
+import std::testing
+
+std::testing::NullResource(name="test")
+    """
+    env = await environment_factory.create_environment(main_cf)
+
+    project_work_dir = os.path.join(tmpdir, "work")
+    ensure_directory_exist(project_work_dir)
+
+    python_version = ".".join(platform.python_version_tuple()[0:2])
+    venv_dir = os.path.join(project_work_dir, ".env")
+    versioned_venv_dir = os.path.join(project_work_dir, f".env-py{python_version}")
+    # The venv directory that would exist if the server ran on another Python version
+    venv_dir_other_python_version = os.path.join(project_work_dir, ".env-py1.0")
+
+    # First compile: clone the project and create the compiler venv for the current Python version.
+    _, stages = await compile_and_assert(env=env, client=client, project_work_dir=project_work_dir, export=False)
+    assert stages["Venv check"]["returncode"] == 0
+    assert stages["Installing modules"]["returncode"] == 0
+    assert stages["Recompiling configuration model"]["returncode"] == 0
+    assert os.readlink(venv_dir) == os.path.basename(versioned_venv_dir)
+
+    # Simulate a change in the Python version of the Inmanta server by renaming the compiler venv
+    # to the name it would have when the server would run on another Python version.
+    os.rename(versioned_venv_dir, venv_dir_other_python_version)
+    os.unlink(venv_dir)
+    os.symlink(os.path.basename(venv_dir_other_python_version), venv_dir)
+
+    # Second compile: a new compiler venv is created for the current Python version.
+    _, stages = await compile_and_assert(env=env, client=client, project_work_dir=project_work_dir, export=False)
+    assert stages["Venv check"]["returncode"] == 0
+    assert f"Creating new venv at {versioned_venv_dir}" in stages["Venv check"]["outstream"]
+    assert os.readlink(venv_dir) == os.path.basename(versioned_venv_dir)
+    assert "Installing modules" in stages, "The project was not installed in the newly created compiler venv"
+    assert stages["Installing modules"]["returncode"] == 0
+    assert stages["Recompiling configuration model"]["returncode"] == 0
+
+
+@pytest.mark.parametrize("use_post_endpoint", [True, False])
+@pytest.mark.parametrize("no_agent", [True])
+async def test_reinstall_project_and_venv(
+    environment_factory: EnvironmentFactory, server, client, tmpdir, use_post_endpoint: bool
+):
+    """
+    Test the feature that allows a reinstall of the Inmanta project and its compiler venv.
+    """
+    env = await environment_factory.create_environment(main="")
+
+    state_dir = config.state_dir.get()
+    project_dir = os.path.join(state_dir, "server", str(env.id), "compiler")
+    python_version = ".".join(platform.python_version_tuple()[0:2])
+    venv_dir = os.path.join(project_dir, ".env")
+    versioned_venv_dir = os.path.join(project_dir, f".env-py{python_version}")
+    project_marker_file = os.path.join(project_dir, ".p")
+    venv_marker_file = os.path.join(versioned_venv_dir, ".v")
+
+    async def does_removing_project_log_msg_exist() -> bool:
+        """
+        Returns True iff the compile log for the latest compile contains the log message that indicates that
+        a clean checkout was done for the project and that the compiler venv was created.
+        """
+        expected_log_message = f"Removing project and venv directory for environment {env.id} at {project_dir}"
+        result = await client.get_compile_reports(tid=env.id, limit=1, sort="requested.desc")
+        compile_report = await anext(result.all())
+        compile_id = compile_report.id
+
+        compile_details: model.CompileDetails = await client.compile_details(tid=env.id, id=compile_id).value()
+        if compile_details.reports is None:
+            raise Exception("No run reports found")
+        compile_stage_to_stdout = {r.name: r.outstream for r in compile_details.reports}
+        return expected_log_message in compile_stage_to_stdout["Init"]
+
+    def write_marker_file(path: str) -> None:
+        with open(path, "w"):
+            pass
+        assert os.path.exists(path)
+
+    async def request_compile(reinstall: bool) -> Result:
+        if use_post_endpoint:
+            return await client.notify_change(id=env.id, update=False, reinstall=reinstall)
+        else:
+            return await client.notify_change_get(id=env.id, update=False, reinstall=reinstall)
+
+    # Perform a compile to create the project dir and venv dirs
+    result: Result = await request_compile(reinstall=False)
+    assert result.code == 200
+    await wait_for_version(client, env.id, cnt=1)
+    assert not os.path.exists(project_marker_file)
+    assert not os.path.exists(venv_marker_file)
+    assert os.readlink(venv_dir) == os.path.basename(versioned_venv_dir)
+    assert not await does_removing_project_log_msg_exist()
+
+    # Write a marker file to the project and the venv directory
+    # so that we can detect whether the directory was removed.
+    write_marker_file(project_marker_file)
+    write_marker_file(venv_marker_file)
+
+    # Perform another compile but don't do a reinstall.
+    result: Result = await request_compile(reinstall=False)
+    assert result.code == 200
+    await wait_for_version(client, env.id, cnt=2)
+    assert os.path.exists(project_marker_file)
+    assert os.path.exists(venv_marker_file)
+    assert os.readlink(venv_dir) == os.path.basename(versioned_venv_dir)
+    assert not await does_removing_project_log_msg_exist()
+
+    # A compile that reinstalls the project and the venv.
+    result: Result = await request_compile(reinstall=True)
+    assert result.code == 200
+    await wait_for_version(client, env.id, cnt=3)
+    assert not os.path.exists(project_marker_file)
+    assert not os.path.exists(venv_marker_file)
+    assert os.path.exists(venv_dir)
+    assert os.path.exists(versioned_venv_dir)
+    assert os.readlink(venv_dir) == os.path.basename(versioned_venv_dir)
+    assert await does_removing_project_log_msg_exist()
+
+
+@pytest.mark.parametrize("drain_method,stream_kwarg", [("drain_out", "out"), ("drain_err", "err")])
+async def test_drain_multibyte_utf8_at_chunk_boundary(tmp_path, drain_method: str, stream_kwarg: str):
+    """
+    Verify that drain_out and drain_err correctly handle multi-byte UTF-8
+    characters that are split across read buffer boundaries (8192 bytes).
+    """
+    # We perform the import here, because compilerservice is the name of a fixture in this file.
+    from inmanta.server.services import compilerservice
+
+    project = tmp_path / "project"
+    project.mkdir()
+    run = CompileRun(DummyCompileRequest(), str(project))
+    report = CapturingReport()
+    run.stage = report
+    run.tail_stdout = ""
+
+    # U+2026 HORIZONTAL ELLIPSIS = 3 bytes: 0xe2 0x80 0xa6
+    # Place it so it straddles the 8192-byte boundary
+    prefix = "a" * (compilerservice.BUFFER_SIZE - 1)  # 8191 ASCII bytes, then the 3-byte char starts at position 8191
+    suffix = " done"
+    payload = prefix + "\u2026" + suffix
+    encoded = payload.encode("utf-8")
+    # The first 8192 bytes end in the middle of the ellipsis character
+    assert encoded[compilerservice.BUFFER_SIZE - 1] == 0xE2
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(encoded)
+    reader.feed_eof()
+
+    await getattr(run, drain_method)(reader)
+
+    assert getattr(report, stream_kwarg) == payload
+    assert "\u2026" in getattr(report, stream_kwarg)
+    # Every write rewrites the whole stored stream, so the two reads from the pipe are written at once
+    assert report.writes == 1
+
+
+async def test_recompile_when_local_checkout_is_stale(mocked_compiler_service_block: queue.Queue, server, environment) -> None:
+    """
+    A server whose local project checkout was not produced by the environment's latest compile (e.g. after a failover
+    to another server or a wiped state directory) requests an update and recompile at startup to converge.
+    """
+    env = await data.Environment.get_by_id(uuid.UUID(environment))
+    await env.update_fields(repo_url="https://example.com/test/repo.git")
+    compilerslice: CompilerService = server.get_slice(SLICE_COMPILER)
+    project_dir = compilerslice._get_project_dir(env.id)
+    marker_path = os.path.join(project_dir, INMANTA_LAST_COMPILE_MARKER)
+    # the mocked compile runner does not set up the project directory itself
+    os.makedirs(project_dir)
+
+    # this environment never compiled: there is no local state to verify
+    await compilerslice._recompile_environments_with_stale_local_state()
+    assert await data.Compile.get_next_run(env.id) is None
+
+    # a compile records on disk that it ran against the local project directory, so nothing to converge
+    first_id, _ = await compilerslice.request_recompile(env=env, force_update=False, do_export=False, remote_id=uuid.uuid4())
+    await run_compile_and_wait_until_compile_is_done(compilerslice, mocked_compiler_service_block, env.id, fail=False)
+    with open(marker_path) as fh:
+        assert fh.read() == str(first_id)
+    await compilerslice._recompile_environments_with_stale_local_state()
+    assert await data.Compile.get_next_run(env.id) is None
+
+    # identical requests queued together are merged: only one compile runs and writes the marker. The disk state
+    # produced by that compile is up to date for the merged request as well. The two identical requests are queued
+    # behind a compile with a different merge key, so that they merge when the first of them starts.
+    await compilerslice.request_recompile(env=env, force_update=False, do_export=False, remote_id=uuid.uuid4())
+    merged_into_id, _ = await compilerslice.request_recompile(
+        env=env, force_update=False, do_export=True, remote_id=uuid.uuid4()
+    )
+    merged_id, _ = await compilerslice.request_recompile(env=env, force_update=False, do_export=True, remote_id=uuid.uuid4())
+    await run_compile_and_wait_until_compile_is_done(compilerslice, mocked_compiler_service_block, env.id, fail=False)
+    await run_compile_and_wait_until_compile_is_done(compilerslice, mocked_compiler_service_block, env.id, fail=False)
+    merged_compile = await data.Compile.get_by_id(merged_id)
+    assert merged_compile.substitute_compile_id == merged_into_id
+    with open(marker_path) as fh:
+        assert fh.read() == str(merged_into_id)
+    await compilerslice._recompile_environments_with_stale_local_state()
+    assert await data.Compile.get_next_run(env.id) is None
+
+    # simulate a failover to a standby that holds an older version of the project: its marker points to an
+    # older compile than the latest one in the database, which ran on the server that is now gone
+    with open(marker_path, "w") as fh:
+        fh.write(str(first_id))
+    await compilerslice._recompile_environments_with_stale_local_state()
+    requested = await data.Compile.get_next_run(env.id)
+    assert requested is not None
+    assert requested.force_update
+    assert requested.metadata["type"] == "recovery"
+    await run_compile_and_wait_until_compile_is_done(compilerslice, mocked_compiler_service_block, env.id, fail=False)
+    with open(marker_path) as fh:
+        assert fh.read() == str(requested.id)
+    await compilerslice._recompile_environments_with_stale_local_state()
+    assert await data.Compile.get_next_run(env.id) is None
+
+    # without a repository the server cannot restore the local checkout by itself: the environment is
+    # skipped even though its state directory is wiped (simulating a failover to a never-active standby)
+    await env.update_fields(repo_url="")
+    shutil.rmtree(project_dir)
+    os.makedirs(project_dir)
+    await compilerslice._recompile_environments_with_stale_local_state()
+    assert await data.Compile.get_next_run(env.id) is None
+
+    # with the repository restored, the stale checkout is detected and an update and recompile is requested
+    await env.update_fields(repo_url="https://example.com/test/repo.git")
+    await compilerslice._recompile_environments_with_stale_local_state()
+    requested = await data.Compile.get_next_run(env.id)
+    assert requested is not None
+    assert requested.force_update
+    assert requested.do_export
+    assert requested.metadata["type"] == "recovery"
+
+    # running the requested compile records it in the marker, after which the check converges to a no-op
+    await run_compile_and_wait_until_compile_is_done(compilerslice, mocked_compiler_service_block, env.id, fail=False)
+    with open(marker_path) as fh:
+        assert fh.read() == str(requested.id)
+    await compilerslice._recompile_environments_with_stale_local_state()
+    assert await data.Compile.get_next_run(env.id) is None
+
+    # the marker records the last compile attempt, whether it succeeded or not: the local state was produced by
+    # that attempt either way. Otherwise a compile that fails for reasons unrelated to the local state (a model
+    # error, missing git credentials, ...) would be retried at every server restart, forever.
+    failed_id, _ = await compilerslice.request_recompile(env=env, force_update=False, do_export=False, remote_id=uuid.uuid4())
+    await run_compile_and_wait_until_compile_is_done(compilerslice, mocked_compiler_service_block, env.id, fail=True)
+    failed_compile = await data.Compile.get_by_id(failed_id)
+    assert failed_compile.success is False
+    with open(marker_path) as fh:
+        assert fh.read() == str(failed_id)
+    await compilerslice._recompile_environments_with_stale_local_state()
+    assert await data.Compile.get_next_run(env.id) is None
+
+
+async def test_stale_local_state_halted_environment(mocked_compiler_service_block: queue.Queue, server, environment) -> None:
+    """
+    A halted environment is not verified at startup: the requested compile could not run anyway and would only
+    accumulate queued compiles across restarts. It is verified when the environment is resumed.
+    """
+    env = await data.Environment.get_by_id(uuid.UUID(environment))
+    await env.update_fields(repo_url="https://example.com/test/repo.git")
+    compilerslice: CompilerService = server.get_slice(SLICE_COMPILER)
+    project_dir = compilerslice._get_project_dir(env.id)
+    # the mocked compile runner does not set up the project directory itself
+    os.makedirs(project_dir)
+
+    # a compile ran normally, then the environment was halted
+    await compilerslice.request_recompile(env=env, force_update=False, do_export=False, remote_id=uuid.uuid4())
+    await run_compile_and_wait_until_compile_is_done(compilerslice, mocked_compiler_service_block, env.id, fail=False)
+    await env.update_fields(halted=True)
+
+    # simulate a failover: the latest compile in the database ran against the disk of another server, this state
+    # directory is empty
+    shutil.rmtree(project_dir)
+    os.makedirs(project_dir)
+
+    # halted: nothing is requested at startup
+    await compilerslice._recompile_environments_with_stale_local_state()
+    assert await data.Compile.get_next_run(env.id) is None
+
+    # resuming the environment verifies the local state and requests the recompile
+    await env.update_fields(halted=False)
+    await compilerslice.resume_environment(env.id)
+    requested = await data.Compile.get_next_run(env.id)
+    assert requested is not None
+    assert requested.force_update
+    assert requested.metadata["type"] == "recovery"
+
+    # running the requested compile records it in the marker and the check converges to a no-op
+    await run_compile_and_wait_until_compile_is_done(compilerslice, mocked_compiler_service_block, env.id, fail=False)
+    with open(os.path.join(project_dir, INMANTA_LAST_COMPILE_MARKER)) as fh:
+        assert fh.read() == str(requested.id)
+    await compilerslice._recompile_environments_with_stale_local_state()
+    assert await data.Compile.get_next_run(env.id) is None
+
+
+async def test_drain_flushes_report_streams_while_compiler_is_quiet(tmp_path, monkeypatch) -> None:
+    """
+    The buffered compiler output is written to the report while the compiler produces no new output,
+    and a failed write is retried.
+    """
+    # We perform the import here, because compilerservice is the name of a fixture in this file.
+    from inmanta.server.services import compilerservice
+
+    # Flush often so the test does not have to wait a full second
+    monkeypatch.setattr(compilerservice, "STREAM_FLUSH_INTERVAL", 0.2)
+
+    project = tmp_path / "project"
+    project.mkdir()
+    run = CompileRun(DummyCompileRequest(), str(project))
+    # The first periodic flush fails, the next one retries it
+    report = CapturingReport(failing_writes=1)
+    run.stage = report
+
+    # A compiler that prints a line and then goes quiet for a second
+    script = "import time\nprint('started', flush=True)\ntime.sleep(1)\nprint('done', flush=True)\n"
+    sub_process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    drain = asyncio.create_task(run.drain(sub_process))
+
+    # The compiler is still asleep and the stage has not ended, so only the periodic flush can have written this
+    await asyncio.sleep(0.6)
+    assert report.out == "started\n"
+
+    # The output after the quiet period is written when the stage ends
+    assert await drain == 0
+    assert report.out == "started\ndone\n"

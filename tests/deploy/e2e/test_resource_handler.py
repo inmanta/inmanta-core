@@ -20,20 +20,20 @@ import base64
 import logging
 import typing
 from typing import TypeVar
+from unittest.mock import Mock
 
 import pytest
 
 from inmanta import const
 from inmanta.agent.handler import ResourceHandler
 from inmanta.data import model
-from inmanta.protocol import SessionClient, VersionMatch, common
-from inmanta.util import get_compiler_version
+from inmanta.protocol import Client, VersionMatch, common
 from utils import _deploy_resources, log_contains, make_random_file, retry_limited, wait_until_deployment_finishes
 
 T = TypeVar("T")
 
 
-class MockSessionClient(SessionClient):
+class MockSessionClient(Client):
     def __init__(self, return_code, content):
         self._version_match = VersionMatch.highest
         self.return_code = return_code
@@ -43,7 +43,7 @@ class MockSessionClient(SessionClient):
         content = b""
         if self.return_code != 404:
             content = base64.b64encode(self.content)
-        return common.Result(self.return_code, result={"content": content})
+        return common.Result(self.return_code, result={"content": content}, client=Mock(), method_properties=Mock())
 
 
 class MockGetFileResourceHandler(ResourceHandler):
@@ -55,7 +55,7 @@ class MockGetFileResourceHandler(ResourceHandler):
 
 
 def test_get_file_corrupted():
-    (hash, content, body) = make_random_file()
+    hash, content, body = make_random_file()
     client = MockSessionClient(200, b"corrupted_file")
     resource_handler = MockGetFileResourceHandler(client)
 
@@ -64,7 +64,7 @@ def test_get_file_corrupted():
 
 
 def test_get_file_success():
-    (hash, content, body) = make_random_file()
+    hash, content, body = make_random_file()
     client = MockSessionClient(200, content)
     resource_handler = MockGetFileResourceHandler(client)
 
@@ -182,7 +182,7 @@ async def test_format_token_in_logline(server, agent, client, environment, resou
         resources=[resource],
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
 
     assert result.code == 200

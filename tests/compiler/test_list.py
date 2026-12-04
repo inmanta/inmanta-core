@@ -17,6 +17,7 @@ Contact: code@inmanta.com
 """
 
 import textwrap
+from collections import Counter
 
 import pytest
 
@@ -45,7 +46,7 @@ d = Jos(bar = [], floom=["test","test2"])
 """,
         autostd=True,
     )
-    (_, root) = compiler.do_compile()
+    _, root = compiler.do_compile()
 
     def check_jos(jos, bar, ips=["aaa@aaa.com"], floom=[], floomx=["a", "b"], box="a"):
         jos = jos.get_value()
@@ -64,43 +65,37 @@ d = Jos(bar = [], floom=["test","test2"])
 
 
 def test_list_attribute_type_violation_1(snippetcompiler):
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 entity Jos:
   bool[] bar = true
 end
 implement Jos using std::none
 c = Jos()
-"""
-    )
+""")
     with pytest.raises(RuntimeException):
         compiler.do_compile()
 
 
 def test_list_attribute_type_violation_2(snippetcompiler):
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 entity Jos:
   bool[] bar = ["x"]
 end
 implement Jos using std::none
 c = Jos()
-"""
-    )
+""")
     with pytest.raises(RuntimeException):
         compiler.do_compile()
 
 
 def test_list_attribute_type_violation_3(snippetcompiler):
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 entity Jos:
   bool[] bar
 end
 implement Jos using std::none
 c = Jos(bar = ["X"])
-"""
-    )
+""")
     with pytest.raises(RuntimeException):
         compiler.do_compile()
 
@@ -122,17 +117,16 @@ Test1.tests [0:] -- Test2.tests [0:]
 t1 = Test1(tests=[])
 std::print(t1.tests)
 """,
-        ministd=True,
+        autostd=True,
     )
-    (_, root) = compiler.do_compile()
+    _, root = compiler.do_compile()
     scope = root.get_child("__config__").scope
 
     assert scope.lookup("t1").get_value().get_attribute("tests").get_value() == []
 
 
 def test_608_list_to_list(snippetcompiler):
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 implementation none for std::Entity:
 end
 
@@ -165,14 +159,12 @@ c1 = C(name="c1")
 
 b1.a = a1
 b1.a = c1.a
-"""
-    )
-    (_, scopes) = compiler.do_compile()
+""")
+    _, scopes = compiler.do_compile()
 
 
 def test_608_list_to_single(snippetcompiler):
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 implementation none for std::Entity:
 end
 
@@ -204,15 +196,13 @@ b1 = B(name="b1")
 c1 = C(name="c1")
 
 b1.a = c1.a
-"""
-    )
+""")
     with pytest.raises(AttributeException):
-        (_, scopes) = compiler.do_compile()
+        _, scopes = compiler.do_compile()
 
 
 def test_608_opt_to_list(snippetcompiler):
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 implementation none for std::Entity:
 end
 
@@ -245,16 +235,14 @@ c1 = C(name="c1")
 
 b1.a = a1
 b1.a = c1.a
-"""
-    )
+""")
     with pytest.raises(AttributeException) as exc_info:
-        (_, scopes) = compiler.do_compile()
+        _, scopes = compiler.do_compile()
     assert any(isinstance(cause, OptionalValueException) for cause in exc_info.value.get_causes())
 
 
 def test_608_opt_to_single(snippetcompiler):
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 implementation none for std::Entity:
 end
 
@@ -286,16 +274,14 @@ c1 = C(name="c1")
 
 b1.a = a1
 b1.a = c1.a
-"""
-    )
+""")
     with pytest.raises(AttributeException) as exc_info:
-        (_, scopes) = compiler.do_compile()
+        _, scopes = compiler.do_compile()
     assert any(isinstance(cause, OptionalValueException) for cause in exc_info.value.get_causes())
 
 
 def test_608_opt_to_single_2(snippetcompiler):
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 implementation none for std::Entity:
 end
 
@@ -329,14 +315,12 @@ b1.a = a1
 b1.a = c1.a
 
 c1.a = a1
-"""
-    )
-    (_, scopes) = compiler.do_compile()
+""")
+    _, scopes = compiler.do_compile()
 
 
 def test_633_default_on_list(snippetcompiler):
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 entity Foo:
    list first=[]
    list second=["a", "b"]
@@ -349,9 +333,8 @@ end
 implement Foo using none
 
 foo = Foo()
-"""
-    )
-    (_, scopes) = compiler.do_compile()
+""")
+    _, scopes = compiler.do_compile()
 
     root = scopes.get_child("__config__")
     foo = root.lookup("foo").get_value()
@@ -367,8 +350,7 @@ foo = Foo()
 
 
 def test_673_in_list(snippetcompiler):
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 entity Test:
     string[] attributes
 end
@@ -380,14 +362,12 @@ end
 implement Test using test when "foo" in self.attributes
 
 Test(attributes=["blah", "foo"])
-"""
-    )
+""")
     compiler.do_compile()
 
 
 def test_552_string_rendering_for_lists(snippetcompiler):
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 entity Network:
     string[] tags=[]
 end
@@ -399,10 +379,9 @@ a="Net has tags {{ net1.tags }}"
 
 implementation none for std::Entity:
 end
-"""
-    )
+""")
 
-    (_, scopes) = compiler.do_compile()
+    _, scopes = compiler.do_compile()
 
     root = scopes.get_child("__config__")
     a = root.lookup("a").get_value()
@@ -411,8 +390,7 @@ end
 
 
 def test_emptylists(snippetcompiler):
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
     implement std::Entity using none
 
     implementation none for std::Entity:
@@ -424,8 +402,7 @@ def test_emptylists(snippetcompiler):
 
     a.provides = b.provides
     b.provides = c.provides
-    """
-    )
+    """)
     compiler.do_compile()
 
 
@@ -517,7 +494,7 @@ deployment2 = Deployment(
         autostd=True,
     )
 
-    (_, scopes) = compiler.do_compile()
+    _, scopes = compiler.do_compile()
 
 
 def test_1435_instance_in_list(snippetcompiler):
@@ -555,9 +532,7 @@ def test_relation_list_duplicate_assignment(snippetcompiler):
 
     This test was included because naive implementations of ResultVariable listener tracking would break this.
     """
-    snippetcompiler.setup_for_snippet(
-        textwrap.dedent(
-            """
+    snippetcompiler.setup_for_snippet(textwrap.dedent("""
             entity A: end
             A.others [0:] -- A
             implement A using none
@@ -569,26 +544,22 @@ def test_relation_list_duplicate_assignment(snippetcompiler):
 
             implementation none for std::Entity:
             end
-            """.strip(
-                "\n"
-            )
-        )
-    )
+            """.strip("\n")))
     compiler.do_compile()
 
 
 def test_error_list_validation(snippetcompiler):
     snippetcompiler.setup_for_snippet(
         """
-        std::print(std::count("hello"))
+        std::print(std::select("hello", "world"))
         """,
         autostd=True,
     )
     with pytest.raises(
         RuntimeException,
-        match="Value 'hello' for argument item_list of plugin std::count has incompatible type. Expected type: list",
+        match="Value 'hello' for argument objects of plugin std::select has incompatible type. Expected type: list",
     ):
-        (_, scopes) = compiler.do_compile()
+        _, scopes = compiler.do_compile()
 
 
 def test_error_dict_validation(snippetcompiler):
@@ -602,7 +573,7 @@ def test_error_dict_validation(snippetcompiler):
         RuntimeException,
         match="Value 'hello1' for argument dct of plugin std::dict_get has incompatible type. Expected type: dict",
     ):
-        (_, scopes) = compiler.do_compile()
+        _, scopes = compiler.do_compile()
 
 
 def test_list_duplicates(snippetcompiler):
@@ -620,8 +591,7 @@ def test_list_duplicates(snippetcompiler):
 
 def test_nested_list_on_as_constant(snippetcompiler):
     """Constant lists are flattened in typedefs"""
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
         typedef thestring as string matching self in [["a","b"],"c", ["d"]]
 
         entity It:
@@ -634,15 +604,13 @@ def test_nested_list_on_as_constant(snippetcompiler):
 
         implementation none for std::Entity:
         end
-        """
-    )
+        """)
     compiler.do_compile()
 
 
 def test_nested_list_on_execute_direct(snippetcompiler):
     """Conditional lists are flattened in typedefs"""
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
         typedef thestring as string matching self in [1==1?["a","b"]:[],"c", ["d"]]
 
         entity It:
@@ -654,6 +622,68 @@ def test_nested_list_on_execute_direct(snippetcompiler):
         implement It using none
         implementation none for std::Entity:
         end
-        """
-    )
+        """)
     compiler.do_compile()
+
+
+def test_5720_duplicate_trimming(snippetcompiler, capsys):
+    """
+    Verify that non-relation lists do not perform duplicate trimming at construction or in the for loop.
+    All 8 cases below iterate over a 2-element list and should each print twice.
+    """
+    snippetcompiler.setup_for_snippet(
+        textwrap.dedent(
+            """\
+            one = 1
+            entity Number: int n end implement Number using std::none
+
+            # 1: non-gradual, non-literal list with interned int value
+            l = [42*one, 42*one]
+            for n in l: std::print(n) end
+
+            # 2: non-gradual, non-literal list with larger int value
+            ll = [420*one, 420*one]
+            for n in ll: std::print(n) end
+
+            # 3: gradual, non-literal list with larger int value
+            for n in [421*one, 421*one]: std::print(n) end
+
+            # 4: literal list, optimized in parser
+            for n in [422, 422]: std::print(n) end
+
+            # 5: non-gradual, instances with interned values
+            nums = [Number(n=43), Number(n=43)]
+            for n in nums: std::print(n.n) end
+
+            # 6: gradual, instances with larger values
+            for n in [Number(n=443), Number(n=443)]: std::print(n.n) end
+
+            # 7: gradual, same exact instance twice
+            num = [Number(n=444)]
+            for n in [num, num]: std::print(n.n) end
+
+            # 7: non-gradual, same exact instance twice
+            num2 = Number(n=445)
+            nums2 = [num2, num2]
+            for n in nums2: std::print(n.n) end
+            """,
+        ),
+        autostd=True,
+    )
+    capsys.readouterr()
+    compiler.do_compile()
+    out, _ = capsys.readouterr()
+    # The for loops are independent so execution order is not guaranteed.
+    # Check that each value is printed exactly twice (i.e. no duplicate trimming occurred).
+    assert Counter(out.split()) == Counter(
+        {
+            "42": 2,  # case 1
+            "420": 2,  # case 2
+            "421": 2,  # case 3
+            "422": 2,  # case 4
+            "43": 2,  # case 5
+            "443": 2,  # case 6
+            "444": 2,  # case 7
+            "445": 2,  # case 8
+        }
+    )

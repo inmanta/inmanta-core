@@ -16,10 +16,11 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import typing
 from typing import TYPE_CHECKING, Optional, Tuple
 
+import inmanta.ast.type as inmanta_type
 from inmanta.ast import CompilerException, Locatable, Location, RuntimeException, TypingException
-from inmanta.ast.type import NullableType, TypedList
 from inmanta.execute import runtime
 from inmanta.execute.util import Unknown
 from inmanta.stable_api import stable_api
@@ -38,6 +39,8 @@ class Attribute(Locatable):
     :param entity: The entity this attribute belongs to
     """
 
+    SUPPORTS_REFERENCES: typing.ClassVar[bool] = True
+
     def __init__(
         self, entity: "Entity", value_type: "Type", name: str, location: Location, multi: bool = False, nullable: bool = False
     ) -> None:
@@ -49,22 +52,50 @@ class Attribute(Locatable):
         self.__multi = multi
         self.__nullable = nullable
 
-        self.__type: Type = value_type
-        if multi:
-            self.__type = TypedList(self.__type)
-        if nullable:
-            self.__type = NullableType(self.__type)
+        self.__type: Type = self._wrap_type(value_type, multi=multi, nullable=nullable, with_references=False)
+        self.__type_internal: Type = self._wrap_type(
+            value_type, multi=multi, nullable=nullable, with_references=self.SUPPORTS_REFERENCES
+        )
 
         self.comment = None  # type: Optional[str]
         self.end: Optional[RelationAttribute] = None
 
+    @classmethod
+    def _wrap_type(cls, base_type: "Type", *, multi: bool, nullable: bool, with_references: bool) -> "Type":
+        """
+        Wraps the given base type with `[]`, `?` and `| Reference[...]` where appropriate, depending on the parameters.
+        Does not take cls.SUPPORTS_REFERENCES into account, i.e. expects caller to do so.
+        """
+        result: Type = base_type
+        if multi:
+            if with_references:
+                # allow references for list elements
+                result = inmanta_type.OrReferenceType(result)
+            result = inmanta_type.TypedList(result)
+        if nullable:
+            result = inmanta_type.NullableType(result)
+        if with_references:
+            # allow references for the value itself
+            result = inmanta_type.OrReferenceType(result)
+        return result
+
     def get_type(self) -> "Type":
         """
-        Get the type of this attribute.
+        Get the declared type of this attribute.
         """
         return self.__type
 
     type: "Type" = property(get_type)
+
+    @property
+    def type_internal(self) -> "Type":
+        """
+        Get the actual type used by the compiler for type checking, i.e. including reference types, if they are supported.
+
+        The externally visible type will never include references
+        The internal type may accommodate references
+        """
+        return self.__type_internal
 
     def get_name(self) -> str:
         """
@@ -99,11 +130,11 @@ class Attribute(Locatable):
         """
         if isinstance(value, Unknown):
             return
-        self.type.validate(value)
+        self.type_internal.validate(value)
 
     def get_new_result_variable(self, instance: "Instance", queue: "runtime.QueueScheduler") -> "runtime.ResultVariable":
         out: runtime.ResultVariable[object] = runtime.ResultVariable()
-        out.set_type(self.type)
+        out.set_type(self.type_internal)
         return out
 
     def is_optional(self) -> bool:
@@ -137,6 +168,8 @@ class RelationAttribute(Attribute):
     An attribute that is a relation
     """
 
+    SUPPORTS_REFERENCES = False
+
     def __init__(self, entity: "Entity", value_type: "Type", name: str, location: Location) -> None:
         """
         :ivar freeze_dependents: Contains the set of RelationAttributes that can only be frozen
@@ -150,6 +183,7 @@ class RelationAttribute(Attribute):
         self.source_annotations = []
         self.target_annotations = []
         self.freeze_dependents: set[RelationAttribute] = set()
+        self.has_freeze_dependents: bool = False
 
     def __str__(self) -> str:
         return f"{self.get_entity().get_full_name()}.{self.name}"
@@ -172,7 +206,7 @@ class RelationAttribute(Attribute):
             out = runtime.OptionVariable(self, instance, queue)
         else:
             out = runtime.ListVariable(self, instance, queue)
-        out.set_type(self.type)
+        out.set_type(self.type_internal)
         return out
 
     def is_optional(self) -> bool:
@@ -201,10 +235,11 @@ class RelationAttribute(Attribute):
         be frozen before `successor`.
         """
         self.freeze_dependents.add(successor)
+        self.has_freeze_dependents = True
 
     def has_relation_precedence_rules(self) -> bool:
         """
         Return true iff a relation precedence rule exists that defines that this Attribute should
         be frozen before another Attribute.
         """
-        return bool(self.freeze_dependents)
+        return self.has_freeze_dependents

@@ -16,13 +16,14 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
-import asyncio
 import collections.abc
 import dataclasses
+import functools
 import inspect
 import logging
 import numbers
 import os
+import shlex
 import subprocess
 import typing
 import warnings
@@ -34,7 +35,6 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Self, Type, 
 
 import typing_inspect
 
-import inmanta.ast.entity
 import inmanta.ast.type as inmanta_type
 from inmanta import const, protocol, util
 from inmanta.ast import InvalidTypeAnnotation, LocatableString, Location, MultiUnsetException, Namespace
@@ -45,14 +45,19 @@ from inmanta.ast import (
     RuntimeException,
     TypeNotFoundException,
     TypingException,
+    UnexpectedReference,
     UnsetException,
     WithComment,
 )
 from inmanta.ast.type import NamedType
+from inmanta.ast.type import Null as Null  # Moved, part of stable api
+from inmanta.ast.type import ReferenceType
 from inmanta.config import Config
-from inmanta.execute.proxy import DynamicProxy, DynamicUnwrapContext, get_inmanta_type_for_dataclass
+from inmanta.execute import proxy
+from inmanta.execute.proxy import DynamicProxy
 from inmanta.execute.runtime import QueueScheduler, Resolver, ResultVariable
 from inmanta.execute.util import NoneValue, Unknown
+from inmanta.references import Reference
 from inmanta.stable_api import stable_api
 from inmanta.warnings import InmantaWarning
 
@@ -80,7 +85,7 @@ class Context:
     """
 
     __client: Optional["protocol.Client"] = None
-    __sync_client = None
+    __sync_client: Optional["protocol.SyncClient"] = None
 
     @classmethod
     def __get_client(cls) -> "protocol.Client":
@@ -154,9 +159,8 @@ class Context:
         :return: The result of the async call.
         :raises ConnectionRefusedError: When the function timeouts this exception is raised.
         """
-        with_timeout: abc.Awaitable[T] = asyncio.wait_for(function(), timeout)
         try:
-            return util.ensure_event_loop().run_until_complete(with_timeout)
+            return util.wait_sync(function(), timeout=timeout)
         except TimeoutError:
             raise ConnectionRefusedError()
 
@@ -208,46 +212,11 @@ class PluginMeta(type):
             cls.__functions = {}
 
 
-class Null(inmanta_type.Type):
-    """
-    This custom type is used for the validation of plugins which only
-    accept null as an argument or return value.
-    """
-
-    def validate(self, value: Optional[object]) -> bool:
-        if isinstance(value, NoneValue):
-            return True
-
-        raise RuntimeException(None, f"Invalid value '{value}', expected {self.type_string()}")
-
-    def type_string(self) -> str:
-        return "null"
-
-    def type_string_internal(self) -> str:
-        return self.type_string()
-
-    def as_python_type_string(self) -> "str | None":
-        return "None"
-
-    def corresponds_to(self, type: inmanta_type.Type) -> bool:
-        return isinstance(type, (Null, inmanta_type.Any))
-
-    def has_custom_to_python(self) -> bool:
-        return False
-
-    def __eq__(self, other: object) -> bool:
-        return type(self) == type(other)  # noqa: E721
-
-    def get_location(self) -> Optional[Location]:
-        return None
-
-
 class UnConvertibleEntity(inmanta_type.Type):
     """
     Entity that does not convert to a dataclass.
     """
 
-    # TODO: cache
     def __init__(self, base_entity: "Entity") -> None:
         super().__init__()
         self.base_entity = base_entity
@@ -282,8 +251,8 @@ class UnConvertibleEntity(inmanta_type.Type):
     def has_custom_to_python(self) -> bool:
         return False
 
-    def to_python(self, instance: object) -> "object":
-        return self.base_entity.to_python(instance)
+    def to_python(self, instance: object, *, path: str) -> object:
+        return self.base_entity.to_python(instance, path=path)
 
     def get_location(self) -> Optional[Location]:
         return self.base_entity.get_location()
@@ -310,6 +279,8 @@ python_to_model = {
     typing.Sequence: inmanta_type.List(),
     Sequence: inmanta_type.List(),
     object: inmanta_type.Any(),
+    # unannotated Reference -> Reference[object]
+    Reference: ReferenceType(inmanta_type.Any()),
 }
 
 
@@ -342,8 +313,65 @@ class ModelType:
 
 
 def parse_dsl_type(dsl_type: str, location: Range, resolver: Namespace) -> inmanta_type.Type:
+    if dsl_type in PLUGIN_TYPES:
+        return PLUGIN_TYPES[dsl_type]
     locatable_type: LocatableString = LocatableString(dsl_type, location, 0, resolver)
     return inmanta_type.resolve_type(locatable_type, resolver)
+
+
+def _convert_to_reference(
+    python_type: type[object], origin: type[object], location: Range, resolver: Namespace
+) -> inmanta_type.Type | None:
+    if issubclass(origin, Reference):
+        # We rely on the order of argument because of
+        # https://github.com/ilevkivskyi/typing_inspect/issues/110
+        # We can only handle the case where T is a concrete type, not where it is a re-mapped type-var
+        # https://github.com/inmanta/inmanta-core/issues/8765
+        args = typing.get_args(python_type)
+        return ReferenceType(to_dsl_type(args[0], location, resolver))
+    return None
+
+
+def _convert_origin_to_dsl_type(
+    python_type: type[object], origin: type[object], location: Range, resolver: Namespace
+) -> inmanta_type.Type | None:
+    """
+    Take a `python_type` of the form `origin[args]` and try to convert it
+    """
+    # dict
+    if issubclass(origin, Mapping):
+        if origin in [collections.abc.Mapping, dict, typing.Mapping]:
+            args = typing_inspect.get_args(python_type)
+            if not args:
+                return inmanta_type.TypedDict(inmanta_type.Any())
+
+            if not issubclass(args[0], str):
+                raise TypingException(
+                    None, f"invalid type {python_type}, the keys of any dict should be 'str', got {args[0]} instead"
+                )
+
+            if len(args) == 1:
+                return inmanta_type.TypedDict(inmanta_type.Any())
+
+            return inmanta_type.TypedDict(to_dsl_type(args[1], location, resolver))
+        else:
+            raise TypingException(None, f"invalid type {python_type}, dictionary types should be Mapping or dict")
+
+    # List
+    if issubclass(origin, Sequence):
+        if origin in [collections.abc.Sequence, list, typing.Sequence]:
+            sargs = typing.get_args(python_type)
+            if not sargs:
+                return inmanta_type.List()
+            return inmanta_type.TypedList(to_dsl_type(sargs[0], location, resolver))
+        else:
+            raise TypingException(None, f"invalid type {python_type}, list types should be Sequence or list")
+
+    # Set
+    if issubclass(origin, collections.abc.Set):
+        raise TypingException(None, f"invalid type {python_type}, set is not supported on the plugin boundary")
+
+    return _convert_to_reference(python_type, origin, location, resolver)
 
 
 def to_dsl_type(python_type: type[object], location: Range, resolver: Namespace) -> inmanta_type.Type:
@@ -377,68 +405,73 @@ def to_dsl_type(python_type: type[object], location: Range, resolver: Namespace)
                 return Null()
             if len(other_types) == 1:
                 return inmanta_type.NullableType(to_dsl_type(other_types[0], location, resolver))
-            bases = [to_dsl_type(arg, location, resolver) for arg in other_types]
-            return inmanta_type.NullableType(inmanta_type.Union(bases))
+            return inmanta_type.create_union([to_dsl_type(arg, location, resolver) for arg in other_types] + [Null()])
         else:
             bases = [to_dsl_type(arg, location, resolver) for arg in typing.get_args(python_type)]
-            return inmanta_type.Union(bases)
+            return inmanta_type.create_union(bases)
 
     if dataclasses.is_dataclass(python_type):
-        entity = get_inmanta_type_for_dataclass(python_type)
+        entity = proxy.get_inmanta_type_for_dataclass(python_type)
         if entity:
             return entity
         raise TypingException(None, f"invalid type {python_type}, this dataclass has no associated inmanta entity")
 
-    # Lists and dicts
+    if dataclasses.is_dataclass(python_type):
+        entity = proxy.get_inmanta_type_for_dataclass(python_type)
+        if entity:
+            return entity
+        raise TypingException(None, f"invalid type {python_type}, this dataclass has no associated inmanta entity")
+
+    # Lists and dicts and Annotated
     if typing_inspect.is_generic_type(python_type):
         origin = typing.get_origin(python_type)
-
-        # dict
-        if issubclass(origin, Mapping):
-            if origin in [collections.abc.Mapping, dict, Mapping]:
-                args = typing.get_args(python_type)
-                if not args:
-                    return inmanta_type.TypedDict(inmanta_type.Any())
-
-                if not issubclass(args[0], str):
-                    raise TypingException(
-                        None, f"invalid type {python_type}, the keys of any dict should be 'str', got {args[0]} instead"
-                    )
-
-                if len(args) == 1:
-                    return inmanta_type.TypedDict(inmanta_type.Any())
-
-                return inmanta_type.TypedDict(to_dsl_type(args[1], location, resolver))
-            else:
-                raise TypingException(None, f"invalid type {python_type}, dictionary types should be Mapping or dict")
-
-        # List
-        if issubclass(origin, Sequence):
-            if origin in [collections.abc.Sequence, list, Sequence]:
-                args = typing.get_args(python_type)
-                if not args:
-                    return inmanta_type.List()
-                return inmanta_type.TypedList(to_dsl_type(args[0], location, resolver))
-            else:
-                raise TypingException(None, f"invalid type {python_type}, list types should be Sequence or list")
-
-        # Set
-        if issubclass(origin, collections.abc.Set):
-            raise TypingException(None, f"invalid type {python_type}, set is not supported on the plugin boundary")
 
         # Annotated
         if origin is typing.Annotated:
             for meta in reversed(python_type.__metadata__):  # type: ignore
                 if isinstance(meta, ModelType):
                     dsl_type = parse_dsl_type(meta.model_type, location, resolver)
-                    # override for specific case of a dataclass we don't want to convert
-                    # TODO: type check for entity won't work as we can't import it here
-                    if typing.get_args(python_type)[0] is DynamicProxy and isinstance(dsl_type, inmanta.ast.entity.Entity):
+                    # override for specific case of a dataclass: we don't want to convert
+                    # correct typing is difficult due to import loop, see dsl_type.is_entity()
+                    if typing.get_args(python_type)[0] is DynamicProxy and dsl_type.is_entity():
                         return UnConvertibleEntity(dsl_type)
                     return dsl_type
 
             # the annotation doesn't concern us => use base type
             return to_dsl_type(typing.get_args(python_type)[0], location, resolver)
+
+        if origin is not None:
+            out = _convert_origin_to_dsl_type(python_type, origin, location, resolver)
+            if out is not None:
+                return out
+        else:
+            # We are not of the form Reference[T] but possibly a class that inherits from it
+            # We do a best effort here to untangle this, but it is difficult because of
+            # https://github.com/ilevkivskyi/typing_inspect/issues/110
+            # We can only handle the case where T is a concrete type, not where it is a re-mapped type-var
+            # https://github.com/inmanta/inmanta-core/issues/8765
+            all_bases = list(typing_inspect.get_generic_bases(python_type))
+            seen = set()
+            while all_bases:
+                base = all_bases.pop()
+                # prevent loops
+                if base in seen:
+                    continue
+                seen.add(base)
+
+                if not typing_inspect.is_generic_type(base):
+                    # Not generic, not interesting
+                    continue
+
+                origin = typing.get_origin(base)
+                if origin is None:
+                    # no origin, see if we have any other bases higher up
+                    all_bases.extend(typing_inspect.get_generic_bases(base))
+                    continue
+
+                out = _convert_to_reference(base, origin, location, resolver)
+                if out is not None:
+                    return out
 
     if python_type in python_to_model:
         return python_to_model[python_type]
@@ -453,7 +486,7 @@ def to_dsl_type(python_type: type[object], location: Range, resolver: Namespace)
     return inmanta_type.Any()
 
 
-def validate_and_convert_to_python_domain(expected_type: inmanta_type.Type, value: object) -> object:
+def validate_and_convert_to_python_domain(*, name: str, expected_type: inmanta_type.Type, value: object) -> object:
     """
     Given a model domain value and an inmanta type, produce the corresponding python object
 
@@ -467,9 +500,9 @@ def validate_and_convert_to_python_domain(expected_type: inmanta_type.Type, valu
         return None
 
     if expected_type.has_custom_to_python():
-        return expected_type.to_python(value)
+        return expected_type.to_python(value, path=name)
 
-    return DynamicProxy.return_value(value)
+    return DynamicProxy.return_value(value, context=proxy.ProxyContext(path=name, validated=True))
 
 
 class PluginCallContext:
@@ -532,7 +565,8 @@ class PluginValue:
         plugin_line: Range = Range(plugin.location.file, plugin.location.lnr, 1, plugin.location.lnr + 1, 1)
         if not isinstance(self.type_expression, str):
             if typing_inspect.is_union_type(self.type_expression) and not typing.get_args(self.type_expression):
-                # If typing.Union is not subscripted, isinstance(self.type_expression, type) evaluates to False.
+                # An unsubscripted Union carries no type information. It is reported here so that it doesn't end up
+                # in the branches below, which would describe it as a bad annotation instead.
                 raise InvalidTypeAnnotation(stmt=None, msg=f"Union type must be subscripted, got {self.type_expression}")
             if (
                 isinstance(self.type_expression, (type, typing.TypeAliasType))
@@ -644,6 +678,11 @@ class PluginReturn(PluginValue):
             return str(self.resolved_type)
         else:
             return repr(self.type_expression)
+
+    def resolve_type(self, plugin: "Plugin", resolver: Namespace) -> inmanta_type.Type:
+        out = super().resolve_type(plugin, resolver)
+        self._resolved_type = out
+        return out
 
 
 @dataclasses.dataclass
@@ -967,37 +1006,72 @@ class Plugin(NamedType, WithComment, metaclass=PluginMeta):
         converted_args = []
         is_unknown = False
 
+        def reference_exception_msg(value: object, arg: PluginArgument) -> str:
+            contains: str = "is" if isinstance(value, Reference) else "contains"
+            return (
+                f"Value {value!r} for argument {arg.arg_name} of plugin {self.get_full_name()} {contains} a reference."
+                " To allow references, use `| Reference[...]` in your type annotation."
+            )
+
+        def convert_and_validate(value: object, arg: PluginArgument) -> object:
+            """
+            Convert a single argument value to the Python domain, with appropriate exception wrapping in case
+            of validation errors.
+
+            :raises UnsetException, MultiUnsetException: The value is not yet set and the plugin should be rescheduled at a
+                later time.
+            :raises PluginTypeException: The value doesn't have the expected type.
+            """
+            try:
+                return validate_and_convert_to_python_domain(
+                    name=arg.arg_name,
+                    expected_type=arg.resolved_type,
+                    value=value,
+                )
+            except (UnsetException, MultiUnsetException):
+                raise
+            except UnexpectedReference as e:
+                raise PluginTypeException(
+                    stmt=None,
+                    msg=reference_exception_msg(value, arg),
+                    cause=e,
+                )
+            except RuntimeException as e:
+                # some validators do not recognize references specially. Best-effort to raise tailored error message.
+                if isinstance(value, Reference) and not arg.resolved_type.supports_references():
+                    raise PluginTypeException(
+                        stmt=None,
+                        msg=reference_exception_msg(value, arg),
+                        cause=e,
+                    )
+                raise PluginTypeException(
+                    stmt=None,
+                    msg=(
+                        f"Value {value!r} for argument {arg.arg_name} of plugin "
+                        f"{self.get_full_name()} has incompatible type."
+                        f" Expected type: {arg.resolved_type.type_string_internal()}"
+                    ),
+                    cause=e,
+                )
+
         # Validate all positional arguments
         for position, value in enumerate(args):
             # (1) Get the corresponding argument, fails if we don't have one
-            arg = self.get_arg(position)
+            arg: PluginArgument = self.get_arg(position)
             result: object
+            # (4) Validate the input value
             if isinstance(value, Unknown):
                 result = value
                 is_unknown = True
             else:
-                try:
-                    # (4) Validate the input value
-                    result = validate_and_convert_to_python_domain(arg.resolved_type, value)
-                except (UnsetException, MultiUnsetException):
-                    raise
-                except RuntimeException as e:
-                    raise PluginTypeException(
-                        stmt=None,
-                        msg=(
-                            f"Value {value!r} for argument {arg.arg_name} of plugin "
-                            f"{self.get_full_name()} has incompatible type."
-                            f" Expected type: {arg.resolved_type}"
-                        ),
-                        cause=e,
-                    )
+                result = convert_and_validate(value, arg)
             converted_args.append(result)
 
         converted_kwargs = {}
         # Validate all kw arguments
         for name, value in kwargs.items():
             # (1) Get the corresponding kwarg, fails if we don't have one
-            kwarg = self.get_kwarg(name)
+            kwarg: PluginArgument = self.get_kwarg(name)
 
             # (3) Make sure that our argument is not provided twice
             if kwarg.arg_position is not None and kwarg.arg_position < len(args):
@@ -1010,20 +1084,7 @@ class Plugin(NamedType, WithComment, metaclass=PluginMeta):
                 result = value
                 is_unknown = True
             else:
-                try:
-                    result = validate_and_convert_to_python_domain(kwarg.resolved_type, value)
-                except (UnsetException, MultiUnsetException):
-                    raise
-                except RuntimeException as e:
-                    raise PluginTypeException(
-                        stmt=None,
-                        msg=(
-                            f"Value {value} for argument {kwarg.arg_name} of plugin"
-                            f" {self.get_full_name()} has incompatible type."
-                            f" Expected type: {kwarg.resolved_type}"
-                        ),
-                        cause=e,
-                    )
+                result = convert_and_validate(value, kwarg)
             converted_kwargs[name] = result
 
         return CheckedArgs(args=converted_args, kwargs=converted_kwargs, unknowns=is_unknown)
@@ -1044,7 +1105,7 @@ class Plugin(NamedType, WithComment, metaclass=PluginMeta):
         """
         if "bin" in self.opts and self.opts["bin"] is not None:
             for _bin in self.opts["bin"]:
-                p = subprocess.Popen(["bash", "-c", "type -p %s" % _bin], stdout=subprocess.PIPE)
+                p = subprocess.Popen(["bash", "-c", "type -p %s" % shlex.quote(_bin)], stdout=subprocess.PIPE)
                 result = p.communicate()
 
                 if len(result[0]) == 0:
@@ -1059,7 +1120,9 @@ class Plugin(NamedType, WithComment, metaclass=PluginMeta):
         """
         The function call itself
 
-        As a call, for backward compact
+        As a call, for backward compat. Used by the Jinja template proxy.
+
+        The arguments should already have been passed through `check_args()`
         """
         if self.deprecated:
             msg: str = f"Plugin '{self.get_full_name()}' is deprecated."
@@ -1076,6 +1139,8 @@ class Plugin(NamedType, WithComment, metaclass=PluginMeta):
                 # If false, DynamicProxy.return_value wil raise an exception
                 return arg
             else:
+                # call return_value again, just in case. No proxy context needed, because it should really
+                # have passed here already
                 return DynamicProxy.return_value(arg)
 
         new_args = [new_arg(arg) for arg in args]
@@ -1095,7 +1160,7 @@ class Plugin(NamedType, WithComment, metaclass=PluginMeta):
                 stmt=None,
                 msg=(
                     f"Return value {value} of plugin {self.get_full_name()} has incompatible type."
-                    f" Expected type: {self.return_type.resolved_type}"
+                    f" Expected type: {self.return_type.resolved_type.type_string_internal()}"
                 ),
                 cause=e,
             )
@@ -1107,7 +1172,7 @@ class Plugin(NamedType, WithComment, metaclass=PluginMeta):
         processed_args: CheckedArgs,
         resolver: Resolver,
         queue: QueueScheduler,
-        location: Location,
+        location: Range,
     ) -> object:
         """
         The function call itself, with compiler context
@@ -1124,7 +1189,12 @@ class Plugin(NamedType, WithComment, metaclass=PluginMeta):
 
         value = DynamicProxy.unwrap(
             value,
-            dynamic_context=DynamicUnwrapContext(resolver=resolver, queue=queue, location=location),
+            dynamic_context=proxy.DynamicUnwrapContext(
+                resolver=resolver,
+                queue=queue,
+                location=location,
+                type_resolver=functools.partial(to_dsl_type, location=location, resolver=self.namespace),
+            ),
         )
 
         try:
@@ -1138,7 +1208,7 @@ class Plugin(NamedType, WithComment, metaclass=PluginMeta):
                 stmt=None,
                 msg=(
                     f"Return value {value} of plugin {self.get_full_name()} has incompatible type."
-                    f" Expected type: {self.return_type.resolved_type}"
+                    f" Expected type: {self.return_type.resolved_type.type_string_internal()}"
                 ),
                 cause=e,
             )
@@ -1155,7 +1225,7 @@ class Plugin(NamedType, WithComment, metaclass=PluginMeta):
     def corresponds_to(self, type: inmanta_type.Type) -> bool:
         raise NotImplementedError("Plugins should not be arguments to plugins, this code is not expected to be called")
 
-    def to_python(self, instance: object) -> "object":
+    def to_python(self, instance: object, *, path: str) -> object:
         raise NotImplementedError("Plugins should not be arguments to plugins, this code is not expected to be called")
 
 
@@ -1216,7 +1286,7 @@ def plugin(
                 """
                 return fnc(*args, **kwargs)
 
-            nonlocal name, commands, emits_statements
+            nonlocal name
 
             if name is None:
                 name = fnc.__name__
@@ -1276,3 +1346,22 @@ def deprecated(
     if function is not None:
         return inner(function)
     return inner
+
+
+@stable_api
+def allow_reference_values[T](instance: T) -> T:  # T not bound to DynamicProxy because it is not a user-exposed type
+    """
+    For the given DSL instance, or list or dict nested inside an instance, allow accessing undeclared reference values
+    (attributes, list elements or dict values respectively). Reference values are otherwise rejected on access because
+    not all plugins can be assumed to be compatible with them, and may reasonably expect values of the DSL attributes' declared
+    type.
+
+    Does not allow nested access. Each object for which reference elements are expected should be wrapped separately, e.g.
+    `allow_reference_values(my_instance.my_relation).maybe_reference` rather than
+    `allow_reference_values(my_instance).my_relation.maybe_reference`.
+
+    This function is not required for plugin arguments or dataclasses. In those cases, reference support can be declared
+    directly via type annotations (e.g. `int | Reference[int]`), in which case no special access function is required.
+    However, when called on such values, the function simply returns the argument unchanged.
+    """
+    return instance._allow_references() if isinstance(instance, DynamicProxy) else instance

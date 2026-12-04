@@ -20,18 +20,18 @@ import abc
 import datetime
 import logging
 import uuid
-from collections.abc import Set
 from contextlib import AbstractAsyncContextManager
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 from uuid import UUID
 
 from asyncpg import Connection, UniqueViolationError
 
 from inmanta import const, data
 from inmanta.agent import executor
-from inmanta.const import TERMINAL_STATES, TRANSIENT_STATES, VALID_STATES_ON_STATE_UPDATE, ResourceState
+from inmanta.const import TRANSIENT_STATES, VALID_STATES_ON_STATE_UPDATE, Change, ResourceState
 from inmanta.data import LogLine
 from inmanta.deploy import state
+from inmanta.dto.diff import ResourceDiffStatus
 from inmanta.protocol import Client
 from inmanta.resources import Id
 from inmanta.types import ResourceIdStr, ResourceVersionIdStr
@@ -84,6 +84,19 @@ class StateUpdateManager(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def dryrun_update_skipped_resources(
+        self, dry_run_id: UUID, diff_status_by_resource: Mapping[ResourceIdStr, ResourceDiffStatus]
+    ) -> None:
+        """
+        Save, in one write, the result of the resources that a dry run doesn't run, because they are undefined or their agent
+        is paused. The handler doesn't run for them, so their result holds no changes, only their diff status.
+
+        :param dry_run_id: The id of the dry run.
+        :param diff_status_by_resource: The diff status of each resource, which says why it was not dry-run.
+        """
+        pass
+
+    @abc.abstractmethod
     async def set_parameters(self, fact_result: executor.GetFactReport) -> None:
         pass
 
@@ -98,8 +111,19 @@ class StateUpdateManager(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def mark_all_orphans(
+        self, environment: UUID, *, current_version: int, connection: Optional[Connection] = None
+    ) -> None:
+        """
+        Mark all resources that do not appear in the current version or a later one as orphans.
+
+        More expensive than mark_as_orphan. Should only be used when it is not clear which resources should be orphaned.
+        """
+        pass
+
+    @abc.abstractmethod
     async def mark_as_orphan(
-        self, environment: UUID, resource_ids: Set[ResourceIdStr], connection: Optional[Connection] = None
+        self, environment: UUID, orphaned_resources: Mapping[ResourceIdStr, int], connection: Optional[Connection] = None
     ) -> None:
         pass
 
@@ -117,54 +141,46 @@ class ToDbUpdateManager(StateUpdateManager):
 
     def __init__(self, client: Client, environment: UUID) -> None:
         self.environment = environment
-        # TODO: The client is only here temporarily while we fix the dryrun_update
         self.client = client
 
     def get_connection(self, connection: Optional[Connection] = None) -> AbstractAsyncContextManager[Connection]:
-        return data.Scheduler.get_connection()
+        return data.Scheduler.get_connection(connection)
 
     async def send_in_progress(self, action_id: UUID, resource_id: Id) -> None:
         """
         Update the db to reflect that deployment has started for a given resource.
         """
+        log_line = data.LogLine.log(
+            logging.INFO,
+            "Resource deploy started on agent %(agent)s, setting status to deploying",
+            agent=resource_id.agent_name,
+        )
+        # Not in Handler context, need to flush explicitly
+        log_line.write_to_logger_for_resource(resource_id.agent_name, resource_id.resource_version_str(), False)
 
+        resource_action = data.ResourceAction(
+            environment=self.environment,
+            version=resource_id.version,
+            resource_version_ids=[resource_id.resource_version_str()],
+            action_id=action_id,
+            action=const.ResourceAction.deploy,
+            started=datetime.datetime.now().astimezone(),
+            messages=[log_line],
+            status=const.ResourceState.deploying,
+        )
         async with data.Resource.get_connection() as connection:
             async with connection.transaction():
-                # This check is made in an overabundance of caution and can probably be dropped
-                resource = await data.Resource.get_one(
-                    connection=connection,
-                    environment=self.environment,
-                    resource_id=resource_id.resource_str(),
-                    model=resource_id.version,
-                    lock=data.RowLockMode.FOR_UPDATE,
-                )
-                assert resource is not None, f"Resource {resource_id} does not exists in the database, this should not happen"
-
-                log_line = data.LogLine.log(
-                    logging.INFO,
-                    "Resource deploy started on agent %(agent)s, setting status to deploying",
-                    agent=resource_id.agent_name,
-                )
-                # Not in Handler context, need to flush explicitly
-                log_line.write_to_logger_for_resource(resource_id.agent_name, resource_id.resource_version_str(), False)
-
-                resource_action = data.ResourceAction(
-                    environment=self.environment,
-                    version=resource_id.version,
-                    resource_version_ids=[resource_id.resource_version_str()],
-                    action_id=action_id,
-                    action=const.ResourceAction.deploy,
-                    started=datetime.datetime.now().astimezone(),
-                    messages=[log_line],
-                    status=const.ResourceState.deploying,
-                )
                 try:
                     await resource_action.insert(connection=connection)
                 except UniqueViolationError:
                     raise ValueError(f"A resource action with id {action_id} already exists.")
 
-                # FIXME: we may want to have this in the RPS table instead of Resource table, at some point
-                await resource.update_fields(connection=connection, status=const.ResourceState.deploying)
+                await data.ResourcePersistentState.update_persistent_state(
+                    environment=self.environment,
+                    resource_id=resource_id.resource_str(),
+                    is_deploying=True,
+                    connection=connection,
+                )
 
     async def send_deploy_done(
         self,
@@ -196,9 +212,12 @@ class ToDbUpdateManager(StateUpdateManager):
         change = result.change
 
         # TODO: clean up this particular dict
-        changes_with_rvid: dict[ResourceVersionIdStr, dict[str, object]] = {
-            resource_id_str: {attr_name: attr_change.model_dump()} for attr_name, attr_change in result.changes.items()
-        }
+        # An unchanged resource reports no rvid at all, rather than its rvid with nothing under it.
+        changes_with_rvid: dict[ResourceVersionIdStr, dict[str, object]] = (
+            {resource_id_str: {attr_name: attr_change.model_dump() for attr_name, attr_change in result.changes.items()}}
+            if result.changes
+            else {}
+        )
 
         if status not in VALID_STATES_ON_STATE_UPDATE:
             error_and_log(
@@ -218,25 +237,13 @@ class ToDbUpdateManager(StateUpdateManager):
 
         async with data.Resource.get_connection() as connection:
             async with connection.transaction():
-                # TODO: do we need the resource at all?
-                resource = await data.Resource.get_one(
+
+                resource_action = await data.ResourceAction.get_one(
                     connection=connection,
+                    lock=data.RowLockMode.FOR_NO_KEY_UPDATE,
                     environment=self.environment,
-                    resource_id=resource_id_parsed.resource_str(),
-                    model=resource_id_parsed.version,
-                    # acquire lock on Resource before read and before lock on ResourceAction to prevent conflicts with
-                    # cascading deletes
-                    lock=data.RowLockMode.FOR_UPDATE,
+                    action_id=action_id,
                 )
-                if resource is None:
-                    raise ValueError("The resource with the given id does not exist in the given environment.")
-
-                # no escape from terminal
-                if resource.status != status and resource.status in TERMINAL_STATES:
-                    LOGGER.error("Attempting to set undeployable resource to deployable state")
-                    raise AssertionError("Attempting to set undeployable resource to deployable state")
-
-                resource_action = await data.ResourceAction.get(action_id=action_id, connection=connection)
                 if resource_action is None:
                     raise ValueError(
                         f"No resource action exists for action_id {action_id}. Ensure send_in_progress is called first."
@@ -260,7 +267,6 @@ class ToDbUpdateManager(StateUpdateManager):
                     finished=finished,
                     connection=connection,
                 )
-
                 extra_datetime_fields: dict[str, datetime.datetime] = {}
                 if status == ResourceState.deployed:
                     # use start time for last_success because it is used for comparison with dependencies' last_produced_events
@@ -270,36 +276,51 @@ class ToDbUpdateManager(StateUpdateManager):
                 # use finished time for last_produced_events because it is used for comparison with dependencies' start
                 extra_datetime_fields["last_produced_events"] = finished
 
-                await resource.update_fields(
-                    status=status,
-                    connection=connection,
+                diff_id: Optional[uuid.UUID] = (
+                    await data.ResourcePersistentState.persist_non_compliant_diff(
+                        environment=self.environment,
+                        resource_id=resource_id_parsed.resource_str(),
+                        created_at=finished,
+                        diff={attr_name: attr_change.model_dump() for attr_name, attr_change in result.changes.items()},
+                        connection=connection,
+                    )
+                    if status is const.ResourceState.non_compliant
+                    else None
                 )
-                await resource.update_persistent_state(
-                    last_deploy=finished,
+
+                await data.ResourcePersistentState.update_persistent_state(
+                    resource_id=resource_id_parsed.resource_str(),
+                    environment=self.environment,
+                    is_deploying=False,
+                    last_handler_run_at=finished,
                     last_deployed_version=resource_id_parsed.version,
-                    last_deployed_attribute_hash=resource.attribute_hash,
+                    last_deployed_attribute_hash=attribute_hash,
                     last_non_deploying_status=const.NonDeployingResourceState(status),
-                    last_deploy_result=state.last_deploy_result if state is not None else None,
+                    last_handler_run=state.last_handler_run if state is not None else None,
+                    last_handler_run_compliant=state.last_handler_run_compliant if state is not None else None,
+                    non_compliant_diff=diff_id,
+                    cleanup_non_compliant_diff=diff_id is None,
                     **extra_datetime_fields,
                     connection=connection,
                 )
 
-                if (
-                    not stale_deploy
-                    and "purged" in resource.attributes
-                    and resource.attributes["purged"]
-                    and status == const.ResourceState.deployed
-                ):
+                if not stale_deploy and change is Change.purged and status == const.ResourceState.deployed:
                     await data.Parameter.delete_all(
-                        environment=self.environment, resource_id=resource.resource_id, connection=connection
+                        environment=self.environment, resource_id=resource_id_parsed.resource_str(), connection=connection
                     )
 
     async def dryrun_update(self, env: UUID, dryrun_result: executor.DryrunReport) -> None:
-        await self.client.dryrun_update(
-            tid=env,
-            id=dryrun_result.dryrun_id,
-            resource=dryrun_result.rvid,
-            changes=dryrun_result.changes,
+        await data.DryRun.add_results(
+            dryrun_result.dryrun_id,
+            [
+                data.DryRunResult(
+                    resource_id=Id.parse_id(dryrun_result.rvid).resource_str(),
+                    changes={
+                        attr_name: attr_change.model_dump(mode="json")
+                        for attr_name, attr_change in dryrun_result.changes.items()
+                    },
+                )
+            ],
         )
 
         await self._write_resource_action(
@@ -311,6 +332,17 @@ class ToDbUpdateManager(StateUpdateManager):
             dryrun_result.started,
             dryrun_result.finished,
             dryrun_result.messages,
+        )
+
+    async def dryrun_update_skipped_resources(
+        self, dry_run_id: UUID, diff_status_by_resource: Mapping[ResourceIdStr, ResourceDiffStatus]
+    ) -> None:
+        await data.DryRun.add_results(
+            dry_run_id,
+            [
+                data.DryRunResult(resource_id=resource_id, changes={}, diff_status=diff_status)
+                for resource_id, diff_status in diff_status_by_resource.items()
+            ],
         )
 
     async def _write_resource_action(
@@ -365,13 +397,47 @@ class ToDbUpdateManager(StateUpdateManager):
             environment, intent, update_blocked_state, connection=connection
         )
 
-    async def mark_as_orphan(
-        self,
-        environment: UUID,
-        resource_ids: Set[ResourceIdStr],
-        connection: Optional[Connection] = None,
+    async def mark_all_orphans(
+        self, environment: UUID, *, current_version: int, connection: Optional[Connection] = None
     ) -> None:
-        await data.ResourcePersistentState.mark_as_orphan(environment, resource_ids, connection=connection)
+        await data.Scheduler._execute_query(
+            f"""
+        WITH latest_resource_version AS (
+            SELECT
+                r.environment,
+                r.resource_id,
+                MAX(cm.version) AS max_version
+            FROM {data.ConfigurationModel.table_name()} AS cm
+            INNER JOIN resource_set_configuration_model AS rscm
+                ON cm.environment=rscm.environment
+                AND cm.version=rscm.model
+            INNER JOIN {data.Resource.table_name()} AS r
+                ON rscm.environment=r.environment
+                AND rscm.resource_set=r.resource_set
+            WHERE
+                cm.environment=$1
+                AND cm.released
+            GROUP BY
+                r.environment,
+                r.resource_id
+        )
+        UPDATE {data.ResourcePersistentState.table_name()} AS rps
+        SET orphaned_after=lrv.max_version
+        FROM latest_resource_version AS lrv
+        WHERE
+            rps.environment=lrv.environment
+            AND rps.resource_id=lrv.resource_id
+            AND lrv.max_version < $2
+            """,
+            environment,
+            current_version,
+            connection=connection,
+        )
+
+    async def mark_as_orphan(
+        self, environment: UUID, orphaned_resources: Mapping[ResourceIdStr, int], connection: Optional[Connection] = None
+    ) -> None:
+        await data.ResourcePersistentState.mark_as_orphan(environment, orphaned_resources, connection=connection)
 
     async def set_last_processed_model_version(
         self, environment: uuid.UUID, version: int, connection: Optional[Connection] = None

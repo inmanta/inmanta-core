@@ -29,9 +29,29 @@ import pytest
 import inmanta.server.services.environmentlistener
 from inmanta.data import model
 from inmanta.module import ModuleLoadingException, Project
+from inmanta.protocol.rest.server import RESTServer
 from inmanta.server import SLICE_ENVIRONMENT
 from inmanta.server.services import environmentservice
+from inmanta.types import JsonType
 from utils import log_contains
+
+
+async def test_unexpected_server_error_handling(client, monkeypatch):
+    """
+    Test that the outermost layer of server side request processing correctly
+    catches otherwise unhandled exceptions and yields a 500 for this request.
+
+    """
+
+    def patch(self, body: bytes) -> JsonType | None:
+        raise Exception("Unexpected server error")
+
+    # Monkeypatch an exception in the "_decode" method to mimic an unexpected server side error
+    monkeypatch.setattr(RESTServer, "_decode", patch, raising=True)
+
+    result = await client.create_project("project-test")
+    assert result.code == 500
+    assert result.result["message"] == "Unexpected server error"
 
 
 async def test_project_api_v1(client):
@@ -79,7 +99,7 @@ async def test_project_api_v1(client):
     assert len(result.result["projects"]) == 0
 
     # get non existing environment
-    response = await client.get_environment(uuid.uuid4())
+    response = await client.environment_get(uuid.uuid4())
     assert response.code == 404
 
 
@@ -356,12 +376,12 @@ async def test_env_api(client):
     assert result.result["environment"]["id"] == env_id
     assert result.result["environment"]["name"] == "dev2"
 
-    result = await client.get_environment(id=env_id)
+    result = await client.environment_get(id=env_id)
     assert result.code == 200
-    assert "environment" in result.result
-    assert result.result["environment"]["id"] == env_id
-    assert result.result["environment"]["project"] == project_id
-    assert result.result["environment"]["name"] == "dev2"
+    assert "data" in result.result
+    assert result.result["data"]["id"] == env_id
+    assert result.result["data"]["project_id"] == project_id
+    assert result.result["data"]["name"] == "dev2"
 
     project_result = await client.get_project(id=project_id)
     assert project_result.code == 200
@@ -525,15 +545,20 @@ async def test_environment_listener(server, client_v2, caplog):
 
 
 @pytest.mark.parametrize("install", [True, False])
-def test_project_load_install(snippetcompiler_clean, install: bool) -> None:
+def test_project_load_install(snippetcompiler_clean, local_module_package_index: str, install: bool) -> None:
     """
     Verify that loading a project only installs modules when install is True.
     """
-    project: Project = snippetcompiler_clean.setup_for_snippet("", autostd=True, install_project=False)
+    project: Project = snippetcompiler_clean.setup_for_snippet(
+        "import minimalv2module",
+        python_requires=[inmanta.util.parse_requirement("inmanta-module-minimalv2module")],
+        install_project=False,
+        index_url=local_module_package_index,
+    )
     if install:
         project.load(install=True)
     else:
-        with pytest.raises(ModuleLoadingException, match="Failed to load module std"):
+        with pytest.raises(ModuleLoadingException, match="Failed to load module minimalv2module"):
             project.load()
         # make sure project load works after installing modules
         project.install_modules()

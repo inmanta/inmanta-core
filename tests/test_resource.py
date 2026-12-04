@@ -16,6 +16,10 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import os
+import subprocess
+import sys
+import textwrap
 from collections.abc import Mapping
 
 import pytest
@@ -39,8 +43,38 @@ class Resource(Base):
     map = {"d": lambda _, x: x.d}
 
 
-def test_field_merge():
-    assert len(Resource.fields) == 6
+def test_fields_order_stable_across_processes():
+    """
+    Reproduces https://github.com/inmanta/inmanta-core/issues/10622
+
+    Verify that ``Resource.fields`` produces a consistent order that
+    independent from the PYTHONHASHSEED that is used. This is important
+    to make sure that the same attribute set also produces the same
+    attribute hash.
+    """
+    script = textwrap.dedent("""
+        from inmanta.resources import Resource
+
+        class A(Resource):
+            fields = ("account_id", "tunnel_id", "uri", "config_items", "api_token")
+
+        print(",".join(A.fields))
+        """)
+
+    def field_order(seed: int) -> str:
+        return subprocess.check_output(
+            [sys.executable, "-c", script],
+            env={**os.environ, "PYTHONHASHSEED": str(seed)},
+            text=True,
+        ).strip()
+
+    orders = set()
+    for seed in range(1, 6):
+        orders.add(field_order(seed))
+        # Stop as soon as we detect an inconsistent order
+        if len(orders) > 1:
+            break
+    assert len(orders) == 1, f"Resource.fields order is not stable across processes: {orders}"
 
 
 def test_fields_type():
@@ -225,7 +259,7 @@ def test_object_to_id(snippetcompiler):
         x = MYResource(key="key", agent="agent", value="value")
         std::print(tests::get_id(x))
         """,
-        ministd=True,
+        autostd=True,
     )
 
     snippetcompiler.do_export()
@@ -266,7 +300,7 @@ def test_resource_invalid_agent_name_attribute_type(snippetcompiler):
         x = MYResource(key="key", agent=47, value="value")
         std::print(tests::get_id(x))
         """,
-        ministd=True,
+        autostd=True,
     )
     with pytest.raises(ExternalException):
         snippetcompiler.do_export()
@@ -298,7 +332,7 @@ def test_resource_invalid_agent_name_entity(snippetcompiler):
         x = MYResource(key="key", agent=AgentResource(), value="value")
         std::print(tests::get_id(x))
         """,
-        ministd=True,
+        autostd=True,
     )
     with pytest.raises(ExternalException):
         snippetcompiler.do_export()
@@ -391,6 +425,50 @@ def test_parse_rvid_regex():
     assert result is None
 
 
+@pytest.mark.parametrize(
+    "args,match",
+    [
+        (("test::Resource", "foo,bar", "key", "val"), "Invalid agent name 'foo,bar': cannot contain ','."),
+        (("test::Resource", "agent", "ke,y", "val"), "Invalid attribute name 'ke,y': cannot contain ','."),
+        (("test::Resource", "agent", "ke=y", "val"), "Invalid attribute name 'ke=y': cannot contain '='."),
+        (("test::Resource", "agent", "key", "va]l"), "Invalid attribute value 'va]l': cannot contain ']'."),
+    ],
+)
+def test_invalid_id_parameters(args: tuple[str, ...], match: str) -> None:
+    """
+    Test that invalid input is rejected from the Id constructor.
+    """
+    with pytest.raises(ValueError, match=match):
+        Id(*args)
+
+
+@pytest.mark.parametrize(
+    "entity_type,agent_name,attribute,attribute_value",
+    [
+        ("test::Resource", "agent", "key", "val"),
+        ("test::Resource", "agent=with=equals", "key", "val"),
+        ("test::Resource", "agent[with]brackets", "key", "val"),
+        ("test::Resource", "agent with spaces", "key", "val"),
+        ("test::Resource", "agent", "key]with[brackets", "val"),
+        ("test::Resource", "agent", "key with spaces", "val"),
+        ("test::Resource", "agent", "key", "value=with=equals"),
+        ("test::Resource", "agent", "key", "value[with[brackets"),
+        ("test::Resource", "agent", "key", "value with spaces"),
+        ("test::Resource", "agent", "key", "value,with,commas"),
+    ],
+)
+def test_id_roundtrip(entity_type: str, agent_name: str, attribute: str, attribute_value: str) -> None:
+    """
+    Test that what we input on the Id constructor is the same that we get after calling Id.parse_id(id_obj.resource_str())
+    """
+    id_obj = Id(entity_type, agent_name, attribute, attribute_value)
+    parsed = Id.parse_id(id_obj.resource_str())
+    assert parsed.entity_type == entity_type
+    assert parsed.agent_name == agent_name
+    assert parsed.attribute == attribute
+    assert parsed.attribute_value == attribute_value
+
+
 def test_resource_deserialize_backward_compatibility() -> None:
     """
     Verify backward compatibiltiy of resource deserialization. This is important because we store resources in serialized form
@@ -401,10 +479,12 @@ def test_resource_deserialize_backward_compatibility() -> None:
         "send_event": True,
         # no receive_events, while new Resource class does have it
         "requires": [],
+        # version, while new Resource class does not have it
         "version": 1,
         "id": "test::Resource[agent,k=v]",
     }
     # register base Resource as a resource
     resources.resource(name="test::Resource", id_attribute="send_event", agent="agent")(resources.Resource)
     # verify that this does not raise an exception
-    resources.Resource.deserialize(old_resource)
+    res = resources.Resource.deserialize(old_resource)
+    assert not hasattr(res, "version")

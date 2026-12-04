@@ -26,14 +26,8 @@ import pytest
 import inmanta.ast.statements.define
 import inmanta.compiler as compiler
 import inmanta.plugins
-from inmanta.ast import (
-    CompilerException,
-    ExplicitPluginException,
-    InvalidTypeAnnotation,
-    Namespace,
-    RuntimeException,
-    WrappingRuntimeException,
-)
+from inmanta.ast import ExplicitPluginException, InvalidTypeAnnotation, Namespace, RuntimeException, WrappingRuntimeException
+from inmanta.const import LOG_LEVEL_TRACE
 from utils import log_contains
 
 if typing.TYPE_CHECKING:
@@ -46,7 +40,7 @@ def test_plugin_excn(snippetcompiler):
         import std
         std::template("/tet.tmpl")
 """,
-        """Exception in plugin std::template (reported in std::template('/tet.tmpl') ({dir}/main.cf:3))
+        """Exception in plugin std::template (reported in std::template('/tet.tmpl') ({dir}/main.cf:3:9))
 caused by:
   jinja2.exceptions.TemplateNotFound: /tet.tmpl
 """,
@@ -54,12 +48,10 @@ caused by:
 
 
 def test_1221_plugin_incorrect_type_annotation(snippetcompiler):
-    modpath = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "modules", "test_1221")
+    plugin_dir = os.path.join(snippetcompiler.venv.site_packages_dir, "inmanta_plugins", "test_1221")
     snippetcompiler.setup_for_error(
-        """
-import test_1221
-        """,
-        "could not find type std::WrongName in namespace std (%s/plugins/__init__.py:5:1)" % modpath,
+        "import test_1221",
+        f"could not find type std::WrongName in namespace std ({plugin_dir}/__init__.py:5:1)",
     )
 
 
@@ -70,7 +62,7 @@ str = std::replace("Hello World!", new = "You", old = "World")
         """,
         autostd=True,
     )
-    (_, scopes) = compiler.do_compile()
+    _, scopes = compiler.do_compile()
     root: Namespace = scopes.get_child("__config__")
     assert root.lookup("str").get_value() == "Hello You!"
 
@@ -86,7 +78,7 @@ str = std::replace("Hello World!", **dct)
         """,
         autostd=True,
     )
-    (_, scopes) = compiler.do_compile()
+    _, scopes = compiler.do_compile()
     root: Namespace = scopes.get_child("__config__")
     assert root.lookup("str").get_value() == "Hello You!"
 
@@ -97,7 +89,7 @@ def test_kwargs_in_plugin_call_missing_arg(snippetcompiler):
 std::equals(42, desc="they differ")
         """,
         "std::equals() missing 1 required positional argument: 'arg2' "
-        "(reported in std::equals(42,desc='they differ') ({dir}/main.cf:2))",
+        "(reported in std::equals(42,desc='they differ') ({dir}/main.cf:2:1))",
         autostd=True,
     )
 
@@ -107,7 +99,7 @@ def test_kwargs_in_plugin_call_double_arg(snippetcompiler):
         """
 std::equals(42, 42, arg1=42)
         """,
-        "std::equals() got multiple values for argument 'arg1' (reported in std::equals(42,42,arg1=42) ({dir}/main.cf:2))",
+        "std::equals() got multiple values for argument 'arg1' (reported in std::equals(42,42,arg1=42) ({dir}/main.cf:2:1))",
         autostd=True,
     )
 
@@ -129,7 +121,7 @@ def test_kwargs_in_plugin_call_double_kwarg(snippetcompiler):
 std::equals(42, arg2=42, arg2=42)
         """,
         "Keyword argument arg2 repeated in function call std::equals()"
-        " (reported in std::equals(42,arg2=42) ({dir}/main.cf:2))",
+        " (reported in std::equals(42,arg2=42) ({dir}/main.cf:2:1))",
     )
 
 
@@ -188,9 +180,9 @@ import test_674
 test_674::test_not_nullable(null)
         """,
         "Value null for argument param of plugin test_674::test_not_nullable has incompatible type."
-        " Expected type: string (reported in test_674::test_not_nullable(null) ({dir}/main.cf:4))"
+        " Expected type: string (reported in test_674::test_not_nullable(null) ({dir}/main.cf:4:1))"
         "\ncaused by:"
-        "\n  Invalid value 'null', expected string (reported in test_674::test_not_nullable(null) ({dir}/main.cf:4))",
+        "\n  Invalid value 'null', expected string (reported in test_674::test_not_nullable(null) ({dir}/main.cf:4:1))",
     )
 
 
@@ -225,9 +217,9 @@ import test_674
 test_674::test_not_nullable_list(null)
         """,
         "Value null for argument param of plugin test_674::test_not_nullable_list has incompatible type."
-        " Expected type: int[] (reported in test_674::test_not_nullable_list(null) ({dir}/main.cf:4))"
+        " Expected type: int[] (reported in test_674::test_not_nullable_list(null) ({dir}/main.cf:4:1))"
         "\ncaused by:"
-        "\n  Invalid value 'null', expected int[] (reported in test_674::test_not_nullable_list(null) ({dir}/main.cf:4))",
+        "\n  Invalid value 'null', expected int[] (reported in test_674::test_not_nullable_list(null) ({dir}/main.cf:4:1))",
     )
 
 
@@ -249,20 +241,18 @@ def test_1778_context_as_kwarg_reject(snippetcompiler):
 std::generate_password("pw_id", 42, context=42)
         """,
         "std::generate_password() got an unexpected keyword argument: 'context' "
-        "(reported in std::generate_password('pw_id',42,context=42) ({dir}/main.cf:2))",
+        "(reported in std::generate_password('pw_id',42,context=42) ({dir}/main.cf:2:1))",
         autostd=True,
     )
 
 
 def test_1920_type_double_defined_plugin(snippetcompiler):
-    modpath = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "modules", "test_1920")
+    plugin_dir = os.path.join(snippetcompiler.venv.site_packages_dir, "inmanta_plugins", "test_1920")
     snippetcompiler.setup_for_error(
-        """
-import test_1920
-        """,
+        "import test_1920",
         "Type test_1920::some_name is already defined"
-        f" (original at ({modpath}/plugins/__init__.py:5))"
-        f" (duplicate at ({modpath}/model/_init.cf:1:16))",
+        f" (original at ({plugin_dir}/__init__.py:5))"
+        f" (duplicate at ({plugin_dir}/model/_init.cf:1:16))",
     )
 
 
@@ -273,8 +263,7 @@ def test_explicit_plugin_exception(snippetcompiler):
 import tests
 
 tests::raise_exception("%s")
-        """
-        % msg,
+        """ % msg,
     )
     try:
         compiler.do_compile()
@@ -286,20 +275,17 @@ tests::raise_exception("%s")
 
 
 def test_plugin_load_exception(snippetcompiler):
-    module: str = "test_plugin_load_error"
-    snippetcompiler.setup_for_snippet(f"import {module}")
-    modpath = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "modules", module)
-    expected: str = (
+    plugin_dir = os.path.join(snippetcompiler.venv.site_packages_dir, "inmanta_plugins", "test_plugin_load_error")
+    snippetcompiler.setup_for_error(
+        "import test_plugin_load_error",
         "Unable to load all plug-ins for module test_plugin_load_error:"
         "\n\tNameError while loading plugin module inmanta_plugins.test_plugin_load_error.invalid_code:"
-        f" name 'invalid_token_at_line_42' is not defined ({modpath}/plugins/invalid_code.py:42)"
+        f" name 'invalid_token_at_line_42' is not defined ({plugin_dir}/invalid_code.py:42)",
     )
-    with pytest.raises(CompilerException, match=re.escape(expected)):
-        compiler.do_compile()
 
 
 def test_3457_helpful_string(snippetcompiler, caplog):
-    with caplog.at_level(logging.DEBUG):
+    with caplog.at_level(LOG_LEVEL_TRACE):
         snippetcompiler.setup_for_snippet(
             """
 entity A:
@@ -315,9 +301,9 @@ a.other = A()
         compiler.do_compile()
     dir: str = snippetcompiler.project_dir
     message: str = (
-        "Unset value in python code in plugin at call: std::attr " f"({dir}/main.cf:7) (Will be rescheduled by compiler)"
+        "Unset value in python code in plugin at call: std::attr " f"({dir}/main.cf:7:1) (Will be rescheduled by compiler)"
     )
-    log_contains(caplog, "inmanta.ast.statements.call", logging.DEBUG, message)
+    log_contains(caplog, "inmanta.ast.statements.call", LOG_LEVEL_TRACE, message)
 
 
 def test_plugin_with_keyword_only_arguments(snippetcompiler) -> None:
@@ -374,13 +360,11 @@ def test_signature(snippetcompiler: "SnippetCompilationTest") -> None:
     """
     Test that the get_signature method of the plugins work as expected.
     """
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 # Import some modules which define plugins
 import catch_all_arguments
 import keyword_only_arguments
-        """
-    )
+        """)
     statements, _ = compiler.do_compile()
 
     # Get all plugins objects, we get them from the statements, and recognize them
@@ -407,8 +391,7 @@ def test_returned_types(snippetcompiler: "SnippetCompilationTest") -> None:
     """
     Test that the value returned from a plugin are validated correctly.
     """
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 import plugin_returned_type_validation
 
 plugin_returned_type_validation::as_any_explicit({"a": "a"})
@@ -416,8 +399,7 @@ plugin_returned_type_validation::as_any_implicit({"a": "a"})
 plugin_returned_type_validation::as_none(null)
 plugin_returned_type_validation::as_null(null)
 plugin_returned_type_validation::as_string("a")
-        """
-    )
+        """)
     compiler.do_compile()
 
 
@@ -426,13 +408,11 @@ def test_context_and_defaults(snippetcompiler: "SnippetCompilationTest") -> None
     Test that the usage of the context argument together with default
     values doesn't cause any issue
     """
-    snippetcompiler.setup_for_snippet(
-        """
+    snippetcompiler.setup_for_snippet("""
 import plugin_context_and_defaults
 
 plugin_context_and_defaults::func()
-        """
-    )
+        """)
     compiler.do_compile()
 
 
@@ -447,7 +427,7 @@ def test_inferred_signatures_logging(snippetcompiler: "SnippetCompilationTest", 
             """
 import plugin_native_types
             """,
-            ministd=True,
+            autostd=True,
         )
         compiler.do_compile()
 
@@ -532,64 +512,85 @@ for val in ["yes", "no"]:
     plugin_native_types::annotated_return_literal(val)   # type value: Annotated[Literal["yes", "no"], ModelType["response"]]
 end
         """,
-            ministd=True,
+            autostd=True,
         )
     compiler.do_compile()
 
-    main_dir = snippetcompiler.main
+    cf_file = snippetcompiler.main
     # Parameter to plugin has incompatible type
     ns = "plugin_native_types"
-    for plugin_name, plugin_value, error_message in [
+    for plugin_name, plugin_value, error_message_re in [
         (
             "union_single_type",
             123,
-            f"Value 123 for argument value of plugin {ns}::union_single_type has incompatible type. Expected type: string",
+            re.escape(
+                f"Value 123 for argument value of plugin {ns}::union_single_type has incompatible type. Expected type: string"
+                f" (reported in plugin_native_types::union_single_type(value=123) ({cf_file}:3:13))"
+            ),
         ),
         (
             "union_multiple_types",
             "[1, 2, 3]",
-            f"Value [1, 2, 3] for argument value of plugin {ns}::union_multiple_types has incompatible type."
-            " Expected type: Union[int,string]",
+            re.escape(
+                f"Value [1, 2, 3] for argument value of plugin {ns}::union_multiple_types has incompatible type."
+                " Expected type: Union[int,string]"
+                f" (reported in plugin_native_types::union_multiple_types(value=[1, 2, 3]) ({cf_file}:3:13))"
+            ),
         ),
         (
             "union_optional_1",
             1.2,
-            f"Value 1.2 for argument value of plugin {ns}::union_optional_1 has incompatible type."
-            f" Expected type: Union[int,string,std::Entity]?",
+            re.escape(
+                f"Value 1.2 for argument value of plugin {ns}::union_optional_1 has incompatible type."
+                f" Expected type: Union[int,string,std::Entity]?"
+                f" (reported in plugin_native_types::union_optional_1(value=1.2) ({cf_file}:3:13))"
+            ),
         ),
         (
             "union_optional_2",
             1.2,
-            f"Value 1.2 for argument value of plugin {ns}::union_optional_2 has incompatible type."
-            f" Expected type: Union[int,string,std::Entity]?",
+            re.escape(
+                f"Value 1.2 for argument value of plugin {ns}::union_optional_2 has incompatible type."
+                f" Expected type: Union[int,string,std::Entity]?"
+                f" (reported in plugin_native_types::union_optional_2(value=1.2) ({cf_file}:3:13))"
+            ),
         ),
         (
             "union_optional_3",
             1.2,
-            f"Value 1.2 for argument value of plugin {ns}::union_optional_3 has incompatible type."
-            f" Expected type: Union[int,string,std::Entity]?",
+            re.escape(
+                f"Value 1.2 for argument value of plugin {ns}::union_optional_3 has incompatible type."
+                f" Expected type: Union[int,string,std::Entity]?"
+                f" (reported in plugin_native_types::union_optional_3(value=1.2) ({cf_file}:3:13))"
+            ),
         ),
         (
             "union_optional_4",
             1.2,
-            f"Value 1.2 for argument value of plugin {ns}::union_optional_4 has incompatible type."
-            f" Expected type: Union[int,string,std::Entity]?",
+            re.escape(
+                f"Value 1.2 for argument value of plugin {ns}::union_optional_4 has incompatible type."
+                f" Expected type: Union[int,string,std::Entity]?"
+                f" (reported in plugin_native_types::union_optional_4(value=1.2) ({cf_file}:3:13))"
+            ),
         ),
         (
             "annotated_arg_entity",
             "plugin_native_types::AnotherEntity(another_value=1)",
             (
-                f"Value {ns}::AnotherEntity (instantiated at {main_dir}:3) for argument value of plugin "
-                f"{ns}::annotated_arg_entity has incompatible type. Expected type: {ns}::TestEntity "
-                f"(reported in {ns}::annotated_arg_entity(value=Construct({ns}::AnotherEntity)) ({main_dir}:3))"
+                rf"Value {ns}::AnotherEntity [0-9a-f]+ for argument value of plugin "
+                + re.escape(
+                    f"{ns}::annotated_arg_entity has incompatible type. Expected type: {ns}::TestEntity "
+                    f"(reported in {ns}::annotated_arg_entity(value=Construct({ns}::AnotherEntity)) ({cf_file}:3:13))"
+                )
             ),
         ),
         (
             "annotated_arg_literal",
             "'maybe'",
-            (
-                f"Value maybe for argument value of plugin {ns}::annotated_arg_literal has incompatible type. "
+            re.escape(
+                f"Value 'maybe' for argument value of plugin {ns}::annotated_arg_literal has incompatible type. "
                 f"Expected type: {ns}::response (reported in plugin_native_types::annotated_arg_literal(value='maybe')"
+                f" ({cf_file}:3:13))"
             ),
         ),
     ]:
@@ -598,11 +599,12 @@ end
             import plugin_native_types
             plugin_native_types::{plugin_name}(value={plugin_value})
             """,
-            ministd=True,
+            autostd=True,
         )
         with pytest.raises(RuntimeException) as exc_info:
             compiler.do_compile()
-        assert error_message in str(exc_info.value)
+        message = str(exc_info.value)
+        assert re.fullmatch(error_message_re, message), message
 
     # Return value of plugin has incompatible type
     for plugin_name, plugin_value, error_message in [
@@ -653,7 +655,7 @@ end
             "annotated_return_entity",
             "plugin_native_types::AnotherEntity(another_value=1)",
             (
-                f"Return value {ns}::AnotherEntity (instantiated at {main_dir}:3) of plugin {ns}::annotated_return_entity "
+                f"Return value {ns}::AnotherEntity (instantiated at {cf_file}:3) of plugin {ns}::annotated_return_entity "
                 f"has incompatible type. Expected type: {ns}::TestEntity"
             ),
         ),
@@ -671,7 +673,7 @@ end
             import plugin_native_types
             plugin_native_types::{plugin_name}(value={plugin_value})
             """,
-            ministd=True,
+            autostd=True,
         )
         with pytest.raises(WrappingRuntimeException) as exc_info:
             compiler.do_compile()
@@ -681,8 +683,8 @@ end
         """
         import plugin_invalid_union_type
         """,
-        ministd=True,
+        autostd=True,
     )
     with pytest.raises(InvalidTypeAnnotation) as exc_info:
         compiler.do_compile()
-    assert "Union type must be subscripted, got typing.Union" in str(exc_info.value)
+    assert "Union type must be subscripted, got <class 'typing.Union'>" in str(exc_info.value)

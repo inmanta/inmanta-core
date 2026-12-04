@@ -19,21 +19,28 @@ Contact: code@inmanta.com
 import contextlib
 import dataclasses
 import datetime
-import enum
 import itertools
-import json
 import uuid
 from collections import defaultdict
-from collections.abc import Mapping, Sequence, Set
+from collections.abc import Mapping, Set
 from dataclasses import dataclass
-from enum import StrEnum
-from typing import Optional, Self, cast
+from typing import Optional, cast
 
 import asyncpg
 
+import inmanta.types
 from inmanta import const, resources
-from inmanta.types import ResourceIdStr, ResourceType
+from inmanta.dto.resource_state import AgentStatus as AgentStatus  # noqa: F401
+from inmanta.dto.resource_state import Blocked as Blocked
+from inmanta.dto.resource_state import Compliance as Compliance
+from inmanta.dto.resource_state import HandlerResult as HandlerResult
+from inmanta.dto.resource_state import ResourceState as ResourceState
+from inmanta.dto.resource_state import get_compliance_status as get_compliance_status  # noqa: F401
+from inmanta.types import ResourceIdStr
 from inmanta.util.collections import BidirectionalManyMapping
+
+# The resource state types live in inmanta.dto.resource_state so that the DTOs do not depend on the scheduler. They stay
+# importable from here.
 
 
 class RequiresProvidesMapping(BidirectionalManyMapping["ResourceIdStr", "ResourceIdStr"]):
@@ -52,31 +59,6 @@ class RequiresProvidesMapping(BidirectionalManyMapping["ResourceIdStr", "Resourc
         return self.reverse_mapping()
 
 
-class Compliance(StrEnum):
-    """
-    Status of a resource's operational status with respect to its latest desired state, to the best of our knowledge.
-    COMPLIANT: The operational state complies to latest resource intent as far as we know.
-    HAS_UPDATE: The resource intent has been updated since latest deploy attempt (if any),
-        meaning we are not yet managing the new intent.
-    NON_COMPLIANT: The resource intent has not been updated since latest deploy attempt (if any)
-        but we have reason to believe operational state might not comply with latest resource intent,
-        based on a deploy attempt / compliance check for that intent.
-    UNDEFINED: The resource status is undefined, because it has an unknown attribute. i.e. undefined status <=> undefined
-        intent.
-    """
-
-    COMPLIANT = enum.auto()
-    HAS_UPDATE = enum.auto()
-    NON_COMPLIANT = enum.auto()
-    UNDEFINED = enum.auto()
-
-    def is_dirty(self) -> bool:
-        """
-        Return True iff the status indicates the resource is not up-to-date and is ready to be deployed.
-        """
-        return self in [Compliance.HAS_UPDATE, Compliance.NON_COMPLIANT]
-
-
 @dataclass(frozen=True)
 class ResourceIntent:
     resource_id: "ResourceIdStr"
@@ -90,102 +72,6 @@ class ResourceIntent:
         object.__setattr__(self, "id", resources.Id.parse_id(self.resource_id))
 
 
-class DeployResult(StrEnum):
-    """
-    The result of a resource's last (finished) deploy. This result may be for an older version than the latest desired state.
-    See Compliance for a resource's operational status with respect to its latest desired state.
-
-    NEW: Resource has never been deployed before.
-    DEPLOYED: Last resource deployment was successful.
-    FAILED: Last resource deployment was unsuccessful.
-    SKIPPED: Resource skipped deployment.
-    """
-
-    NEW = enum.auto()
-    DEPLOYED = enum.auto()
-    FAILED = enum.auto()
-    SKIPPED = enum.auto()
-
-    @classmethod
-    def from_handler_resource_state(cls, handler_resource_state: const.HandlerResourceState) -> "DeployResult":
-        match handler_resource_state:
-            case const.HandlerResourceState.deployed:
-                return DeployResult.DEPLOYED
-            case const.HandlerResourceState.skipped | const.HandlerResourceState.skipped_for_dependency:
-                return DeployResult.SKIPPED
-            case const.HandlerResourceState.failed | const.HandlerResourceState.unavailable:
-                return DeployResult.FAILED
-            case _ as resource_state:
-                raise Exception(f"Unexpected handler_resource_state {resource_state.name}")
-
-
-class AgentStatus(StrEnum):
-    """
-    The status of the agent responsible of a given resource.
-
-    STARTED: Agent has been started.
-    STOPPING: Agent is stopping.
-    STOPPED: Agent has been stopped (previously called PAUSED).
-    """
-
-    STARTED = enum.auto()
-    STOPPING = enum.auto()
-    STOPPED = enum.auto()
-
-
-class Blocked(StrEnum):
-    """
-    BLOCKED: The resource will retain its blocked status within this model version. For example: A resource that has unknowns
-         or depends on a resource with unknowns.
-    NOT_BLOCKED: The resource is not blocked
-    TEMPORARILY_BLOCKED: The resource is blocked but may recover within the same version.
-        Concretely it is waiting for its dependencies to deploy successfully.
-    """
-
-    BLOCKED = enum.auto()
-    NOT_BLOCKED = enum.auto()
-    TEMPORARILY_BLOCKED = enum.auto()
-
-    def db_value(self: "Blocked") -> "Blocked":
-        """
-        Convert this blocked status to one appropriate for writing to the database.
-
-        This method exists to work around #8541 until a proper solution can be devised.
-        """
-        # TODO[#8541]: also persist TEMPORARILY_BLOCKED in database
-        if self is Blocked.TEMPORARILY_BLOCKED:
-            return Blocked.NOT_BLOCKED
-        return self
-
-
-@dataclass
-class ResourceState:
-    """
-    State of a resource. Consists of multiple independent (mostly) state vectors that make up the final state.
-
-    :param last_deployed: when was this resource last deployed
-    """
-
-    # FIXME: review / finalize resource state. Based on draft design in
-    #   https://docs.google.com/presentation/d/1F3bFNy2BZtzZgAxQ3Vbvdw7BWI9dq0ty5c3EoLAtUUY/edit#slide=id.g292b508a90d_0_5
-    compliance: Compliance
-    last_deploy_result: DeployResult
-    blocked: Blocked
-    last_deployed: datetime.datetime | None
-
-    def is_dirty(self) -> bool:
-        """
-        Return True iff the status indicates the resource is not up-to-date and is ready to be deployed.
-        """
-        return self.compliance.is_dirty()
-
-    def copy(self: Self) -> Self:
-        """
-        Returns a copy of this resource state object.
-        """
-        return dataclasses.replace(self)
-
-
 @dataclass(kw_only=True)
 class ModelState:
     """
@@ -197,17 +83,13 @@ class ModelState:
 
     version: int
     intent: dict["ResourceIdStr", ResourceIntent] = dataclasses.field(default_factory=dict)
+    resource_sets: dict[Optional[str], set["ResourceIdStr"]] = dataclasses.field(default_factory=dict)
     requires: RequiresProvidesMapping = dataclasses.field(default_factory=RequiresProvidesMapping)
     resource_state: dict["ResourceIdStr", ResourceState] = dataclasses.field(default_factory=dict)
     # resources with a known or assumed difference between intent and actual state
     dirty: set["ResourceIdStr"] = dataclasses.field(default_factory=set)
     # group resources by agent to allow efficient triggering of a deploy for a single agent
     resources_by_agent: dict[str, set["ResourceIdStr"]] = dataclasses.field(default_factory=lambda: defaultdict(set))
-    # types per agent keeps track of which resource types live on which agent by doing a reference count
-    # the dict is agent_name -> resource_type -> resource_count
-    types_per_agent: dict[str, dict["ResourceType", int]] = dataclasses.field(
-        default_factory=lambda: defaultdict(lambda: defaultdict(lambda: 0))
-    )
 
     @classmethod
     async def create_from_db(
@@ -229,47 +111,49 @@ class ModelState:
             return None
 
         result = ModelState(version=last_processed_model_version)
-        resource_records: Sequence[Mapping[str, object]] = (
-            await data.Resource.get_resources_for_version_raw_with_persistent_state(
+        model: Optional[tuple[int, inmanta.types.ResourceSets[dict[str, object]]]] = (
+            await data.Resource.get_resources_for_version_raw(
                 environment=environment,
                 version=last_processed_model_version,
-                projection=["resource_id", "attributes", "attribute_hash"],
-                projection_persistent=[
-                    "is_orphan",
+                projection=("resource_id", "attributes", "attribute_hash"),
+                projection_persistent=(
+                    "orphaned_after",
                     "is_undefined",
                     "current_intent_attribute_hash",
                     "last_deployed_attribute_hash",
-                    "last_deploy_result",
+                    "last_handler_run",
+                    "last_handler_run_compliant",
                     "blocked",
                     "last_success",
-                    "last_deploy",
+                    "last_handler_run_at",
                     "last_produced_events",
-                ],
-                project_attributes=[
+                ),
+                project_attributes=(
                     "requires",
                     const.RESOURCE_ATTRIBUTE_SEND_EVENTS,
                     const.RESOURCE_ATTRIBUTE_RECEIVE_EVENTS,
-                ],
+                ),
                 connection=connection,
             )
         )
-        if not resource_records:
-            configuration_model: Optional[data.ConfigurationModel] = await data.ConfigurationModel.get_one(
-                environment=environment, version=last_processed_model_version, released=True, connection=connection
-            )
-            if configuration_model is None:
-                # the version does not exist at all (anymore)
-                return None
-            # otherwise it's simply an empty version => continue with normal flow
-        by_resource_id: Mapping[ResourceIdStr, Mapping[str, object]] = {
-            ResourceIdStr(cast(str, r["resource_id"])): r for r in resource_records
+        if not model:
+            # the version does not exist at all (anymore)
+            return None
+
+        # build intermediate lookup collection
+        type ResourceSetStr = Optional[str]
+        by_resource_id: Mapping[ResourceIdStr, tuple[ResourceSetStr, Mapping[str, object]]] = {
+            ResourceIdStr(cast(str, r["resource_id"])): (rs, r)
+            for rs, resource_records in model[1].items()
+            for r in resource_records
         }
-        for resource_id, res in by_resource_id.items():
+
+        for resource_id, (resource_set, res) in by_resource_id.items():
             # Populate state
 
             compliance_status: Compliance
-            last_deployed = cast(datetime.datetime, res["last_deploy"])
-            if res["is_orphan"]:
+            last_deployed = cast(datetime.datetime, res["last_handler_run_at"])
+            if res["orphaned_after"] is not None:
                 # it was marked as an orphan by the scheduler when (or sometime before) it read the version we're currently
                 # processing => exclude it from the model
                 continue
@@ -278,21 +162,22 @@ class ModelState:
                 # (scheduler is only writer)
                 compliance_status = Compliance.UNDEFINED
             elif (
-                DeployResult[res["last_deploy_result"]] is DeployResult.NEW
+                HandlerResult[res["last_handler_run"]] is HandlerResult.NEW
                 or res["last_deployed_attribute_hash"] is None
                 or res["current_intent_attribute_hash"] != res["last_deployed_attribute_hash"]
             ):
                 compliance_status = Compliance.HAS_UPDATE
-            elif DeployResult[res["last_deploy_result"]] is DeployResult.DEPLOYED:
+            elif res["last_handler_run_compliant"]:
                 compliance_status = Compliance.COMPLIANT
             else:
                 compliance_status = Compliance.NON_COMPLIANT
 
             resource_state = ResourceState(
                 compliance=compliance_status,
-                last_deploy_result=DeployResult[res["last_deploy_result"]],
+                last_handler_run=HandlerResult[res["last_handler_run"]],
                 blocked=Blocked[res["blocked"]],
                 last_deployed=last_deployed,
+                last_handler_run_compliant=res["last_handler_run_compliant"],
             )
             result.resource_state[resource_id] = resource_state
 
@@ -300,12 +185,14 @@ class ModelState:
             resource_intent = ResourceIntent(
                 resource_id=resource_id,
                 attribute_hash=res["attribute_hash"],
-                attributes=json.loads(res["attributes"]),
+                attributes=res["attributes"],
             )
             result.intent[resource_id] = resource_intent
 
-            # Populate types_per_agent
-            result.types_per_agent[resource_intent.id.agent_name][resource_intent.id.entity_type] += 1
+            # Populate resource sets
+            result.resource_sets.setdefault(resource_set, set()).add(resource_id)
+
+            # Populate resources_by_agent
             result.resources_by_agent[resource_intent.id.agent_name].add(resource_id)
 
             # Populate requires
@@ -321,7 +208,7 @@ class ModelState:
                     # Check whether the resource should be deployed because of an outstanding event.
                     last_success = res["last_success"] or const.DATETIME_MIN_UTC
                     for req in requires:
-                        req_res = by_resource_id[req]
+                        _, req_res = by_resource_id[req]
                         assert req_res is not None
                         last_produced_events = req_res["last_produced_events"]
                         if (
@@ -373,7 +260,7 @@ class ModelState:
         compliance_status: Compliance = (
             Compliance.COMPLIANT if known_compliant else Compliance.UNDEFINED if undefined else Compliance.HAS_UPDATE
         )
-        # Latest requires are not set yet, transitve blocked status are handled in update_transitive_state
+        # Latest requires are not set yet, transitive blocked status are handled in update_transitive_state
         blocked: Blocked = Blocked.BLOCKED if undefined else Blocked.NOT_BLOCKED
 
         already_known: bool = resource_intent.resource_id in self.intent
@@ -385,20 +272,20 @@ class ModelState:
             # we don't know the resource yet (/ anymore) => create it
             self.resource_state[resource] = ResourceState(
                 compliance=compliance_status,
-                last_deploy_result=DeployResult.DEPLOYED if known_compliant else DeployResult.NEW,
+                last_handler_run=HandlerResult.SUCCESSFUL if known_compliant else HandlerResult.NEW,
                 blocked=blocked,
                 last_deployed=last_deployed,
+                last_handler_run_compliant=True if compliance_status == Compliance.COMPLIANT else None,
             )
             if resource not in self.requires:
                 self.requires[resource] = set()
-            self.types_per_agent[resource_intent.id.agent_name][resource_intent.id.entity_type] += 1
             self.resources_by_agent[resource_intent.id.agent_name].add(resource)
         else:
             # we already know the resource => update relevant fields
             self.resource_state[resource].compliance = compliance_status
             # update deployment result only if we know it's compliant. Otherwise it is kept, representing latest result
             if known_compliant:
-                self.resource_state[resource].last_deploy_result = DeployResult.DEPLOYED
+                self.resource_state[resource].last_handler_run = HandlerResult.SUCCESSFUL
             # Override blocked status except if it was marked as blocked before. We can't unset it yet because a resource might
             # still be transitively blocked, which we'll deal with later, see note in docstring.
             # We do however override TEMPORARILY_BLOCKED because we want to give it another chance when it gets an update
@@ -412,11 +299,15 @@ class ModelState:
         else:
             self.dirty.discard(resource)
 
-    def update_requires(self, resource: "ResourceIdStr", requires: Set["ResourceIdStr"]) -> None:
+    def update_requires(self, resource: "ResourceIdStr", requires: Set["ResourceIdStr"]) -> bool:
         """
-        Update the requires relation for a resource. Updates the reverse relation accordingly.
+        Updates the requires relation for a resource, bidirectionally. In case of TEMPORARILY_BLOCKED resources, additionally
+        checks if the new requires are cause for unblocking. Returns True if the resource is unblocked in that manner.
 
-        When updating requires, also call update_transitive_state to ensure temporirly_blocked state is also updated
+        When updating requires in a model with undefined resources, make sure to also call update_transitive_state to ensure
+        BLOCKED state is also updated.
+
+        :return: True iff the resource becomes unblocked as a result of the new requires (TEMPORARILY_BLOCKED -> NOT_BLOCKED).
         """
         check_dependencies: bool = self.resource_state[resource].blocked is Blocked.TEMPORARILY_BLOCKED and bool(
             self.requires[resource] - requires
@@ -428,6 +319,8 @@ class ModelState:
         if check_dependencies and not self.should_skip_for_dependencies(resource):
             self.resource_state[resource].blocked = Blocked.NOT_BLOCKED
             self.dirty.add(resource)
+            return True
+        return False
 
     def drop(self, resource: "ResourceIdStr") -> None:
         """
@@ -442,9 +335,6 @@ class ModelState:
         with contextlib.suppress(KeyError):
             del self.requires.reverse_mapping()[resource]
 
-        self.types_per_agent[resource_intent.id.agent_name][resource_intent.id.entity_type] -= 1
-        if self.types_per_agent[resource_intent.id.agent_name][resource_intent.id.entity_type] == 0:
-            del self.types_per_agent[resource_intent.id.agent_name][resource_intent.id.entity_type]
         self.resources_by_agent[resource_intent.id.agent_name].discard(resource)
         if not self.resources_by_agent[resource_intent.id.agent_name]:
             del self.resources_by_agent[resource_intent.id.agent_name]
@@ -458,13 +348,7 @@ class ModelState:
         :param resource: The id of the resource to find the dependencies for
         """
         dependencies: Set[ResourceIdStr] = self.requires.get(resource, set())
-        return any(
-            # Determine based on latest deploy result rather than compliance status, because compliance status is unstable
-            # (e.g. HAS_UPDATE).
-            # Make sure to not skip on NEW (never deployed) resources, because they will not generate a discovery event.
-            self.resource_state[dep_id].last_deploy_result not in (DeployResult.DEPLOYED, DeployResult.NEW)
-            for dep_id in dependencies
-        )
+        return any(self.resource_state[dep_id].last_handler_run_compliant is False for dep_id in dependencies)
 
     def update_transitive_state(
         self,
@@ -627,7 +511,8 @@ class ModelState:
                 if is_hard_block:
                     is_blocked.add(to_be_blocked)
                 my_state = self.resource_state[to_be_blocked]
-                if my_state.blocked is not Blocked.BLOCKED:
+                if my_state.blocked is Blocked.BLOCKED:
+                    # The resource is already blocked and as such also its provides.
                     continue
                 else:
                     self._block_resource_transitive(to_be_blocked)

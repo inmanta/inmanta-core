@@ -17,7 +17,6 @@ Contact: code@inmanta.com
 """
 
 import abc
-import json
 import urllib.parse
 from abc import ABC
 from collections.abc import Sequence
@@ -27,7 +26,6 @@ from uuid import UUID
 
 from asyncpg import Record
 
-import inmanta.data
 from inmanta import const, data
 from inmanta.data import (
     APILIMIT,
@@ -48,7 +46,6 @@ from inmanta.data import (
     Parameter,
     ParameterOrder,
     QueryFilter,
-    Resource,
     ResourceAction,
     ResourceHistoryOrder,
     ResourceLogOrder,
@@ -56,19 +53,19 @@ from inmanta.data import (
     Scheduler,
     SimpleQueryBuilder,
     VersionedResourceOrder,
-    model,
 )
-from inmanta.data.model import (
-    BaseModel,
-    CompileReport,
-    DesiredStateLabel,
-    DesiredStateVersion,
-    Fact,
-    LatestReleasedResource,
-    PagingBoundaries,
-    ResourceHistory,
-    ResourceLog,
-)
+from inmanta.dto import agent as dto_agent
+from inmanta.dto import compile as dto_compile
+from inmanta.dto import discovery as dto_discovery
+from inmanta.dto import notification as dto_notification
+from inmanta.dto import parameter as dto_parameter
+from inmanta.dto import resource as dto_resource
+from inmanta.dto.compile import CompileReport
+from inmanta.dto.desiredstate import DesiredStateLabel, DesiredStateVersion
+from inmanta.dto.log import ResourceLog
+from inmanta.dto.paging import PagingBoundaries
+from inmanta.dto.parameter import Fact
+from inmanta.dto.resource import LatestReleasedResource, ResourceHistory
 from inmanta.protocol.exceptions import BadRequest
 from inmanta.protocol.return_value_meta import ReturnValueWithMeta
 from inmanta.resources import Id
@@ -87,7 +84,7 @@ from inmanta.server.validate_filter import (
     InvalidFilter,
     LogLevelFilter,
 )
-from inmanta.types import JsonType, ResourceIdStr, ResourceVersionIdStr, SimpleTypes
+from inmanta.types import BaseModel, ResourceIdStr, ResourceVersionIdStr, SimpleTypes
 from inmanta.util import datetime_iso_format
 
 T_ORDER = TypeVar("T_ORDER", bound=DatabaseOrderV2)
@@ -109,8 +106,8 @@ class RequestedPagingBoundaries:
 
     :param start: min boundary value (exclusive) for the requested page for the primary sort column.
     :param end: max boundary value (exclusive) for the requested page for the primary sort column.
-    :param first_id: min boundary value (exclusive) for requested the page for the secondary sort column, if there is one.
-    :param last_id: max boundary value (exclusive) for requested the page for the secondary sort column, if there is one.
+    :param first_id: min boundary value (exclusive) for the requested page for the secondary sort column, if there is one.
+    :param last_id: max boundary value (exclusive) for the requested page for the secondary sort column, if there is one.
     """
 
     def __init__(
@@ -478,7 +475,7 @@ class DataView(FilterValidator, Generic[T_ORDER, T_DTO], ABC):
         return limit
 
 
-class ResourceView(DataView[ResourceStatusOrder, model.LatestReleasedResource]):
+class ResourceView(DataView[ResourceStatusOrder, dto_resource.LatestReleasedResource]):
     def __init__(
         self,
         env: data.Environment,
@@ -503,28 +500,6 @@ class ResourceView(DataView[ResourceStatusOrder, model.LatestReleasedResource]):
         self.environment = env
         self.deploy_summary = deploy_summary
 
-        # Rewrite the filter to special case orphan handling
-        # We handle the non-orphan case by changing the query, so we don't need the filter
-        # This doesn't affect the paging links, as they use the raw filter
-
-        status_filter_type, status_filter_fields = self.filter.get("status", (None, {}))
-        assert status_filter_type is None or status_filter_type == inmanta.data.QueryType.COMBINED
-        assert isinstance(status_filter_fields, dict)
-        self.drop_orphans = "orphaned" in status_filter_fields.get(inmanta.data.QueryType.NOT_CONTAINS, []) or (
-            "orphaned" not in status_filter_fields.get(inmanta.data.QueryType.CONTAINS, ["orphaned"])
-        )
-
-        if self.drop_orphans:
-            # clean filter for orphans
-            try:
-                status_filter_fields.get(inmanta.data.QueryType.NOT_CONTAINS, []).remove("orphaned")
-                if not status_filter_fields.get(inmanta.data.QueryType.NOT_CONTAINS, []):
-                    del status_filter_fields[inmanta.data.QueryType.NOT_CONTAINS]
-                if not status_filter_fields:
-                    del self.filter["status"]
-            except ValueError:
-                pass
-
     @property
     def allowed_filters(self) -> dict[str, type[Filter]]:
         return {
@@ -541,89 +516,50 @@ class ResourceView(DataView[ResourceStatusOrder, model.LatestReleasedResource]):
         return {"deploy_summary": str(self.deploy_summary)}
 
     def get_base_query(self) -> SimpleQueryBuilder:
-        new_query_builder = SimpleQueryBuilder(
-            select_clause="SELECT *",
-            prelude=f"""
-               WITH latest_version AS (
+        prelude: str = f"""
+                WITH latest_version AS (
                     SELECT MAX(public.configurationmodel.version) as version
                     FROM public.configurationmodel
-                    WHERE public.configurationmodel.released=TRUE AND environment=$1
-                ), versioned_resource_state AS (
-                    SELECT
-                        rps.*,
-                        CASE
-                            -- try the cheap, trivial option first because the lookup has a big performance impact
-                            WHEN EXISTS (
-                                SELECT 1
-                                FROM resource AS r
-                                WHERE r.environment = rps.environment AND r.resource_id = rps.resource_id AND r.model = (
-                                    SELECT version FROM latest_version
-                                )
-                            ) THEN (SELECT version FROM latest_version)
-                            -- only if the resource does not exist in the latest released version, search for the latest
-                            -- version it does exist in
-                            ELSE (
-                                SELECT MAX(r.model)
-                                FROM resource AS r
-                                JOIN configurationmodel AS m
-                                    ON r.environment = m.environment AND r.model = m.version AND m.released = TRUE
-                                WHERE r.environment = rps.environment AND r.resource_id = rps.resource_id
-                            )
-                        END AS version
-                    FROM resource_persistent_state AS rps
-                    WHERE rps.environment = $1
-                ), result AS (
+                    WHERE public.configurationmodel.released AND environment=$1
+                ),
+                result AS (
                     SELECT
                         rps.resource_id,
                         r.attributes,
                         rps.resource_type,
                         rps.agent,
                         rps.resource_id_value,
-                        r.model,
+                        rscm.model,
                         rps.environment,
-                        (
-                            CASE
-                                -- The resource_persistent_state.last_non_deploying_status column is only populated for
-                                -- actual deployment operations to prevent locking issues. This case-statement calculates
-                                -- the correct state from the combination of the resource table and the
-                                -- resource_persistent_state table.
-                                WHEN r.model < (SELECT version FROM latest_version)
-                                    THEN 'orphaned'
-                                WHEN r.status::text IN('deploying', 'undefined', 'skipped_for_undefined')
-                                    -- The deploying, undefined and skipped_for_undefined states are not tracked in the
-                                    -- resource_persistent_state table.
-                                    THEN r.status::text
-                                WHEN rps.last_deployed_attribute_hash != r.attribute_hash
-                                    -- The hash changed since the last deploy -> new desired state
-                                    THEN r.status::text
-                                    -- No override required, use last known state from actual deployment
-                                    ELSE rps.last_non_deploying_status::text
-                            END
-                        ) as status
-                    FROM versioned_resource_state AS rps
-            -- LEFT join for trivial `COUNT(*)`. Not applicable when filtering orphans because left table contains orphans.
-                    {'' if self.drop_orphans else 'LEFT'} JOIN resource AS r
-                        ON r.environment = rps.environment
-                          AND r.resource_id = rps.resource_id
-           -- shortcut the version selection to the latest one iff we wish to exclude orphans
-           -- => no per-resource MAX required + wider index application
-                          AND r.model = {'(SELECT version FROM latest_version)' if self.drop_orphans else 'rps.version'}
-                    WHERE rps.environment = $1
+                        {const.SQL_RESOURCE_STATUS_SELECTOR} AS status
+                    FROM resource AS r
+                    CROSS JOIN latest_version AS lv
+                    INNER JOIN resource_persistent_state AS rps
+                        ON r.environment=rps.environment
+                        AND r.resource_id=rps.resource_id
+                    INNER JOIN resource_set_configuration_model AS rscm
+                        ON r.environment=rscm.environment
+                        AND r.resource_set=rscm.resource_set
+                        AND COALESCE(rps.orphaned_after, lv.version)=rscm.model
+                    WHERE r.environment=$1
                 )
-            """,
+            """
+        new_query_builder = SimpleQueryBuilder(
+            select_clause="SELECT *",
+            prelude=prelude,
             from_clause="FROM result AS r",
             values=[self.environment.id],
         )
         return new_query_builder
 
-    def construct_dtos(self, records: Sequence[Record]) -> Sequence[model.LatestReleasedResource]:
+    def construct_dtos(self, records: Sequence[Record]) -> Sequence[dto_resource.LatestReleasedResource]:
         dtos: Sequence[LatestReleasedResource] = [
-            model.LatestReleasedResource(
+            dto_resource.LatestReleasedResource(
                 resource_id=resource["resource_id"],
                 resource_version_id=resource["resource_id"] + ",v=" + str(resource["model"]),
                 id_details=data.Resource.get_details_from_resource_id(resource["resource_id"]),
                 status=resource["status"],
-                requires=json.loads(resource["attributes"]).get("requires", []),
+                requires=resource["attributes"].get("requires", []),
             )
             for resource in records
             if resource["attributes"]  # filter out bad joins
@@ -631,7 +567,7 @@ class ResourceView(DataView[ResourceStatusOrder, model.LatestReleasedResource]):
         return dtos
 
 
-class ResourcesInVersionView(DataView[VersionedResourceOrder, model.VersionedResource]):
+class ResourcesInVersionView(DataView[VersionedResourceOrder, dto_resource.VersionedResource]):
     def __init__(
         self,
         environment: data.Environment,
@@ -670,20 +606,23 @@ class ResourcesInVersionView(DataView[VersionedResourceOrder, model.VersionedRes
 
     def get_base_query(self) -> SimpleQueryBuilder:
         query_builder = SimpleQueryBuilder(
-            select_clause="SELECT resource_id, attributes, resource_type, agent, resource_id_value, environment",
-            from_clause=f" FROM {data.Resource.table_name()}",
-            filter_statements=["environment = $1", "model = $2"],
+            select_clause="SELECT r.resource_id, r.attributes, r.resource_type, r.agent, r.resource_id_value, r.environment",
+            from_clause=""" FROM resource AS r
+            INNER JOIN resource_set_configuration_model AS rscm
+                ON r.environment=rscm.environment
+                AND r.resource_set=rscm.resource_set""",
+            filter_statements=["r.environment=$1", "rscm.model=$2"],
             values=[self.environment.id, self.version],
         )
         return query_builder
 
-    def construct_dtos(self, records: Sequence[Record]) -> Sequence[model.VersionedResource]:
+    def construct_dtos(self, records: Sequence[Record]) -> Sequence[dto_resource.VersionedResource]:
         return [
-            model.VersionedResource(
+            dto_resource.VersionedResource(
                 resource_id=versioned_resource["resource_id"],
                 resource_version_id=versioned_resource["resource_id"] + f",v={self.version}",
                 id_details=data.Resource.get_details_from_resource_id(versioned_resource["resource_id"]),
-                requires=json.loads(versioned_resource["attributes"]).get("requires", []),  # todo: broken
+                requires=versioned_resource["attributes"].get("requires", []),
             )
             for versioned_resource in records
         ]
@@ -738,7 +677,7 @@ class CompileReportView(DataView[CompileReportOrder, CompileReport]):
         )
         return query_builder
 
-    def construct_dtos(self, records: Sequence[Record]) -> Sequence[model.CompileReport]:
+    def construct_dtos(self, records: Sequence[Record]) -> Sequence[dto_compile.CompileReport]:
         return [
             CompileReport(
                 id=compile["id"],
@@ -751,17 +690,16 @@ class CompileReportView(DataView[CompileReportOrder, CompileReport]):
                 version=compile["version"],
                 do_export=compile["do_export"],
                 force_update=compile["force_update"],
-                metadata=json.loads(compile["metadata"]) if compile["metadata"] else {},
-                environment_variables=(
-                    json.loads(compile["used_environment_variables"]) if compile["used_environment_variables"] else {}
-                ),
-                requested_environment_variables=json.loads(compile["requested_environment_variables"]),
-                mergeable_environment_variables=json.loads(compile["mergeable_environment_variables"]),
+                metadata=compile["metadata"] or {},
+                environment_variables=compile["used_environment_variables"] or {},
+                requested_environment_variables=compile["requested_environment_variables"],
+                mergeable_environment_variables=compile["mergeable_environment_variables"],
                 partial=compile["partial"],
                 removed_resource_sets=compile["removed_resource_sets"],
                 exporter_plugin=compile["exporter_plugin"],
                 notify_failed_compile=compile["notify_failed_compile"],
                 failed_compile_message=compile["failed_compile_message"],
+                links=cast(dict[str, list[str]], compile.get("links", {})),
             )
             for compile in records
         ]
@@ -809,7 +747,7 @@ class DesiredStateVersionView(DataView[DesiredStateVersionOrder, DesiredStateVer
                                            version_info -> 'export_metadata' ->> 'type' as type,
                                           (CASE WHEN cm.version = {scheduled_version} THEN 'active'
                                               WHEN cm.version > {scheduled_version} THEN 'candidate'
-                                              WHEN cm.version < {scheduled_version} AND cm.released=TRUE THEN 'retired'
+                                              WHEN cm.version < {scheduled_version} AND cm.released THEN 'retired'
                                               ELSE 'skipped_candidate'
                                           END) as status,
                                           cm.released as released""",
@@ -881,16 +819,19 @@ class ResourceHistoryView(DataView[ResourceHistoryOrder, ResourceHistory]):
                 WITH resourcewithsequenceids AS (
                   SELECT
                     attribute_hash,
-                    model,
+                    rscm.model,
                     attributes,
                     date,
                     ROW_NUMBER() OVER (ORDER BY date) - ROW_NUMBER() OVER (
                       PARTITION BY attribute_hash
                       ORDER BY date
                     ) AS seqid
-                  FROM resource JOIN configurationmodel cm
-                    ON resource.model = cm.version AND resource.environment = cm.environment
-                  WHERE resource.environment = $1 AND resource_id = $2 AND cm.released = TRUE
+                  FROM resource AS r
+                  INNER JOIN resource_set_configuration_model AS rscm
+                    ON r.resource_set=rscm.resource_set AND r.environment=rscm.environment
+                  INNER JOIN configurationmodel AS cm
+                    ON rscm.environment=cm.environment AND rscm.model=cm.version
+                  WHERE r.environment=$1 AND r.resource_id=$2 AND cm.released
                 )
             """,
             select_clause="SELECT attribute_hash, date, attributes, model",
@@ -913,22 +854,13 @@ class ResourceHistoryView(DataView[ResourceHistoryOrder, ResourceHistory]):
         return query_builder
 
     def construct_dtos(self, records: Sequence[Record]) -> Sequence[ResourceHistory]:
-        def get_attributes(record: Record) -> JsonType:
-            attributes = json.loads(record["attributes"])
-            if "version" not in attributes:
-                # Due to a bug, the version field has always been present in the attributes dictionary.
-                # This bug has been fixed in the database. For backwards compatibility reason we here make sure that the
-                # version field is present in the attributes dictionary served out via the API.
-                attributes["version"] = record["model"]
-            return attributes
-
         return [
             ResourceHistory(
                 resource_id=self.rid,
                 attribute_hash=record["attribute_hash"],
-                attributes=get_attributes(record),
+                attributes=record["attributes"],
                 date=record["date"],
-                requires=[Id.parse_id(rid).resource_str() for rid in json.loads(record["attributes"]).get("requires", [])],
+                requires=[Id.parse_id(rid).resource_str() for rid in record["attributes"].get("requires", [])],
             )
             for record in records
         ]
@@ -986,15 +918,11 @@ class ResourceLogsView(DataView[ResourceLogOrder, ResourceLog]):
                 -- Get all resource action in the given environment for the given resource_id
                 WITH actions AS (
                     SELECT  ra.*
-                    FROM {Resource.table_name()} AS r INNER JOIN resourceaction_resource AS rr ON (
-                                                          r.environment=rr.environment
-                                                          AND r.resource_id=rr.resource_id
-                                                          AND r.model=rr.resource_version
-                                                      )
-                                                      INNER JOIN {ResourceAction.table_name()} AS ra ON (
-                                                          rr.resource_action_id=ra.action_id
-                                                      )
-                    WHERE r.environment=$1 AND r.resource_id=$2
+                    FROM resourceaction_resource AS rr
+                    INNER JOIN  {ResourceAction.table_name()} AS ra
+                        ON rr.environment=ra.environment
+                        AND rr.resource_action_id=ra.action_id
+                    WHERE rr.environment=$1 AND rr.resource_id=$2
                 )
             """,
             select_clause="SELECT action_id, action, timestamp, unnested_message",
@@ -1017,7 +945,7 @@ class ResourceLogsView(DataView[ResourceLogOrder, ResourceLog]):
     def construct_dtos(self, records: Sequence[Record]) -> Sequence[ResourceLog]:
         logs = []
         for record in records:
-            message = json.loads(record["unnested_message"])
+            message = record["unnested_message"]
             logs.append(
                 ResourceLog(
                     action_id=record["action_id"],
@@ -1084,14 +1012,14 @@ class FactsView(DataView[FactOrder, Fact]):
                 source=fact["source"],
                 updated=fact["updated"],
                 resource_id=fact["resource_id"],
-                metadata=json.loads(fact["metadata"]) if fact["metadata"] else None,
+                metadata=fact["metadata"],
                 environment=fact["environment"],
             )
             for fact in records
         ]
 
 
-class NotificationsView(DataView[NotificationOrder, model.Notification]):
+class NotificationsView(DataView[NotificationOrder, dto_notification.Notification]):
     def __init__(
         self,
         environment: data.Environment,
@@ -1135,9 +1063,9 @@ class NotificationsView(DataView[NotificationOrder, model.Notification]):
             values=[self.environment.id],
         )
 
-    def construct_dtos(self, records: Sequence[Record]) -> Sequence[model.Notification]:
+    def construct_dtos(self, records: Sequence[Record]) -> Sequence[dto_notification.Notification]:
         return [
-            model.Notification(
+            dto_notification.Notification(
                 id=notification["id"],
                 title=notification["title"],
                 message=notification["message"],
@@ -1147,12 +1075,13 @@ class NotificationsView(DataView[NotificationOrder, model.Notification]):
                 cleared=notification["cleared"],
                 uri=notification["uri"],
                 environment=notification["environment"],
+                compile_id=notification["compile_id"],
             )
             for notification in records
         ]
 
 
-class ParameterView(DataView[ParameterOrder, model.Parameter]):
+class ParameterView(DataView[ParameterOrder, dto_parameter.Parameter]):
     def __init__(
         self,
         environment: data.Environment,
@@ -1194,27 +1123,27 @@ class ParameterView(DataView[ParameterOrder, model.Parameter]):
             values=[self.environment.id],
         )
 
-    def construct_dtos(self, records: Sequence[Record]) -> Sequence[model.Parameter]:
+    def construct_dtos(self, records: Sequence[Record]) -> Sequence[dto_parameter.Parameter]:
         return [
-            model.Parameter(
+            dto_parameter.Parameter(
                 id=parameter["id"],
                 name=parameter["name"],
                 value=parameter["value"],
                 source=parameter["source"],
                 updated=parameter["updated"],
-                metadata=json.loads(parameter["metadata"]) if parameter["metadata"] else None,
+                metadata=parameter["metadata"],
                 environment=parameter["environment"],
             )
             for parameter in records
         ]
 
 
-class AgentView(DataView[AgentOrder, model.Agent]):
+class AgentView(DataView[AgentOrder, dto_agent.Agent]):
     def __init__(
         self,
         environment: data.Environment,
         limit: Optional[int] = None,
-        sort: str = "resource_type.desc",
+        sort: str = "name.desc",
         start: Optional[Union[datetime, bool, str]] = None,
         end: Optional[Union[datetime, bool, str]] = None,
         first_id: Optional[str] = None,
@@ -1254,7 +1183,6 @@ class AgentView(DataView[AgentOrder, model.Agent]):
         base = SimpleQueryBuilder(
             select_clause=f"""SELECT a.name,
                                      a.environment,
-                                     a.last_failover,
                                      a.paused,
                                      a.unpause_on_resume,
                                      NULL AS process_name,
@@ -1265,10 +1193,9 @@ class AgentView(DataView[AgentOrder, model.Agent]):
                                                  THEN 'paused'
                                              WHEN EXISTS(
                                                  SELECT 1
-                                                 FROM {data.Agent.table_name()} AS a_inner
+                                                 FROM {data.SchedulerSession.table_name()} AS a_inner
                                                  WHERE a_inner.environment=$1
-                                                       AND a_inner.name=$2
-                                                       AND a_inner.id_primary IS NOT NULL
+                                                       AND a_inner.expired IS NULL
                                              )
                                                  THEN 'up'
                                                  ELSE 'down'
@@ -1293,12 +1220,11 @@ class AgentView(DataView[AgentOrder, model.Agent]):
             )
         return base
 
-    def construct_dtos(self, records: Sequence[Record]) -> Sequence[model.Agent]:
+    def construct_dtos(self, records: Sequence[Record]) -> Sequence[dto_agent.Agent]:
         return [
-            model.Agent(
+            dto_agent.Agent(
                 name=agent["name"],
                 environment=agent["environment"],
-                last_failover=agent["last_failover"],
                 paused=agent["paused"],
                 unpause_on_resume=agent["unpause_on_resume"],
                 process_id=agent["process_id"],
@@ -1309,7 +1235,7 @@ class AgentView(DataView[AgentOrder, model.Agent]):
         ]
 
 
-class DiscoveredResourceView(DataView[DiscoveredResourceOrder, model.DiscoveredResource]):
+class DiscoveredResourceView(DataView[DiscoveredResourceOrder, dto_discovery.DiscoveredResourceOutput]):
     def __init__(
         self,
         environment: data.Environment,
@@ -1336,6 +1262,9 @@ class DiscoveredResourceView(DataView[DiscoveredResourceOrder, model.DiscoveredR
         Return the specification of the allowed filters, see FilterValidator
         """
         return {
+            "resource_type": ContainsPartialFilter,
+            "agent": ContainsPartialFilter,
+            "resource_id_value": ContainsPartialFilter,
             "managed": BooleanEqualityFilter,
         }
 
@@ -1350,19 +1279,18 @@ class DiscoveredResourceView(DataView[DiscoveredResourceOrder, model.DiscoveredR
                 SELECT
                     dr.environment,
                     dr.discovered_resource_id,
+                    dr.resource_type,
+                    dr.agent,
+                    dr.resource_id_value,
                     dr.values,
                     (rps_1.resource_id IS NOT NULL) AS managed,
-                    rps_2.resource_id AS discovery_resource_id
+                    dr.discovery_resource_id
 
                 FROM {data.DiscoveredResource.table_name()} as dr
 
                 -- Retrieve the corresponding managed resource id (if any)
                 LEFT JOIN {data.ResourcePersistentState.table_name()} rps_1
                 ON dr.environment=rps_1.environment AND dr.discovered_resource_id = rps_1.resource_id
-
-                -- Retrieve the id of the resource responsible for discovering this resource
-                LEFT JOIN {data.ResourcePersistentState.table_name()} rps_2
-                ON dr.environment=rps_2.environment AND dr.discovery_resource_id = rps_2.resource_id
 
                 WHERE dr.environment = $1
             )
@@ -1374,17 +1302,20 @@ class DiscoveredResourceView(DataView[DiscoveredResourceOrder, model.DiscoveredR
 
     def construct_dtos(self, records: Sequence[Record]) -> Sequence[dict[str, str]]:
         return [
-            model.DiscoveredResource(
-                discovered_resource_id=res["discovered_resource_id"],
-                values=json.loads(res["values"]),
+            dto_discovery.DiscoveredResourceOutput(
+                discovered_resource_id=rid.resource_str(),
+                resource_type=rid.entity_type,
+                agent=rid.agent_name,
+                resource_id_value=rid.attribute_value,
+                values=res["values"],
                 managed_resource_uri=(
                     f"/api/v2/resource/{urllib.parse.quote(str(res['discovered_resource_id']), safe='')}"
                     if res["managed"]
                     else None
                 ),
-                discovery_resource_id=res["discovery_resource_id"] if res["discovery_resource_id"] else None,
+                discovery_resource_id=res["discovery_resource_id"],
             ).model_dump()
-            for res in records
+            for rid, res in ((Id.parse_id(res["discovered_resource_id"]), res) for res in records)
         ]
 
 

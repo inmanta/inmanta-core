@@ -16,23 +16,31 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import configparser
+import gc
 import json
 import logging
 import os
+import re
+import uuid
 from collections.abc import Mapping
 from typing import Optional
 
 import pytest
 
-import inmanta.resources
-from inmanta import config, const, module
-from inmanta.ast import CompilerException, ExternalException
+import inmanta.compiler as compiler
+import inmanta.compiler.config as compiler_config
+from inmanta import config, const, module, util
+from inmanta.agent.code_manager import CodeManager
+from inmanta.ast import CompilerException, ExternalException, RuntimeException
 from inmanta.const import ResourceState
 from inmanta.data import Environment, Resource
-from inmanta.export import DependencyCycleException
+from inmanta.export import Exporter, ExportFailedException
+from inmanta.module import InmantaModuleRequirement
 from inmanta.server import SLICE_RESOURCE
 from inmanta.server.server import Server
-from utils import LogSequence
+from packaging.version import Version
+from utils import LogSequence, PipIndex, create_python_package
 
 
 async def assert_resource_set_assignment(environment, assignment: dict[str, Optional[str]]) -> None:
@@ -43,10 +51,63 @@ async def assert_resource_set_assignment(environment, assignment: dict[str, Opti
     :param assignment: Map the value of name attribute of resource Res to the resource set that resource is expected to
                        belong to.
     """
-    resources = await Resource.get_resources_in_latest_version(environment=environment)
+    resources = await Resource.get_resources_in_latest_version_as_dto(environment=environment)
     assert len(resources) == len(assignment)
     actual_assignment = {r.attributes["key"]: r.resource_set for r in resources}
     assert actual_assignment == assignment
+
+
+def test_export_runs_with_relaxed_gc_thresholds(snippetcompiler, monkeypatch) -> None:
+    """
+    Generating resources keeps the relaxed GC thresholds of the compile, and the defaults are restored afterwards.
+    """
+    snippetcompiler.setup_for_snippet(
+        """\
+        import exp
+
+        exp::Test(name="a", agent="x")
+        """,
+        autostd=True,
+        project_requires=[module.InmantaModuleRequirement.parse("std>=6.1")],
+    )
+    original_thresholds = gc.get_threshold()
+    thresholds_during_export: list[tuple[int, ...]] = []
+    load_resources = Exporter._load_resources
+
+    def recording_load_resources(self: Exporter, *args: object, **kwargs: object) -> None:
+        thresholds_during_export.append(gc.get_threshold())
+        load_resources(self, *args, **kwargs)
+
+    monkeypatch.setattr(Exporter, "_load_resources", recording_load_resources)
+
+    snippetcompiler.do_export()
+
+    assert thresholds_during_export == [(compiler_config.gc_gen0_threshold.get(), *compiler.COMPILE_GC_OLD_GEN_THRESHOLDS)]
+    assert gc.get_threshold() == original_thresholds
+
+
+def test_ignored_resources_logged_per_type(snippetcompiler, caplog) -> None:
+    """
+    Resources that request to be ignored are summarized in one info line per resource type, not one line each.
+    """
+    snippetcompiler.setup_for_snippet(
+        """\
+        import exp
+
+        exp::Test(name="a", agent="x", managed=false)
+        exp::Test(name="b", agent="x", managed=false)
+        exp::Test(name="c", agent="x")
+        """,
+        autostd=True,
+        project_requires=[module.InmantaModuleRequirement.parse("std>=6.1")],
+    )
+
+    with caplog.at_level(logging.INFO, logger="inmanta.export"):
+        _version, json_value = snippetcompiler.do_export()
+
+    assert len(json_value) == 1
+    ignored_messages = [r.getMessage() for r in caplog.records if r.name == "inmanta.export" and "gnor" in r.getMessage()]
+    assert ignored_messages == ["Ignored 2 resources of type exp::Test because they requested to be ignored"]
 
 
 def test_attribute_mapping_export(snippetcompiler):
@@ -81,7 +142,7 @@ def test_attribute_mapping_export(snippetcompiler):
     assert resources == {
         "a": {
             "mapped": "mapped_value_a",
-            const.RESOURCE_ATTRIBUTE_SEND_EVENTS: False,
+            const.RESOURCE_ATTRIBUTE_SEND_EVENTS: True,
             const.RESOURCE_ATTRIBUTE_RECEIVE_EVENTS: True,
         },
         "b": {
@@ -294,20 +355,15 @@ async def test_server_export(snippetcompiler, server: Server, client, environmen
     assert len(result.result["versions"]) == 1
     assert result.result["versions"][0]["total"] == 1
 
-    version = result.result["versions"][0]["version"]
     result = await client.get_version(tid=environment, id=result.result["versions"][0]["version"])
     assert result.code == 200
-
-    for res in result.result["resources"]:
-        res["attributes"]["id"] = res["id"]
-        resource = inmanta.resources.Resource.deserialize(res["attributes"])
-        assert resource.version == resource.id.version == version
 
     resources = await server.get_slice(SLICE_RESOURCE).get_resources_in_latest_version(
         environment=await Environment.get_by_id(environment)
     )
-
-    assert resources[0].attributes["version"] == version
+    assert len(resources) == len(result.result["resources"])
+    assert len(resources) == 1
+    assert resources[0].resource_id == result.result["resources"][0]["resource_id"]
 
 
 async def test_dict_export_server(snippetcompiler, server, client, environment):
@@ -329,8 +385,99 @@ a = exp::Test2(mydict={"a":"b"}, mylist=["a","b"])
     assert result.result["versions"][0]["total"] == 1
 
 
+async def test_project_constraints_at_exporter_boundary(snippetcompiler, server, client, environment, tmpdir):
+    """
+    Test that constraints set in the requirements.txt of the project are propagated into the agent's EnvBlueprint
+    during the export flow.
+    """
+    index: PipIndex = PipIndex(str(tmpdir.join("index")))
+    for name in ("dependency_package", "other_package"):
+        for v in ("1.0.0", "2.0.0"):
+            create_python_package(
+                name,
+                Version(v),
+                str(tmpdir.join(f"{name}-{v}")),
+                publish_index=index,
+            )
+
+    config.Config.set("config", "environment", environment)
+    snippetcompiler.setup_for_snippet(
+        """
+import many_dependencies
+
+a = many_dependencies::Test(name="my_test_resource")
+""",
+        autostd=True,
+        index_url=index.url,
+    )
+
+    await snippetcompiler.do_export_and_deploy()
+
+    result = await client.list_versions(tid=environment)
+    assert result.code == 200
+    assert len(result.result["versions"]) == 1
+    assert result.result["versions"][0]["total"] == 1
+
+    codemanager = CodeManager()
+    module_install_specs = await codemanager.get_code(environment=uuid.UUID(environment), model_version=1, agent_name="agent")
+
+    # The project sets no constraints. The agents still pin std, the only package installed module of the model version.
+    std_pin = f"inmanta-module-std=={snippetcompiler.project.modules['std'].version}"
+    for module_install_spec in module_install_specs:
+        assert module_install_spec.blueprint.constraints == std_pin
+
+    # many_dependencies is a V1 module declaring both a python requirement and a requirement on another inmanta module.
+    # It is transported as an editable install module, so its requirements are not carried on the blueprint: they sit in
+    # the setup.cfg composed for it, which pip resolves when it installs the rebuilt package. Only the python
+    # requirements, i.e. the contents of its requirements.txt, end up there: the `requires` section of its module.yml
+    # lists inmanta modules, which are not necessarily distributed as python packages.
+    specs_by_module = {spec.module_name: spec for spec in module_install_specs}
+    (many_dependencies,) = specs_by_module["many_dependencies"].blueprint.editable_modules
+    assert specs_by_module["many_dependencies"].blueprint.requirements == []
+    setup_cfg = configparser.ConfigParser()
+    setup_cfg.read_string(dict(many_dependencies.files)["setup.cfg"].decode("utf-8"))
+    assert sorted(setup_cfg.get("options", "install_requires").strip().split("\n")) == [
+        "inmanta-module-v2-module==1.2.3",
+        "jinja2~=3.2.1",
+    ]
+
+    constraints = [
+        "dependency-package<2.0.0",
+        "other-package<2.0.0",
+    ]
+
+    snippetcompiler.setup_for_snippet(
+        """
+import many_dependencies
+
+a = many_dependencies::Test(name="my_test_resource")
+""",
+        autostd=True,
+        python_requires=[util.parse_requirement(requirement=constraint) for constraint in constraints],
+        index_url=index.url,
+    )
+
+    await snippetcompiler.do_export_and_deploy()
+
+    result = await client.list_versions(tid=environment)
+    assert result.code == 200
+    assert len(result.result["versions"]) == 2
+    assert result.result["versions"][1]["total"] == 1
+
+    module_install_specs = await codemanager.get_code(environment=uuid.UUID(environment), model_version=2, agent_name="agent")
+    for module_install_spec in module_install_specs:
+        assert module_install_spec.blueprint.constraints == "\n".join([*constraints, std_pin])
+
+
 async def test_old_compiler(server, client, environment):
-    result = await client.put_version(tid=environment, version=123456, resources=[], unknowns=[], version_info={})
+    result = await client.put_version(
+        tid=environment,
+        version=123456,
+        resources=[],
+        unknowns=[],
+        version_info={},
+        module_version_info={},
+    )
     assert result.code == 400
 
 
@@ -384,7 +531,7 @@ b = exp::Test2(name="idb", mydict={"a": "b"}, mylist=["a", tests::unknown()])
     assert status["exp::Test2[agenta,name=idb]"] == ResourceState.undefined
 
 
-def test_1934_cycle_in_dep_mgmr(snippetcompiler):
+async def test_1934_cycle_in_dep_mgmr(snippetcompiler, server, environment):
     snippetcompiler.setup_for_snippet(
         """
 import exp
@@ -395,8 +542,8 @@ a.requires += b
 """,
         autostd=True,
     )
-    with pytest.raises(DependencyCycleException):
-        snippetcompiler.do_export()
+    with pytest.raises(ExportFailedException, match="The requires relationships of the resources contain a cycle"):
+        await snippetcompiler.do_export_and_deploy()
 
 
 def test_bad_value_in_dep_mgmr(snippetcompiler):
@@ -425,22 +572,6 @@ a = exp::RequiresTest(do_break=2)
         Exception,
         match="A dependency manager inserted the object <object object at .*> of type <class 'object'> "
         "into a requires relation. However, only string, Resource or Id are allowable types",
-    ):
-        snippetcompiler.do_export()
-
-
-def test_bad_value_in_dep_mgmr_3(snippetcompiler):
-    snippetcompiler.setup_for_snippet(
-        """
-import exp
-
-a = exp::RequiresTest(do_break=3)
-""",
-        autostd=True,
-    )
-    with pytest.raises(
-        Exception,
-        match="A dependency manager inserted a resource id without version this is not allowed aa::Bbbb\\[agent,name=agent\\]",
     ):
         snippetcompiler.do_export()
 
@@ -529,7 +660,10 @@ exp::Test3(
     )
 
 
-@pytest.mark.parametrize("soft_delete", [True, False])
+@pytest.mark.parametrize(
+    "soft_delete",
+    [True, False],
+)
 async def test_resource_set(snippetcompiler, modules_dir: str, environment, client, agent, soft_delete: bool) -> None:
     """
     Test that resource sets are exported correctly, when a full compile or an incremental compile is done.
@@ -801,6 +935,73 @@ std::ResourceSet(name="resource_set_3", resources=[d, e])
         },
     )
 
+    # Partial compile
+    await export_model(
+        model="""
+        import test_resources
+
+
+        a = test_resources::Resource(value="A2", agent="A", key="the_resource_a")
+        c2 = test_resources::Resource(value="A", agent="A", key="the_resource_c2")
+        f = test_resources::Resource(value="A", agent="A", key="the_resource_f")
+        std::ResourceSet(name="resource_set_1", resources=[a,c2])
+        std::ResourceSet(name="resource_set_4", resources=[f])
+        std::ResourceSet(name="resource_set_3", resources=[])
+                """,
+        partial_compile=True,
+    )
+    await assert_resource_set_assignment(
+        environment,
+        assignment={
+            "the_resource_a": "resource_set_1",
+            "the_resource_c2": "resource_set_1",
+            "the_resource_f": "resource_set_4",
+            "the_resource_z": None,
+        },
+    )
+
+
+async def test_partial_export_removes_resource_required_by_other_resource_set(snippetcompiler, environment) -> None:
+    """
+    Verify that the export fails when a partial compile removes a resource that is required by a resource in a resource
+    set that is not part of that partial compile.
+    """
+    snippetcompiler.setup_for_snippet(
+        """
+import test_resources
+
+a = test_resources::Resource(value="A", agent="A", key="the_resource_a")
+b = test_resources::Resource(value="A", agent="A", key="the_resource_b")
+a.requires += b
+std::ResourceSet(name="resource_set_a", resources=[a])
+std::ResourceSet(name="resource_set_b", resources=[b])
+        """,
+        autostd=True,
+    )
+    await snippetcompiler.do_export_and_deploy()
+    await assert_resource_set_assignment(
+        environment,
+        assignment={"the_resource_a": "resource_set_a", "the_resource_b": "resource_set_b"},
+    )
+
+    snippetcompiler.setup_for_snippet(
+        """
+import test_resources
+
+std::ResourceSet(name="resource_set_b", resources=[])
+        """,
+        autostd=True,
+    )
+    with pytest.raises(
+        ExportFailedException,
+        match=re.escape("test_resources::Resource[A,key=the_resource_a] -> test_resources::Resource[A,key=the_resource_b]"),
+    ):
+        await snippetcompiler.do_export_and_deploy(partial_compile=True)
+    await assert_resource_set_assignment(
+        environment,
+        assignment={"the_resource_a": "resource_set_a", "the_resource_b": "resource_set_b"},
+    )
+
 
 def test_attribute_value_of_id_has_str_type(snippetcompiler):
     """
@@ -826,16 +1027,16 @@ def test_attribute_value_of_id_has_str_type(snippetcompiler):
     assert id_attribute_value == "123"
 
 
-async def test_export_duplicate(resource_container, snippetcompiler):
+async def test_export_duplicate(snippetcompiler):
     """
     The exported should provide a compilation error when a resource is defined twice in a model
     """
     snippetcompiler.setup_for_snippet(
         """
-        import test
+        import test_resources
 
-        test::Resource(key="test", value="foo")
-        test::Resource(key="test", value="bar")
+        test_resources::Resource(key="test", value="foo")
+        test_resources::Resource(key="test", value="bar")
     """,
         autostd=True,
     )
@@ -844,3 +1045,26 @@ async def test_export_duplicate(resource_container, snippetcompiler):
         snippetcompiler.do_export()
 
     assert "exists more than once in the configuration model" in str(exc.value)
+
+
+async def test_resource_inherits_from_decorator(snippetcompiler, local_module_package_index):
+    """
+    Verify that a clear error message is shown to the user if a resource inherits
+    from the resource decorator instead of the Resource class.
+    """
+    requirement = InmantaModuleRequirement.parse("invalid_resource_def")
+    snippetcompiler.setup_for_snippet(
+        "import invalid_resource_def",
+        install_project=True,
+        index_url=local_module_package_index,
+        python_requires=[requirement.get_python_package_requirement()],
+        autostd=False,
+    )
+
+    with pytest.raises(RuntimeException) as exc:
+        snippetcompiler.do_export()
+
+    assert (
+        "Resource inmanta_plugins.invalid_resource_def.Test is inheriting from the inmanta.resources.resource decorator."
+        " Did you intend to inherit from inmanta.resources.Resource instead?"
+    ) in str(exc.value)

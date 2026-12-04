@@ -16,26 +16,29 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import abc
 import inspect
 import json
 import logging
-import uuid
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Type, cast, get_type_hints  # noqa: F401
+import re
+import typing
+from collections.abc import Mapping, Sequence, Set
+from typing import Any, Dict, List, Optional, Tuple, Type, cast, get_type_hints  # noqa: F401
+from urllib import parse
 
 import pydantic
 import typing_inspect
 from tornado import escape
 
 from inmanta import const, tracing, util
-from inmanta.data.model import BaseModel
-from inmanta.protocol import auth, common, exceptions
+from inmanta.protocol import common, exceptions
+from inmanta.protocol.auth import auth, providers
 from inmanta.protocol.common import ReturnValue
 from inmanta.server import config as server_config
-from inmanta.types import Apireturn, JsonType
+from inmanta.stable_api import stable_api
+from inmanta.types import Apireturn, BaseModel, JsonType
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
-INMANTA_MT_HEADER = "X-Inmanta-tid"
 
 """
 
@@ -48,27 +51,75 @@ ServerSlice.server [1] -- RestServer.endpoints [1:]
 """
 
 
+def strip_optional_and_annotated(arg_type: Type[object]) -> Type[object]:
+    """
+    Return the given type with its typing.Optional and typing.Annotated wrappers removed.
+    If the given type is a true optional union, i.e. an optional union of more than one
+    not-none type, then that type is returned as is without the optional part being removed.
+    """
+    while True:
+        if typing.get_origin(arg_type) is typing.Annotated:
+            # typing_inspect.get_args() returns the annotated type, without the metadata, for an annotated type.
+            arg_type = typing_inspect.get_args(arg_type, evaluate=True)[0]
+        elif typing_inspect.is_optional_type(arg_type):
+            # An optional type is a union that has NoneType as one of its members. Drop NoneType from that union.
+            # What remains is the wrapped type, unless the union holds more than one other type. In that case the
+            # type is a true union and not just a wrapped type, so it's returned as is.
+            non_none_arg_types = [arg for arg in typing_inspect.get_args(arg_type) if arg is not type(None)]
+            if len(non_none_arg_types) != 1:
+                return arg_type
+            arg_type = non_none_arg_types[0]
+        else:
+            return arg_type
+
+
+def is_dict_or_optional_dict(arg_type: type[object]) -> bool:
+    """
+    Return True iff the given type is a dictionary or an optional dictionary.
+    """
+    if typing_inspect.is_optional_type(arg_type):
+        arg_type = typing_inspect.get_args(arg_type, evaluate=True)[0]
+    # Strip the type parameters to obtain the class the type is based on. This takes more than one step for
+    # typing.Annotated, because the origin of an annotated type is the subscripted type that it annotates.
+    while (unsubscripted_arg_type := typing_inspect.get_origin(arg_type)) is not None:
+        arg_type = unsubscripted_arg_type
+    if typing_inspect.is_new_type(arg_type):
+        arg_type = type(arg_type)
+    return inspect.isclass(arg_type) and issubclass(arg_type, Mapping)
+
+
 class CallArguments:
     """
     This class represents the call arguments for a method call.
     """
 
     def __init__(
-        self, config: common.UrlMethod, message: dict[str, Optional[object]], request_headers: Mapping[str, str]
+        self,
+        config: common.UrlMethod,
+        message: dict[str, Optional[object]],
+        request_headers: Mapping[str, str],
+        remote_ip: Optional[str] = None,
+        query_string_arguments: Set[str] = frozenset(),
     ) -> None:
         """
         :param config: The method configuration that contains the metadata and functions to call
         :param message: The message received by the RPC call
         :param request_headers: The headers received by the RPC call
+        :param remote_ip: The peer IP of the connection, or None when it could not be determined
         :param handler: The handler for the call
+        :param query_string_arguments: The names of the keys in the given message that were obtained by parsing the
+                                       query string of the request.
         """
         self._config = config
         self._properties = self._config.properties
         self._message = message
         self._request_headers = request_headers
+        self._query_string_arguments = query_string_arguments
+        self._remote_ip = remote_ip
         self._argspec: inspect.FullArgSpec = inspect.getfullargspec(self._properties.function)
 
         self._call_args: JsonType = {}
+        self._policy_engine_call_args: JsonType = {}
         self._headers: dict[str, str] = {}
         self._metadata: dict[str, object] = {}
         self._auth_token: Optional[auth.claim_type] = None
@@ -77,11 +128,37 @@ class CallArguments:
         self._processed: bool = False
 
     @property
+    def method_properties(self) -> common.MethodProperties:
+        return self._properties
+
+    @property
+    def config(self) -> common.UrlMethod:
+        return self._config
+
+    @property
+    def auth_token(self) -> auth.claim_type | None:
+        return self._auth_token
+
+    @property
     def call_args(self) -> dict[str, object]:
+        """
+        The arguments formatted according to the signature of the @handle method of the API endpoint.
+        """
         if not self._processed:
             raise Exception("Process call first before accessing property")
 
         return self._call_args
+
+    @property
+    def policy_engine_call_args(self) -> dict[str, object]:
+        """
+        The call arguments formatted according to what the policy engine needs as input,
+        i.e. the name of every parameter is the name of the parameter or header on the API.
+        """
+        if not self._processed:
+            raise Exception("Process call first before accessing property")
+
+        return self._policy_engine_call_args
 
     @property
     def auth_username(self) -> Optional[str]:
@@ -170,21 +247,42 @@ class CallArguments:
             LOGGER.exception("Failed to use getter for arg %s", arg)
             raise e
 
-    @staticmethod
-    def _ensure_list_if_list_type(arg_type: Optional[Type[object]], arg_value: object) -> object:
+    def _get_dict_arg_from_query_string(self, dict_name: str) -> dict[str, Optional[object]]:
         """
-        Handles processing of arguments for GET requests, especially for list types encoded as URL query parameters.
-        If a GET endpoint has a parameter of type list that is encoded as a URL query parameter and the specific request
-        provides a list with one element, urllib doesn't parse it as a list. Map it here explicitly to a list.
-        """
-        if typing_inspect.is_optional_type(arg_type):
-            non_none_arg_types = [arg for arg in typing_inspect.get_args(arg_type) if arg is not type(None)]
-            if len(non_none_arg_types) == 1:
-                arg_type = non_none_arg_types[0]
+        Return the query string parameters that encode the elements of the given dictionary-based call argument.
+        Such a dictionary is encoded as one query parameter per key, named `<dict_name>.<key>`.
 
-        is_generic_list = arg_type and typing_inspect.is_generic_type(arg_type) and typing_inspect.get_origin(arg_type) is list
+        :param dict_name: The name of the dictionary-based call argument.
+        """
+        prefix = f"{dict_name}."
+        return {
+            param_name: param_value
+            for param_name, param_value in self._message.items()
+            if param_name in self._query_string_arguments and param_name.startswith(prefix) and len(param_name) > len(prefix)
+        }
+
+    @staticmethod
+    def _ensure_list_if_list_type(arg_type: Type[object], arg_value: object) -> object:
+        """
+        Return the given argument value as a list when the argument is of a list type, but the value is not a list.
+
+        A list with a single element results in a single occurrence of the query parameter, which cannot be
+        distinguished from a scalar value when the query string is parsed. Map such a value explicitly to a list.
+        """
+        if arg_value is None:
+            # Prevent that a None arg_value evaluated to [None] for arg_type Optional[Sequence[str]]
+            return arg_value
+
+        arg_type = strip_optional_and_annotated(arg_type)
+
+        unsubscripted_arg_type = typing_inspect.get_origin(arg_type)
+        is_generic_list = (
+            typing_inspect.is_generic_type(arg_type)
+            and inspect.isclass(unsubscripted_arg_type)
+            and issubclass(unsubscripted_arg_type, Sequence)
+        )
         is_single_type_list = len(typing_inspect.get_args(arg_type, evaluate=True)) == 1
-        arg_value_is_not_list = not isinstance(arg_value, list)
+        arg_value_is_not_list = not isinstance(arg_value, Sequence) or isinstance(arg_value, str)
 
         if is_generic_list and is_single_type_list and arg_value_is_not_list:
             return [arg_value]
@@ -235,24 +333,18 @@ class CallArguments:
                 # Argument is parameter in body of path of HTTP request
                 value = self._message[arg]
 
-                if arg_type and self._properties.operation == "GET":
+                if arg_type and arg in self._query_string_arguments:
                     value = self._ensure_list_if_list_type(arg_type, value)
 
                 all_fields.remove(arg)
 
-            elif arg_type and self._properties.operation == "GET" and self._is_dict_or_optional_dict(arg_type):
-                # Argument is dictionary-based expression in query parameters of GET operation
-                dict_prefix = f"{arg}."
-                dict_with_prefixed_names = {
-                    param_name: param_value
-                    for param_name, param_value in self._message.items()
-                    if param_name.startswith(dict_prefix) and len(param_name) > len(dict_prefix)
-                }
-                value = (
-                    await self._get_dict_value_from_message(arg, dict_prefix, dict_with_prefixed_names)
-                    if dict_with_prefixed_names
-                    else None
-                )
+            elif (
+                arg_type
+                and is_dict_or_optional_dict(arg_type)
+                and (dict_with_prefixed_names := self._get_dict_arg_from_query_string(arg))
+            ):
+                # Argument is a dictionary-based expression in the query string of the request
+                value = await self._get_dict_value_from_message(arg, dict_with_prefixed_names)
 
                 for key in dict_with_prefixed_names.keys():
                     all_fields.remove(key)
@@ -268,12 +360,6 @@ class CallArguments:
         # validate types
         call_args = self._properties.validate_arguments(call_args)
 
-        for arg, value in call_args.items():
-            # run getters
-            value = await self._run_getters(arg, value)
-
-            self._call_args[arg] = value
-
         # discard session handling data
         if self._properties.agent_server and "sid" in all_fields:
             all_fields.remove("sid")
@@ -281,12 +367,28 @@ class CallArguments:
         if self._properties.varkw:
             # add all other arguments to the call args as well
             for field in all_fields:
-                self._call_args[field] = self._message[field]
+                call_args[field] = self._message[field]
 
         if len(all_fields) > 0 and self._argspec.varkw is None:
             raise exceptions.BadRequest(
                 "request contains fields %s that are not declared in method and no kwargs argument is provided." % all_fields
             )
+
+        # Populate self._policy_engine_call_args. Only the top-level keys are renamed below, so a shallow copy suffices.
+        self._policy_engine_call_args = dict(call_args)
+        for arg_name, arg_opt in self._properties.arg_options.items():
+            if arg_opt.header and arg_name in self._policy_engine_call_args:
+                # Make sure we use the name of the header if the parameter was set using a header.
+                # The data in the access policy needs to be structured like on the API, because
+                # that is the structure that end-users know.
+                self._policy_engine_call_args[arg_opt.header] = self._policy_engine_call_args[arg_name]
+                del self._policy_engine_call_args[arg_name]
+
+        for arg, value in call_args.items():
+            # run getters
+            value = await self._run_getters(arg, value)
+
+            self._call_args[arg] = value
 
         # rename arguments if the handler requests this
         if hasattr(self._config.handler, "__protocol_mapping__"):
@@ -298,36 +400,26 @@ class CallArguments:
         # verify if we need to inject a CallContext
         if call_context_var := self.get_call_context():
             self._call_args[call_context_var] = common.CallContext(
-                request_headers=self._headers, auth_token=self._auth_token, auth_username=self._auth_username
+                request_headers=self._request_headers,
+                auth_token=self._auth_token,
+                auth_username=self._auth_username,
+                remote_ip=self._remote_ip,
             )
 
         self._processed = True
 
-    async def _get_dict_value_from_message(
-        self, arg: str, dict_prefix: str, dict_with_prefixed_names: dict[str, object]
-    ) -> dict[str, object]:
+    async def _get_dict_value_from_message(self, arg: str, dict_with_prefixed_names: dict[str, object]) -> dict[str, object]:
+        dict_prefix = f"{arg}."
         value = {k[len(dict_prefix) :]: v for k, v in dict_with_prefixed_names.items()}
         # Check if the values should be converted to lists
-        type_args = self._argspec.annotations.get(arg)
-        if typing_inspect.is_optional_type(type_args):
-            # If optional, get the type args from the not None type argument
-            dict_args = typing_inspect.get_args(typing_inspect.get_args(type_args, evaluate=True)[0], evaluate=True)
-        else:
-            dict_args = typing_inspect.get_args(self._argspec.annotations.get(arg), evaluate=True)
+        dict_type = strip_optional_and_annotated(self._argspec.annotations[arg])
+        dict_args = typing_inspect.get_args(dict_type, evaluate=True)
         dict_value_arg_type = (
             typing_inspect.get_origin(dict_args[1]) if typing_inspect.get_origin(dict_args[1]) else dict_args[1]
         )
-        if issubclass(dict_value_arg_type, list):
-            value = {key: [val] if not isinstance(val, list) else val for key, val in value.items()}
+        if issubclass(dict_value_arg_type, Sequence) and not issubclass(dict_value_arg_type, str):
+            value = {key: [val] if not isinstance(val, Sequence) or isinstance(val, str) else val for key, val in value.items()}
         return value
-
-    def _is_dict_or_optional_dict(self, arg_type: type[object]) -> bool:
-        if typing_inspect.is_optional_type(arg_type):
-            arg_type = typing_inspect.get_args(arg_type, evaluate=True)[0]
-        arg_type = typing_inspect.get_origin(arg_type) if typing_inspect.get_origin(arg_type) else arg_type
-        if typing_inspect.is_new_type(arg_type):
-            arg_type = type(arg_type)
-        return issubclass(arg_type, dict)
 
     def _validate_union_return(self, arg_type: type[object], value: object) -> None:
         """Validate a return with a union type
@@ -474,7 +566,7 @@ class CallArguments:
 
             else:
                 raise exceptions.ServerError(
-                    f"Method {self._config.method_name} returned an invalid result {result} instead of a status code or tupple"
+                    f"Method {self._config.method_name} returned an invalid result {result} instead of a status code or tuple"
                 )
 
             if body is not None:
@@ -489,20 +581,41 @@ class CallArguments:
 
             return common.Response.create(ReturnValue(status_code=code, response=None), envelope=False)
 
-    def _parse_and_validate_auth_token(self) -> None:
-        """Get the auth token provided by the caller and decode it.
-
-        :return: A mapping of claims
+    def parse_and_validate_auth_token(self) -> None:
         """
+        Get the auth token provided by the caller and decode it.
+        """
+        token: str | None = None
+
+        # Try to get token from parameters if token_param set in method properties.
+        token_param = self._properties.token_param
+        if token_param is not None and self._message.get(token_param):
+            token = self._message[token_param]
+
+        # Try to get token from header
+        if token is None:
+            token = self.get_auth_token_from_header(self._request_headers)
+
+        if token is None:
+            return None
+
+        self._auth_token, cfg = auth.decode_token(token)
+
+        if cfg.jwt_username_claim in self._auth_token:
+            self._auth_username = str(self._auth_token[cfg.jwt_username_claim])
+
+    @stable_api
+    @classmethod
+    def get_auth_token_from_header(cls, request_headers: Mapping[str, str]) -> str | None:
         header_value: Optional[str] = None
 
         if additional_header := server_config.server_additional_auth_header.get():
-            if additional_header in self._request_headers:
-                header_value = self._request_headers[additional_header]
+            if additional_header in request_headers:
+                header_value = request_headers[additional_header]
 
-        if header_value is None and "Authorization" in self._request_headers:
+        if header_value is None and "Authorization" in request_headers:
             # In Authorization it is parsed as a bearer token
-            parts = self._request_headers["Authorization"].split(" ")
+            parts = request_headers["Authorization"].split(" ")
 
             if len(parts) != 2 or parts[0].lower() != "bearer":
                 logging.getLogger(__name__).warning(
@@ -513,68 +626,41 @@ class CallArguments:
 
             header_value = parts[1]
 
-        if header_value is None:
-            return None
+        return header_value
 
-        self._auth_token, cfg = auth.decode_token(header_value)
-
-        if cfg.jwt_username_claim in self._auth_token:
-            self._auth_username = str(self._auth_token[cfg.jwt_username_claim])
-
-    def authenticate(self, auth_enabled: bool) -> None:
-        """Fetch any identity information and authenticate. This will also load this authentication
-        information in this instance.
-
-        :param auth_enabled: is authentication enabled?
+    def describe_actor(self) -> str:
         """
-        if not auth_enabled:
-            return
+        Short description of the authenticated actor for the access log.
 
-        # get and validate the token. A valid token means that user is authenticated
-        self._parse_and_validate_auth_token()
-        if self._auth_token is None and self._config.properties.enforce_auth:
-            # We only need a valid token when the endpoint enforces authentication
-            raise exceptions.UnauthorizedException()
-
-    def authorize_request(self, auth_enabled: bool) -> None:
-        """Authorize a request based on the given data
-
-        :param auth_enabled: is authentication enabled?
+        Interactive sessions carry a username (the sub claim) and are logged as user=<name>.
+        API and service tokens have no sub; they are logged from their claims as
+        token=<client-types> created_by=<creator> env=<env> so that actions performed with a
+        token are attributable instead of appearing as user=<>.
         """
-        if not auth_enabled:
-            return
-
+        if self._auth_username:
+            return f"user={self._auth_username}"
         if self._auth_token is None:
-            if self._config.properties.enforce_auth:
-                # We only need a valid token when the endpoint enforces authentication and auth is enabled
-                raise exceptions.UnauthorizedException()
-            return None
-
-        # Enforce environment restrictions
-        env_key: str = const.INMANTA_URN + "env"
-        if env_key in self._auth_token:
-            if env_key not in self.metadata:
-                raise exceptions.Forbidden("The authorization token is scoped to a specific environment.")
-
-            if self.metadata[env_key] != "all" and self._auth_token[env_key] != self.metadata[env_key]:
-                raise exceptions.Forbidden("The authorization token is not valid for the requested environment.")
-
-        # Enforce client_types restrictions
-        ok: bool = False
-        ct_key: str = const.INMANTA_URN + "ct"
-        for ct in self._auth_token[ct_key]:
-            if ct in self._config.properties.client_types:
-                ok = True
-
-        if not ok:
-            raise exceptions.Forbidden(
-                "The authorization token does not have a valid client type for this call."
-                + f" ({self._auth_token[ct_key]} provided, {self._config.properties.client_types} expected"
-            )
+            return "user=<>"
+        # ct is decoded into a list of client types (see decode_token); render it comma-joined.
+        client_types = self._auth_token.get(const.INMANTA_URN + "ct")
+        if isinstance(client_types, str):
+            rendered_client_types = client_types
+        elif isinstance(client_types, Sequence) and client_types:
+            rendered_client_types = ",".join(str(ct) for ct in client_types)
+        else:
+            rendered_client_types = "<>"
+        parts: list[str] = [f"token={rendered_client_types}"]
+        created_by = self._auth_token.get(const.INMANTA_CREATED_BY_URN)
+        if created_by:
+            parts.append(f"created_by={created_by}")
+        env = self._auth_token.get(const.INMANTA_URN + "env")
+        if env:
+            parts.append(f"env={env}")
+        return " ".join(parts)
 
 
 # Shared
-class RESTBase(util.TaskHandler[None]):
+class RESTBase(util.TaskHandler[None], abc.ABC):
     """
     Base class for REST based client and servers
     """
@@ -585,7 +671,7 @@ class RESTBase(util.TaskHandler[None]):
     def id(self) -> str:
         return self._id
 
-    def _decode(self, body: bytes) -> Optional[JsonType]:
+    def _decode(self, body: bytes | None) -> Optional[JsonType]:
         """
         Decode a response body
         """
@@ -595,53 +681,93 @@ class RESTBase(util.TaskHandler[None]):
 
         return result
 
-    def validate_sid(self, sid: uuid.UUID) -> bool:
+
+class AuthnzInterface(abc.ABC):
+    """An interface that provides access to auth status and policy engine."""
+
+    @abc.abstractmethod
+    def is_auth_enabled(self) -> bool:
+        """
+        Return True iff authentication is enabled.
+        """
         raise NotImplementedError()
 
-    async def _execute_call(
-        self,
-        config: common.UrlMethod,
-        message: dict[str, object],
-        request_headers: Mapping[str, str],
-    ) -> common.Response:
-        try:
-            if config is None:
-                raise Exception("This method is unknown! This should not occur!")
+    @abc.abstractmethod
+    def get_authorization_provider(self) -> providers.AuthorizationProvider | None:
+        """
+        Returns the authorization provider or None if we are not running on the server.
+        """
+        raise NotImplementedError()
 
-            if config.properties.validate_sid:
-                if "sid" not in message or not isinstance(message["sid"], str):
-                    raise exceptions.BadRequest("this is an agent to server call, it should contain an agent session id")
 
-                if not self.validate_sid(uuid.UUID(str(message["sid"]))):
-                    raise exceptions.BadRequest("the sid %s is not valid." % message["sid"])
+async def execute_call(
+    endpoint: AuthnzInterface,
+    config: common.UrlMethod | None,
+    message: dict[str, object],
+    request_headers: Mapping[str, str],
+    remote_ip: Optional[str] = None,
+    query_string_arguments: Set[str] = frozenset(),
+) -> common.Response:
+    """
+    :param query_string_arguments: The names of the keys in the given message that were obtained by parsing the
+                                   query string of the request.
+    """
+    if config is None:
+        raise Exception("This method is unknown! This should not occur!")
+    try:
+        # First check if the call is authenticated, then process the request so we can handle it and then authorize it.
+        # Authorization might need data from the request but we do not want to process it before we are sure the call
+        # is authenticated.
+        arguments = CallArguments(
+            config, message, request_headers, remote_ip=remote_ip, query_string_arguments=query_string_arguments
+        )
+        # Authentication
+        if endpoint.is_auth_enabled():
+            arguments.parse_and_validate_auth_token()
+            await auth.validate_token(arguments.auth_token, arguments.method_properties)
 
-            # First check if the call is authenticated, then process the request so we can handle it and then authorize it.
-            # Authorization might need data from the request but we do not want to process it before we are sure the call
-            # is authenticated.
-            arguments = CallArguments(config, message, request_headers)
-            arguments.authenticate(server_config.server_enable_auth.get())
-            await arguments.process()
-            arguments.authorize_request(server_config.server_enable_auth.get())
+        await arguments.process()
 
-            LOGGER.debug(
-                "Calling method %s(%s) user=%s",
-                config.method_name,
-                ", ".join([f"{name}={common.shorten(str(value))}" for name, value in arguments.call_args.items()]),
-                arguments.auth_username if arguments.auth_username else "<>",
-            )
+        # Authorization
+        authorization_provider = endpoint.get_authorization_provider()
+        if authorization_provider:
+            await authorization_provider.authorize_request(arguments)
 
-            with tracing.span("Calling method " + config.method_name, arguments=arguments.call_args):
-                result = await config.handler(**arguments.call_args)
+        LOGGER.debug(
+            "Calling method %s(%s) %s",
+            config.method_name,
+            ", ".join([f"{name}={common.shorten(str(value))}" for name, value in arguments.call_args.items()]),
+            arguments.describe_actor(),
+        )
 
-            return await arguments.process_return(result)
-        except pydantic.ValidationError:
-            LOGGER.exception(f"The handler {config.handler} caused a validation error in a data model (pydantic).")
-            raise exceptions.ServerError("data validation error.")
+        with tracing.span("Calling method " + config.method_name, arguments=arguments.call_args):
+            result = await config.handler(**arguments.call_args)
 
-        except exceptions.BaseHttpException:
-            LOGGER.debug("An HTTP Error occurred", exc_info=True)
-            raise
+        return await arguments.process_return(result)
+    except pydantic.ValidationError:
+        LOGGER.exception("The handler %s caused a validation error in a data model (pydantic).", config.handler)
+        raise exceptions.ServerError("data validation error.")
 
-        except Exception as e:
-            LOGGER.exception("An exception occurred during the request.")
-            raise exceptions.ServerError(str(e.args))
+    except exceptions.BaseHttpException:
+        LOGGER.debug("An HTTP Error occurred", exc_info=True)
+        raise
+
+    except Exception:
+        LOGGER.exception("An exception occurred during the request.")
+        raise exceptions.ServerError("An internal server error occurred.")
+
+
+def match_call(
+    call_targets: list[common.CallTarget], url: str, method: str
+) -> tuple[dict[str, str] | None, common.UrlMethod | None]:
+    """Match a URL and HTTP method against registered call targets, returning the matched parameters and method handler."""
+    for target in call_targets:
+        url_map = target.get_op_mapping()
+        for url_re, handlers in url_map.items():
+            if not url_re.endswith("$"):
+                url_re += "$"
+            match = re.match(url_re, url)
+            if match and method in handlers:
+                return {parse.unquote(k): parse.unquote(v) for k, v in match.groupdict().items()}, handlers[method]
+
+    return None, None

@@ -15,6 +15,7 @@ Contact: code@inmanta.com
 import asyncio
 import datetime
 import logging
+import time
 import typing
 import uuid
 from asyncio import InvalidStateError, Lock
@@ -24,23 +25,25 @@ from concurrent.futures.thread import ThreadPoolExecutor
 from typing import Any, Optional
 
 import inmanta.agent.cache
+import inmanta.loader as loader
 import inmanta.protocol
 import inmanta.util
 from inmanta import const, data, env, tracing
 from inmanta.agent import executor, handler
-from inmanta.agent.executor import DeployReport, DryrunReport, FailedResources, GetFactReport, ResourceDetails
+from inmanta.agent.executor import DeployReport, DryrunReport, GetFactReport, ResourceDetails
 from inmanta.agent.handler import HandlerAPI, SkipResource, SkipResourceForDependencies
 from inmanta.const import NAME_RESOURCE_ACTION_LOGGER, ParameterSource
-from inmanta.data.model import AttributeStateChange
-from inmanta.loader import CodeLoader
+from inmanta.dto.diff import AttributeStateChange
+from inmanta.references import MutatorMissingError, ReferenceMissingError
 from inmanta.resources import Resource
-from inmanta.types import ResourceIdStr, ResourceVersionIdStr
+from inmanta.types import FailedInmantaModules, ResourceIdStr, ResourceVersionIdStr
 from inmanta.util import NamedLock, join_threadpools
 
 
 class InProcessExecutor(executor.Executor, executor.AgentInstance):
     """
-    This is an executor that executes in the process it is started in
+    This is an executor that executes in the process it is started in. It executes the appropriate handler code in this same
+    process.
 
     !!! This executor takes no steps to prevent handlers to mutate the resources passed into the methods !!!
     """
@@ -50,7 +53,7 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
         agent_name: str,
         agent_uri: str,
         environment: uuid.UUID,
-        client: inmanta.protocol.SessionClient,
+        client: inmanta.protocol.Client,
         eventloop: asyncio.AbstractEventLoop,
         parent_logger: logging.Logger,
     ):
@@ -58,9 +61,7 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
         self.client = client
         self.uri = agent_uri
 
-        # For agentinstance api
         self.eventloop = eventloop
-        self.sessionid = client._sid
         self.environment = environment
 
         # threads to work
@@ -76,7 +77,7 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
 
         self._stopped = False
 
-        self.failed_resources: FailedResources = dict()
+        self.failed_modules: FailedInmantaModules = dict()
 
         self.cache_cleanup_tick_rate = inmanta.agent.config.agent_cache_cleanup_tick_rate.get()
         self.periodic_cache_cleanup_job: Optional[asyncio.Task[None]] = None
@@ -155,7 +156,6 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
     async def _execute(
         self,
         resource: Resource,
-        gid: uuid.UUID,
         ctx: handler.HandlerContext,
         requires: Mapping[ResourceIdStr, const.ResourceState],
     ) -> None:
@@ -163,13 +163,11 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
         Get the handler for a given resource and run its ``deploy`` method.
 
         :param resource: The resource to deploy.
-        :param gid: Id of this deploy.
         :param ctx: The context to use during execution of this deploy.
         :param requires: A dictionary that maps each dependency of the resource to be deployed, to its latest resource
                          state that was not `deploying'.
         """
         # setup provider
-        ctx.debug("Start deploy %(deploy_id)s of resource %(resource_id)s", deploy_id=gid, resource_id=resource.id)
 
         provider: Optional[HandlerAPI[Any]] = None
         try:
@@ -181,15 +179,35 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
         else:
             # main execution
             try:
+
+                def resolve_and_deploy(
+                    provider: HandlerAPI[Resource],
+                    ctx: handler.HandlerContext,
+                    resource: Resource,
+                    requires: Mapping[ResourceIdStr, const.ResourceState],
+                ) -> None:
+                    resource.resolve_all_references(ctx)
+                    provider.deploy(ctx, resource, requires)
+
                 await asyncio.get_running_loop().run_in_executor(
                     self.thread_pool,
-                    provider.deploy,
+                    resolve_and_deploy,
+                    provider,
                     ctx,
                     resource,
                     requires,
                 )
                 if ctx.status is None:
                     ctx.set_resource_state(const.HandlerResourceState.deployed)
+            except (ReferenceMissingError, MutatorMissingError) as e:
+                ctx.set_resource_state(const.HandlerResourceState.unavailable)
+                ctx.exception(
+                    "Cannot find the source code for reference resolution for resource %(resource_id)s. Make sure you"
+                    "register the relevant code via the @reference decorator and that the relevant file(s) can be imported. "
+                    "exception: %(exception)s",
+                    resource_id=resource.id,
+                    exception=repr(e),
+                )
             except SkipResourceForDependencies as e:
                 ctx.set_resource_state(const.HandlerResourceState.skipped_for_dependency)
                 ctx.warning(
@@ -229,28 +247,32 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
         ctx = handler.HandlerContext(resource, action_id=action_id, logger=self.resource_action_logger)
 
         ctx.debug(
-            "Start run for resource %(resource)s because %(reason)s",
-            resource=str(resource_details.rvid),
-            deploy_id=gid,
-            agent=self.name,
+            "Start run because %(reason)s (deploy_id: %(deploy_id)s).",
             reason=reason,
+            deploy_id=gid,
+            resource=resource_details.id,
         )
+        start = time.time()
 
         async with self.activity_lock:
             with self._cache:
-                await self._execute(resource, gid=gid, ctx=ctx, requires=requires)
+                await self._execute(resource, ctx=ctx, requires=requires)
+
+        deploy_done = time.time()
+        duration = deploy_done - start
 
         ctx.debug(
-            "End run for resource %(r_id)s in deploy %(deploy_id)s",
+            "End run for resource %(r_id)s. (deploy_id: %(deploy_id)s) - duration: %(duration).4f s",
             r_id=resource_details.rvid,
             deploy_id=gid,
+            duration=duration,
         )
 
         if ctx.facts:
             ctx.debug("Sending facts to the server")
             set_fact_response = await self.client.set_parameters(tid=self.environment, parameters=ctx.facts)
             if set_fact_response.code != 200:
-                ctx.error("Failed to send facts to the server %s", set_fact_response.result)
+                ctx.error("Failed to send facts to the server: %(result)s", result=set_fact_response.result)
 
         return DeployReport.from_ctx(resource_details.rvid, ctx)
 
@@ -289,14 +311,21 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
                 resource_id: ResourceVersionIdStr = resource.rvid
 
                 try:
-                    self.resource_action_logger.debug("Running dryrun for %s", resource_id)
+                    ctx.debug(
+                        "Running dryrun for %(resource_id)s dry_run_id: %(dry_run_id)s.",
+                        resource_id=resource_id,
+                        dry_run_id=dry_run_id,
+                    )
+                    start = time.time()
 
                     try:
                         provider = await self.get_provider(resource_obj)
                     except Exception as e:
                         ctx.exception(
-                            "Unable to find a handler for %(resource_id)s (exception: %(exception)s",
+                            "Unable to find a handler for %(resource_id)s dry_run_id: %(dry_run_id)s "
+                            "exception: %(exception)s",
                             resource_id=resource_id,
+                            dry_run_id=dry_run_id,
                             exception=str(e),
                         )
                         dryrun_result = DryrunReport(
@@ -309,8 +338,17 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
                         )
                     else:
                         try:
+
+                            def resolve_and_dryrun(
+                                provider: HandlerAPI[Resource],
+                                ctx: handler.HandlerContext,
+                                resource: Resource,
+                            ) -> None:
+                                resource.resolve_all_references(ctx)
+                                provider.execute(ctx, resource, True)
+
                             await asyncio.get_running_loop().run_in_executor(
-                                self.thread_pool, provider.execute, ctx, resource_obj, True
+                                self.thread_pool, resolve_and_dryrun, provider, ctx, resource_obj
                             )
 
                             changes = ctx.changes
@@ -318,6 +356,22 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
                                 changes = {}
                             if ctx.status == const.ResourceState.failed:
                                 changes["handler"] = AttributeStateChange(current="FAILED", desired="Handler failed")
+                                ctx.exception(
+                                    "Error during dryrun execution for %(resource_id)s dry_run_id: %(dry_run_id)s.",
+                                    resource_id=resource_id,
+                                    dry_run_id=dry_run_id,
+                                )
+                            else:
+
+                                dryrun_done = time.time()
+                                duration = dryrun_done - start
+                                ctx.debug(
+                                    "Finished dryrun for %(resource_id)s. dry_run_id: %(dry_run_id)s"
+                                    " - duration %(duration).4f s",
+                                    resource_id=resource_id,
+                                    dry_run_id=dry_run_id,
+                                    duration=duration,
+                                )
                             dryrun_result = DryrunReport(
                                 rvid=resource_id,
                                 dryrun_id=dry_run_id,
@@ -326,10 +380,13 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
                                 finished=datetime.datetime.now().astimezone(),
                                 messages=ctx.logs,
                             )
+
                         except Exception as e:
                             ctx.exception(
-                                "Exception during dryrun for %(resource_id)s (exception: %(exception)s",
+                                "Exception during dryrun for %(resource_id)s. "
+                                "dry_run_id: %(dry_run_id)s exception: %(exception)s",
                                 resource_id=resource.rvid,
+                                dry_run_id=dry_run_id,
                                 exception=str(e),
                             )
                             changes = ctx.changes
@@ -347,14 +404,16 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
 
                 except Exception as e:
                     ctx.exception(
-                        "Unable to process resource %(resource_id)s for dryrun (exception: %(exception)s",
+                        "Unable to process resource %(resource_id)s for dryrun. "
+                        "dry_run_id: %(dry_run_id)s exception: %(exception)s",
                         resource_id=resource.rvid,
+                        dry_run_id=dry_run_id,
                         exception=str(e),
                     )
                     dryrun_result = DryrunReport(
                         rvid=resource_id,
                         dryrun_id=dry_run_id,
-                        changes={"handler": AttributeStateChange(current="FAILED", desired="Resource Deserialization Failed")},
+                        changes={"handler": AttributeStateChange(current="FAILED", desired="Unexpected error during dryrun")},
                         started=started,
                         finished=datetime.datetime.now().astimezone(),
                         messages=ctx.logs,
@@ -394,8 +453,17 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
                 try:
                     with self._cache:
                         provider = await self.get_provider(resource_obj)
+
+                        def resolve_and_getfact(
+                            provider: HandlerAPI[Resource],
+                            ctx: handler.HandlerContext,
+                            resource: Resource,
+                        ) -> dict[str, str]:
+                            resource.resolve_all_references(ctx)
+                            return provider.check_facts(ctx, resource)
+
                         result = await asyncio.get_running_loop().run_in_executor(
-                            self.thread_pool, provider.check_facts, ctx, resource_obj
+                            self.thread_pool, resolve_and_getfact, provider, ctx, resource_obj
                         )
 
                         parameters = [
@@ -455,14 +523,19 @@ class InProcessExecutor(executor.Executor, executor.AgentInstance):
 class InProcessExecutorManager(executor.ExecutorManager[InProcessExecutor]):
     """
     This is the executor that provides the backward compatible behavior, conforming to the agent in ISO7.
+    It is no longer used outside of testing.
 
     It spawns an InProcessExecutor and makes sure all code is installed and loadable locally.
+
+    Code reloading is not supported: all agents share this process, and when a new version of a module comes in, its
+    transported source is written to disk, but a python module this process already imported keeps the code it was
+    first imported with.
     """
 
     def __init__(
         self,
         environment: uuid.UUID,
-        client: inmanta.protocol.SessionClient,
+        client: inmanta.protocol.Client,
         eventloop: asyncio.AbstractEventLoop,
         parent_logger: logging.Logger,
         thread_pool: ThreadPoolExecutor,
@@ -479,17 +552,17 @@ class InProcessExecutorManager(executor.ExecutorManager[InProcessExecutor]):
         self.executors: dict[str, InProcessExecutor] = {}
         self._creation_locks: inmanta.util.NamedLock = inmanta.util.NamedLock()
 
-        self._loader: CodeLoader | None = None
+        self._loader: loader.CodeLoader | None = None
         self._env: env.VirtualEnv | None = None
         self._running = False
 
         if code_loader:
             self._env = env.VirtualEnv(env_dir)
             self._env.use_virtual_env()
-            self._loader = CodeLoader(code_dir, clean=True)
+            self._loader = loader.CodeLoader(code_dir, clean=True)
             # Lock to ensure only one actual install runs at a time
             self._loader_lock: asyncio.Lock = Lock()
-            # Keep track for each resource type of the last loaded version
+            # Keep track for each inmanta module of the last loaded version
             self._last_loaded_version: dict[str, executor.ExecutorBlueprint | None] = defaultdict(lambda: None)
             # Per-resource lock to serialize all actions per resource
             self._resource_loader_lock: NamedLock = NamedLock()
@@ -505,6 +578,12 @@ class InProcessExecutorManager(executor.ExecutorManager[InProcessExecutor]):
         self.executors.clear()
         self._running = True
 
+    def get_environment_manager(self) -> None:
+        return None
+
+    async def stop_all_executors(self) -> list[InProcessExecutor]:
+        raise NotImplementedError("Not used")
+
     async def stop_for_agent(self, agent_name: str) -> list[InProcessExecutor]:
         if agent_name in self.executors:
             out = self.executors[agent_name]
@@ -517,7 +596,7 @@ class InProcessExecutorManager(executor.ExecutorManager[InProcessExecutor]):
         await asyncio.gather(*(child.join() for child in self.executors.values()))
 
     async def get_executor(
-        self, agent_name: str, agent_uri: str, code: typing.Collection[executor.ResourceInstallSpec]
+        self, agent_name: str, agent_uri: str, code: typing.Collection[executor.InmantaModuleInstallSpec]
     ) -> InProcessExecutor:
         """
         Retrieves an Executor for a given agent with the relevant handler code loaded in its venv.
@@ -525,9 +604,9 @@ class InProcessExecutorManager(executor.ExecutorManager[InProcessExecutor]):
 
         :param agent_name: The name of the agent for which an Executor is being retrieved or created.
         :param agent_uri: The name of the host on which the agent is running.
-        :param code: Collection of ResourceInstallSpec defining the configuration for the Executor i.e.
-            which resource types it can act on and all necessary information to install the relevant
-            handler code in its venv. Must have at least one element.
+        :param code: Collection of InmantaModuleInstallSpec defining the configuration for the Executor i.e.
+            all necessary information to install the relevant handler code in its venv. Must have
+            at least one element.
         :return: An Executor instance
         """
         if not self._running:
@@ -545,62 +624,75 @@ class InProcessExecutorManager(executor.ExecutorManager[InProcessExecutor]):
                     await out.start()
                     self.executors[agent_name] = out
         assert out.uri == agent_uri
-        out.failed_resources = await self.ensure_code(code)
+        out.failed_modules = await self.ensure_code(code)
 
         return out
 
-    async def ensure_code(self, code: typing.Collection[executor.ResourceInstallSpec]) -> executor.FailedResources:
+    async def ensure_code(self, code: typing.Collection[executor.InmantaModuleInstallSpec]) -> FailedInmantaModules:
         """Ensure that the code for the given environment and version is loaded"""
 
-        failed_to_load: executor.FailedResources = {}
+        failed_to_load: FailedInmantaModules = defaultdict(dict)
 
         if self._loader is None:
             return failed_to_load
 
-        for resource_install_spec in code:
+        for module_install_spec in code:
             # only one logical thread can load a particular resource type at any time
-            async with self._resource_loader_lock.get(resource_install_spec.resource_type):
+            async with self._resource_loader_lock.get(module_install_spec.module_name):
                 # stop if the last successful load was this one
                 # The combination of the lock and this check causes the reloads to naturally 'batch up'
-                if self._last_loaded_version[resource_install_spec.resource_type] == resource_install_spec.blueprint:
+                if self._last_loaded_version[module_install_spec.module_name] == module_install_spec.blueprint:
                     self.logger.debug(
-                        "Handler code already installed for %s version=%d",
-                        resource_install_spec.resource_type,
-                        resource_install_spec.model_version,
+                        "Handler code already installed for module %s version=%d",
+                        module_install_spec.module_name,
+                        module_install_spec.module_version,
                     )
                     continue
 
                 try:
                     # Install required python packages and the list of ``ModuleSource`` with the provided pip config
                     self.logger.debug(
-                        "Installing handler %s version=%d",
-                        resource_install_spec.resource_type,
-                        resource_install_spec.model_version,
+                        "Installing module %s version=%s",
+                        module_install_spec.module_name,
+                        module_install_spec.module_version,
                     )
-                    await self._install(resource_install_spec.blueprint)
+                    await self._install(module_install_spec.blueprint)
                     self.logger.debug(
-                        "Installed handler %s version=%d",
-                        resource_install_spec.resource_type,
-                        resource_install_spec.model_version,
+                        "Installed module %s version=%s",
+                        module_install_spec.module_name,
+                        module_install_spec.module_version,
                     )
 
-                    self._last_loaded_version[resource_install_spec.resource_type] = resource_install_spec.blueprint
+                    self._last_loaded_version[module_install_spec.module_name] = module_install_spec.blueprint
                 except Exception as e:
                     self.logger.exception(
-                        "Failed to install handler %s version=%d",
-                        resource_install_spec.resource_type,
-                        resource_install_spec.model_version,
+                        "Failed to install module %s version=%s",
+                        module_install_spec.module_name,
+                        module_install_spec.module_version,
                     )
-                    if resource_install_spec.resource_type not in failed_to_load:
-                        failed_to_load[resource_install_spec.resource_type] = Exception(
-                            f"Failed to install handler {resource_install_spec.resource_type} "
-                            f"version={resource_install_spec.model_version}: {e}"
-                        ).with_traceback(e.__traceback__)
-                    self._last_loaded_version[resource_install_spec.resource_type] = None
+                    failed_to_load[module_install_spec.module_name][module_install_spec.module_name] = Exception(
+                        f"Failed to install module {module_install_spec.module_name} "
+                        f"version={module_install_spec.module_version}: {e}"
+                    ).with_traceback(e.__traceback__)
+
+                    self._last_loaded_version[module_install_spec.module_name] = None
 
         return failed_to_load
 
     async def _install(self, blueprint: executor.ExecutorBlueprint) -> None:
+        """
+        Install the code of a single inmanta module in this process.
+
+        This manager runs in the process of the test suite that created it, so it installs code more simply than a
+        forking executor does:
+          - the pip requirements of the blueprint are installed in the venv this manager activates in its process, but
+            nothing is imported here.
+          - the python files of a module of an iso<10 export are written to disk, where the PluginModuleFinder picks
+            them up.
+          - an editable module is not installed at all: the test process has already imported it from its source tree,
+            because the compiler runs in it.
+        This manager does not reload code (see the class docstring).
+        """
         if self._env is None or self._loader is None:
             raise Exception("Unable to load code when agent is started with code loading disabled.")
 
@@ -612,4 +704,4 @@ class InProcessExecutorManager(executor.ExecutorManager[InProcessExecutor]):
                 inmanta.util.parse_requirements(blueprint.requirements),
                 blueprint.pip_config,
             )
-            await loop.run_in_executor(self.thread_pool, self._loader.deploy_version, blueprint.sources)
+            await loop.run_in_executor(self.thread_pool, self._loader.deploy_version, blueprint.legacy_on_disk_module_sources)

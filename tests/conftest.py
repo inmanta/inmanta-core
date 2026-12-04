@@ -16,29 +16,115 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import os
+
+if os.getenv("LOGFIRE_TOKEN") is None:
+    # Logfire registers a pydantic entry point plugin, which pydantic autoloads on the first BaseModel subclass. That
+    # pulls in logfire, opentelemetry and rich on every interpreter start, including every subprocess the tests spawn.
+    # Without a token none of it does anything, so disable that one plugin by its entry point name: other pydantic plugins
+    # still load. Must happen before the first pydantic model is created.
+    os.environ.setdefault("PYDANTIC_DISABLE_PLUGINS", "logfire-plugin")
+
+import asyncio
+import concurrent
 import copy
+import csv
+import datetime
+import json
+import logging
 import logging.config
 import pathlib
+import queue
+import random
+import re
+import shutil
+import site
+import socket
+import stat
+import string
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import uuid
+import venv
 import warnings
+import weakref
+from collections import abc, defaultdict, namedtuple
+from collections.abc import AsyncIterator, Awaitable, Iterator, Sequence
+from concurrent.futures.thread import ThreadPoolExecutor
+from configparser import ConfigParser
 from glob import glob
 from re import Pattern
 from threading import Condition
+from typing import Any, Callable, Dict, Generic, Optional, Union
 
+import asyncpg
+import psutil
+import py
+import pytest
+from asyncpg.exceptions import DuplicateDatabaseError
+from click import testing
+from tornado import netutil
 from tornado.httpclient import AsyncHTTPClient
 
 import _pytest.logging
+import inmanta
+import inmanta.agent
+import inmanta.app
+import inmanta.compiler as compiler
+import inmanta.compiler.config
 import inmanta.deploy.state
+import inmanta.main
+import inmanta.server.agentmanager as agentmanager
+import inmanta.user_setup
+import inmanta.util
+import requests
 import toml
+from inmanta import config, const, data, env, loader
 from inmanta import logging as inmanta_logging
+from inmanta import protocol, resources
+from inmanta.agent import handler
+from inmanta.agent.agent_new import Agent
+from inmanta.agent.executor import DeployReport, Executor, ExecutorManager
 from inmanta.agent.handler import CRUDHandler, HandlerContext, ResourceHandler, SkipResource, TResource, provider
+from inmanta.agent.in_process_executor import InProcessExecutorManager
 from inmanta.agent.write_barier_executor import WriteBarierExecutorManager
+from inmanta.ast import CompilerException
 from inmanta.config import log_dir
+from inmanta.const import ResourceState
+from inmanta.data.model import AuthMethod, EnvSettingType, PipConfig
+from inmanta.data.schema import SCHEMA_VERSION_TABLE
+from inmanta.db import util as db_util
 from inmanta.db.util import PGRestore
+from inmanta.deploy import scheduler
+from inmanta.env import ActiveEnv, LocalPackagePath, VirtualEnv, process_env, store_venv, swap_process_env
+from inmanta.export import ResourceDict, cfg_env, unknown_parameters
 from inmanta.logging import InmantaLoggerConfig
-from inmanta.protocol import auth
-from inmanta.resources import PurgeableResource, Resource, resource
+from inmanta.module import InmantaModuleRequirement, InstallMode, Project, RelationPrecedenceRule
+from inmanta.moduletool import DefaultIsolatedEnvCached, ModuleTool, V2ModuleBuilder
+from inmanta.parser.plyInmantaParser import cache_manager
+from inmanta.protocol import VersionMatch
+from inmanta.protocol.auth import auth
+from inmanta.references import mutator, reference
+from inmanta.resources import Id, PurgeableResource, Resource, resource
+from inmanta.server import SLICE_AGENT_MANAGER, SLICE_COMPILER
+from inmanta.server.bootloader import InmantaBootloader
+from inmanta.server.config import AuthorizationProviderName
+from inmanta.server.protocol import Server, SliceStartupException
+from inmanta.server.services import orchestrationservice
+from inmanta.server.services.compilerservice import CompilerService, CompileRun
+from inmanta.signals import ProcessShutdown
+from inmanta.tornado import LoopResolverWithUnixSocketSuppport
+from inmanta.types import JsonType, ResourceIdStr, ResourceVersionIdStr
 from inmanta.util import ScheduledTask, Scheduler, TaskMethod, TaskSchedule
+from inmanta.vendor import libpip2pi, pyformance
+from inmanta.vendor.pyformance import MetricsRegistry
+from inmanta.warnings import WarningsManager
 from packaging.requirements import Requirement
+from packaging.version import Version
+from pytest_postgresql import factories
 
 """
 About the use of @parametrize_any and @slowtest:
@@ -94,74 +180,6 @@ About the fixtures that control the behavior related to the scheduler:
                     => Usage: Add the `@pytest.mark.parametrize("no_agent", [True])` annotation on the test case.
 """
 
-import asyncio
-import concurrent
-import csv
-import datetime
-import json
-import logging
-import os
-import queue
-import random
-import re
-import shutil
-import site
-import socket
-import string
-import subprocess
-import sys
-import tempfile
-import time
-import traceback
-import uuid
-import venv
-import weakref
-from collections import abc, defaultdict, namedtuple
-from collections.abc import AsyncIterator, Awaitable, Iterator
-from configparser import ConfigParser
-from typing import Any, Callable, Dict, Generic, Optional, Union
-
-import asyncpg
-import psutil
-import py
-import pyformance
-import pytest
-from asyncpg.exceptions import DuplicateDatabaseError
-from click import testing
-from pyformance.registry import MetricsRegistry
-from tornado import netutil
-
-import inmanta
-import inmanta.agent
-import inmanta.app
-import inmanta.compiler as compiler
-import inmanta.compiler.config
-import inmanta.main
-import inmanta.server.agentmanager as agentmanager
-import inmanta.user_setup
-from inmanta import config, const, data, env, loader, protocol, resources
-from inmanta.agent import handler
-from inmanta.agent.agent_new import Agent
-from inmanta.agent.in_process_executor import InProcessExecutorManager
-from inmanta.ast import CompilerException
-from inmanta.data.schema import SCHEMA_VERSION_TABLE
-from inmanta.db import util as db_util
-from inmanta.env import ActiveEnv, CommandRunner, LocalPackagePath, VirtualEnv, process_env, store_venv, swap_process_env
-from inmanta.export import ResourceDict, cfg_env, unknown_parameters
-from inmanta.module import InmantaModuleRequirement, InstallMode, Project, RelationPrecedenceRule
-from inmanta.moduletool import DefaultIsolatedEnvCached, ModuleTool, V2ModuleBuilder
-from inmanta.parser.plyInmantaParser import cache_manager
-from inmanta.protocol import VersionMatch
-from inmanta.server import SLICE_AGENT_MANAGER, SLICE_COMPILER
-from inmanta.server.bootloader import InmantaBootloader
-from inmanta.server.protocol import Server, SliceStartupException
-from inmanta.server.services import orchestrationservice
-from inmanta.server.services.compilerservice import CompilerService, CompileRun
-from inmanta.types import JsonType, ResourceIdStr
-from inmanta.warnings import WarningsManager
-from libpip2pi.commands import dir2pi
-from packaging.version import Version
-from pytest_postgresql import factories
 
 # Import test modules differently when conftest is put into the inmanta_tests packages
 PYTEST_PLUGIN_MODE: bool = __file__ and os.path.dirname(__file__).split("/")[-1] == "inmanta_tests"
@@ -173,7 +191,16 @@ else:
 logger = logging.getLogger(__name__)
 
 TABLES_TO_KEEP = [x.table_name() for x in data._classes] + [
+    "resource_set_configuration_model",
     "resourceaction_resource",
+    "dryrun_resource",
+    "inmanta_module",
+    "configurationmodel_modules",
+    "agent_modules",
+    "module_files",
+    "role_assignment",
+    "resource_diff",
+    "token",  # Managed via the SQLAlchemy ORM (TokenRepository), not a BaseDocument
 ]  # Join table
 
 # Save the cwd as early as possible to prevent that it gets overridden by another fixture
@@ -348,7 +375,7 @@ async def create_db(postgres_db, database_name_internal):
 
 
 @pytest.fixture(scope="session")
-def database_name_internal():
+def database_name_internal() -> str:
     """
     Internal use only, use database_name instead.
 
@@ -365,39 +392,40 @@ def database_name_internal():
 
 
 @pytest.fixture(scope="function")
-def database_name(create_db):
+def database_name(create_db: str) -> str:
     return create_db
 
 
 @pytest.fixture(scope="function")
-async def postgresql_client(postgres_db, database_name):
+async def postgresql_client(postgres_db, database_name_internal):
     client = await asyncpg.connect(
         host=postgres_db.host,
         port=postgres_db.port,
         user=postgres_db.user,
         password=postgres_db.password,
-        database=database_name,
+        database=database_name_internal,
     )
+    await data.asyncpg_on_connect(client)
     yield client
     await client.close()
 
 
 @pytest.fixture(scope="function")
-async def postgresql_pool(postgres_db, database_name):
-    client = await asyncpg.create_pool(
+async def postgresql_pool(postgres_db, database_name_internal):
+    pool = await asyncpg.create_pool(
         host=postgres_db.host,
         port=postgres_db.port,
         user=postgres_db.user,
         password=postgres_db.password,
-        database=database_name,
+        database=database_name_internal,
     )
-    yield client
-    await client.close()
+    yield pool
+    await pool.close()
 
 
 @pytest.fixture(scope="function")
 async def init_dataclasses_and_load_schema(postgres_db, database_name, clean_reset):
-    await data.connect(
+    await data.connect_pool(
         host=postgres_db.host,
         port=postgres_db.port,
         username=postgres_db.user,
@@ -405,7 +433,7 @@ async def init_dataclasses_and_load_schema(postgres_db, database_name, clean_res
         database=database_name,
     )
     yield
-    await data.disconnect()
+    await data.disconnect_pool()
 
 
 @pytest.fixture(scope="function")
@@ -421,7 +449,7 @@ async def hard_clean_db_post(postgresql_client):
 
 
 @pytest.fixture(scope="function")
-async def clean_db(postgresql_pool, create_db, postgres_db):
+async def clean_db(create_db, postgresql_client):
     """
     1) Truncated tables: All tables which are part of the inmanta schema, except for the schemaversion table. The version
                          number stored in the schemaversion table is read by the Inmanta server during startup.
@@ -429,22 +457,19 @@ async def clean_db(postgresql_pool, create_db, postgres_db):
                        not part of the Inmanta schema. These should be cleaned-up before running a new test.
     """
     yield
-    # By using the connection pool, we can make sure that the connection we use is alive
-    async with postgresql_pool.acquire() as postgresql_client:
-        tables_in_db = await postgresql_client.fetch(
-            "SELECT table_name FROM information_schema.tables WHERE table_schema='public'"
-        )
-        tables_in_db = [x["table_name"] for x in tables_in_db]
-        tables_to_preserve = TABLES_TO_KEEP
-        tables_to_preserve.append(SCHEMA_VERSION_TABLE)
-        tables_to_truncate = [x for x in tables_in_db if x in tables_to_preserve and x != SCHEMA_VERSION_TABLE]
-        tables_to_drop = [x for x in tables_in_db if x not in tables_to_preserve]
-        if tables_to_drop:
-            drop_query = "DROP TABLE %s CASCADE" % ", ".join(tables_to_drop)
-            await postgresql_client.execute(drop_query)
-        if tables_to_truncate:
-            truncate_query = "TRUNCATE %s CASCADE" % ", ".join(tables_to_truncate)
-            await postgresql_client.execute(truncate_query)
+
+    tables_in_db = await postgresql_client.fetch("SELECT table_name FROM information_schema.tables WHERE table_schema='public'")
+    tables_in_db = [x["table_name"] for x in tables_in_db]
+    tables_to_preserve = TABLES_TO_KEEP
+    tables_to_preserve.append(SCHEMA_VERSION_TABLE)
+    tables_to_truncate = [x for x in tables_in_db if x in tables_to_preserve and x != SCHEMA_VERSION_TABLE]
+    tables_to_drop = [x for x in tables_in_db if x not in tables_to_preserve]
+    if tables_to_drop:
+        drop_query = "DROP TABLE %s CASCADE" % ", ".join(tables_to_drop)
+        await postgresql_client.execute(drop_query)
+    if tables_to_truncate:
+        truncate_query = "TRUNCATE %s CASCADE" % ", ".join(tables_to_truncate)
+        await postgresql_client.execute(truncate_query)
 
 
 @pytest.fixture(scope="function")
@@ -523,13 +548,11 @@ def get_type_of_column(postgresql_client) -> Callable[[], Awaitable[Optional[str
 @pytest.fixture(scope="function")
 def deactive_venv() -> ActiveEnv:
     snapshot = env.store_venv()
-    old_available_extensions = (
-        dict(InmantaBootloader.AVAILABLE_EXTENSIONS) if InmantaBootloader.AVAILABLE_EXTENSIONS is not None else None
-    )
     yield process_env
     snapshot.restore()
     loader.PluginModuleFinder.reset()
-    InmantaBootloader.AVAILABLE_EXTENSIONS = old_available_extensions
+    # The venv is back to what it was, so discovery will find the same extensions again.
+    inmanta.util.reset_available_extensions_cache()
 
 
 def reset_metrics():
@@ -563,19 +586,22 @@ def clean_reset_session():
 
 def reset_all_objects():
     resources.resource.reset()
-    asyncio.set_child_watcher(None)
     reset_metrics()
     # No dynamic loading of commands at the moment, so no need to reset/reload
     # command.Commander.reset()
     handler.Commander.reset()
     Project._project = None
     unknown_parameters.clear()
-    InmantaBootloader.AVAILABLE_EXTENSIONS = None
+    inmanta.util.reset_available_extensions_cache()
     V2ModuleBuilder.DISABLE_DEFAULT_ISOLATED_ENV_CACHED = False
     compiler.Finalizers.reset_finalizers()
     auth.AuthJWTConfig.reset()
     InmantaLoggerConfig.clean_instance()
     AsyncHTTPClient.configure(None)
+    reference.reset()
+    mutator.reset()
+    LoopResolverWithUnixSocketSuppport.clear_unix_socket_registry()
+    ProcessShutdown.reset()
 
 
 @pytest.fixture()
@@ -689,9 +715,96 @@ def log_state_tcp_ports(request, log_file):
     _write_log_line(f"After run test case {request.function.__name__}:")
 
 
+@pytest.fixture
+def enable_auth() -> bool:
+    """
+    A fixture that indicates whether the server_config fixture should
+    set server.auth to true or false.
+    """
+    return False
+
+
+@pytest.fixture
+def authentication_method() -> AuthMethod:
+    """
+    A fixture that returns the authentication method configured by the server_config fixture.
+    """
+    return AuthMethod.oidc
+
+
+@pytest.fixture
+def authorization_provider() -> AuthorizationProviderName:
+    """
+    A fixture that returns the authorization provider configured by the server_config fixture.
+    """
+    return AuthorizationProviderName.policy_engine
+
+
+@pytest.fixture
+def access_policy() -> str:
+    """
+    A fixture that returns the access policy configured by the server_config fixture.
+    """
+    return """
+        package policy
+
+        # Allow everything
+        default allow:=true
+    """
+
+
+@pytest.fixture(scope="session")
+def path_policy_engine_executable() -> str:
+    """
+    Returns the path to the Open Policy Agent executable.
+    This method caches the executables to prevent slow setup times of the test suite.
+    """
+    opa_version = inmanta.OPA_VERSION
+    cache_dir = os.path.abspath(os.path.join(__file__, "..", "data", "opa_executables.cache", f"v{opa_version}"))
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_file = os.path.join(cache_dir, "opa_linux_amd64_static")
+    if not os.path.exists(cache_file):
+        with open(cache_file, "wb") as fp:
+            opa_executables_url_prefix = os.environ.get(
+                "INMANTA_OPA_EXECUTABLES_URL_PREFIX", "https://openpolicyagent.org/downloads"
+            )
+            url_to_opa_executable = f"{opa_executables_url_prefix}/v{opa_version}/opa_linux_amd64_static"
+            logger.info("Downloading OPA executable from %s", url_to_opa_executable)
+            req = requests.get(url_to_opa_executable, stream=True)
+            req.raise_for_status()
+            for chunk in req.iter_content(chunk_size=1024):
+                fp.write(chunk)
+        # Give owner execute permissions on file
+        os.chmod(cache_file, stat.S_IRWXU)
+    yield cache_file
+
+
+@pytest.fixture(scope="function")
+def content_features_file() -> str:
+    """
+    A fixture that returns the content of the features file
+    that should be configured on the inmanta server.
+    """
+    return """
+        slices: {}
+    """
+
+
 @pytest.fixture(scope="function")
 async def server_config(
-    inmanta_config, postgres_db, database_name, clean_reset, unused_tcp_port_factory, auto_start_agent, no_agent
+    inmanta_config,
+    postgres_db,
+    database_name,
+    clean_reset,
+    unused_tcp_port_factory,
+    auto_start_agent,
+    no_agent,
+    enable_auth: bool,
+    authentication_method: AuthMethod,
+    authorization_provider: AuthorizationProviderName,
+    access_policy: str,
+    path_policy_engine_executable: str,
+    content_features_file: str,
 ):
     reset_metrics()
     agentmanager.assert_no_start_scheduler = not auto_start_agent
@@ -720,11 +833,26 @@ async def server_config(
         config.Config.set("server", "agent-process-purge-interval", "0")
         config.Config.set("config", "executable", os.path.abspath(inmanta.app.__file__))
         config.Config.set("server", "agent-timeout", "2")
+        config.Config.set("server", "ws-ping-interval", "1")
+        config.Config.set("client", "ws-ping-interval", "1")
         config.Config.set("agent", "agent-repair-interval", "0")
-        config.Config.set("agent", "executor-mode", "forking")
         config.Config.set("agent", "executor-venv-retention-time", "60")
         config.Config.set("agent", "executor-retention-time", "10")
-        yield config
+        utils.configure_auth(
+            auth=enable_auth,
+            ca=False,
+            ssl=False,
+            authentication_method=authentication_method,
+            authorization_provider=authorization_provider,
+            access_policy=access_policy,
+            path_opa_executable=path_policy_engine_executable,
+        )
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=True, delete_on_close=True) as fh:
+            fh.write(content_features_file)
+            fh.flush()
+            config.feature_file_config.set(fh.name)
+            yield config
+
     agentmanager.assert_no_start_scheduler = False
     agentmanager.no_start_scheduler = False
 
@@ -769,12 +897,30 @@ async def server(server_pre_start, request, auto_start_agent) -> abc.AsyncIterat
     ids=["SSL and Auth", "SSL", "Auth", "Normal", "SSL and Auth with not self signed certificate"],
 )
 async def server_multi(
-    server_pre_start, inmanta_config, postgres_db, database_name, request, clean_reset, unused_tcp_port_factory
+    server_pre_start,
+    inmanta_config,
+    postgres_db,
+    database_name,
+    request,
+    clean_reset,
+    unused_tcp_port_factory,
+    authentication_method: AuthMethod,
+    authorization_provider: AuthorizationProviderName,
+    access_policy: str,
+    path_policy_engine_executable: str,
 ):
     with tempfile.TemporaryDirectory() as state_dir:
         ssl, auth, ca = request.param
 
-        utils.configure_auth(auth, ca, ssl)
+        utils.configure_auth(
+            auth=auth,
+            ca=ca,
+            ssl=ssl,
+            authentication_method=authentication_method,
+            authorization_provider=authorization_provider,
+            access_policy=access_policy,
+            path_opa_executable=path_policy_engine_executable,
+        )
 
         # Config.set() always expects a string value
         pg_password = "" if postgres_db.password is None else postgres_db.password
@@ -796,8 +942,9 @@ async def server_multi(
         config.Config.set("server", "bind-address", "127.0.0.1")
         config.Config.set("config", "executable", os.path.abspath(inmanta.app.__file__))
         config.Config.set("server", "agent-timeout", "2")
+        config.Config.set("server", "ws-ping-interval", "1")
+        config.Config.set("client", "ws-ping-interval", "1")
         config.Config.set("agent", "agent-repair-interval", "0")
-        config.Config.set("agent", "executor-mode", "forking")
         config.Config.set("agent", "executor-venv-retention-time", "60")
         config.Config.set("agent", "executor-retention-time", "10")
 
@@ -842,11 +989,43 @@ DISABLE_STATE_CHECK = False
 
 
 @pytest.fixture(scope="function")
-async def agent_factory(server, monkeypatch) -> AsyncIterator[Callable[[uuid.UUID], Awaitable[Agent]]]:
-    agentmanager = server.get_slice(SLICE_AGENT_MANAGER)
+def executor_factory():
+
+    def default_executor(
+        environment: uuid.UUID,
+        client: inmanta.protocol.Client,
+        eventloop: asyncio.AbstractEventLoop,
+        parent_logger: logging.Logger,
+        thread_pool: ThreadPoolExecutor,
+        code_dir: str,
+        env_dir: str,
+    ):
+        executor: ExecutorManager[Executor] = InProcessExecutorManager(
+            environment,
+            client,
+            eventloop,
+            parent_logger,
+            thread_pool,
+            code_dir,
+            env_dir,
+            False,
+        )
+
+        executor = WriteBarierExecutorManager(executor)
+        return executor
+
+    return default_executor
+
+
+@pytest.fixture(scope="function")
+async def agent_factory(
+    server, client, monkeypatch, executor_factory
+) -> AsyncIterator[Callable[[uuid.UUID], Awaitable[Agent]]]:
     agents: list[Agent] = []
 
-    async def create(environment: uuid.UUID) -> Agent:
+    async def create(environment: uuid.UUID | str) -> Agent:
+        if isinstance(environment, str):
+            environment = uuid.UUID(environment)
         # Mock scheduler state-dir: outside of tests this happens
         # when the scheduler config is loaded, before starting the scheduler
         server_state_dir = config.Config.get("config", "state-dir")
@@ -858,7 +1037,7 @@ async def agent_factory(server, monkeypatch) -> AsyncIterator[Callable[[uuid.UUI
         # Restore state-dir
         config.Config.set("config", "state-dir", str(server_state_dir))
 
-        executor = InProcessExecutorManager(
+        executor = executor_factory(
             environment,
             a._client,
             asyncio.get_running_loop(),
@@ -866,18 +1045,18 @@ async def agent_factory(server, monkeypatch) -> AsyncIterator[Callable[[uuid.UUI
             a.thread_pool,
             str(pathlib.Path(a._storage["executors"]) / "code"),
             str(pathlib.Path(a._storage["executors"]) / "venvs"),
-            False,
         )
-
-        executor = WriteBarierExecutorManager(executor)
-
         a.executor_manager = executor
         a.scheduler.executor_manager = executor
-        a.scheduler.code_manager = utils.DummyCodeManager(a._client)
+        a.scheduler.code_manager = utils.DummyCodeManager()
         await a.start()
+
+        def _is_session_established() -> bool:
+            """Wait until this agent's session has completed the handshake (SESSION_OPENED received)."""
+            return a.session is not None and a.session.active
+
         await utils.retry_limited(
-            lambda: agentmanager.get_agent_client(tid=environment, endpoint=const.AGENT_SCHEDULER_ID, live_agent_only=True)
-            is not None,
+            _is_session_established,
             timeout=10,
         )
         return a
@@ -887,8 +1066,23 @@ async def agent_factory(server, monkeypatch) -> AsyncIterator[Callable[[uuid.UUI
     global DISABLE_STATE_CHECK
     try:
         if not DISABLE_STATE_CHECK:
+            all_environments = {agent.environment for agent in agents}
+            for environment in all_environments:
+                # Make sure that the scheduler doesn't deploy anything anymore, because this would alter
+                # the last_handler_run_at timestamp in the resource_state.
+                await client.all_agents_action(tid=environment, action=const.AgentAction.pause.value).value()
+                # Set data.RESET_DEPLOY_PROGRESS_ON_START back to False in all of the environments of the created agents
+                # Because this teardown asserts that the state is correct on restart and this setting breaks that assertion
+                result = await client.set_setting(environment, data.RESET_DEPLOY_PROGRESS_ON_START, False)
+                assert result.code == 200, result.result
             for agent in agents:
                 await agent.stop_working()
+                if not agent.active():
+                    # Session is no longer active (e.g. environment was halted during the test, or another
+                    # SessionEndpoint with the same name displaced this one). Restarting the scheduler
+                    # requires an RPC to the server (compliance_reporting feature lookup), which would
+                    # fail on a closed websocket. Skip the state-preservation check in that case.
+                    continue
                 the_state = copy.deepcopy(dict(agent.scheduler._state.resource_state))
                 for r, state in the_state.items():
                     if state.blocked is inmanta.deploy.state.Blocked.TEMPORARILY_BLOCKED:
@@ -899,10 +1093,9 @@ async def agent_factory(server, monkeypatch) -> AsyncIterator[Callable[[uuid.UUI
                 await agent.start_working()
                 new_state = copy.deepcopy(dict(agent.scheduler._state.resource_state))
                 assert the_state == new_state
-
-        await asyncio.gather(*[agent.stop() for agent in agents])
     finally:
         DISABLE_STATE_CHECK = False
+        await asyncio.gather(*[agent.stop() for agent in agents])
 
 
 @pytest.fixture(scope="function")
@@ -919,13 +1112,22 @@ async def agent(
 
 
 @pytest.fixture(scope="function")
-async def agent_no_state_check(server, environment, agent_factory: Callable[[uuid.UUID], Awaitable[Agent]], monkeypatch):
-    """Construct an agent that can execute using the resource container"""
+async def agent_factory_no_state_check(
+    agent_factory: Callable[[uuid.UUID], Awaitable[Agent]],
+) -> Callable[[uuid.UUID], Awaitable[Agent]]:
     global DISABLE_STATE_CHECK
     DISABLE_STATE_CHECK = True
+    yield agent_factory
+
+
+@pytest.fixture(scope="function")
+async def agent_no_state_check(
+    server, environment, agent_factory_no_state_check: Callable[[uuid.UUID], Awaitable[Agent]], monkeypatch
+):
+    """Construct an agent that can execute using the resource container"""
     agentmanager = server.get_slice(SLICE_AGENT_MANAGER)
 
-    a: Agent = await agent_factory(uuid.UUID(environment))
+    a: Agent = await agent_factory_no_state_check(uuid.UUID(environment))
     await utils.retry_limited(lambda: len(agentmanager.sessions) == 1, 10)
 
     yield a
@@ -964,13 +1166,20 @@ async def null_agent_multi(server_multi, environment_multi):
 
 
 @pytest.fixture(scope="function")
-async def agent_multi(server_multi, environment_multi):
+async def agent_multi(server_multi, environment_multi, request):
     """Construct an agent that can execute using the resource container"""
     server = server_multi
     environment = environment_multi
     agentmanager = server.get_slice(SLICE_AGENT_MANAGER)
 
-    a = Agent(environment)
+    token: str | None = None
+    if "Auth" in request.node.callspec.id:
+        # Agents, started by the server, always get a token that is scoped to its
+        # own environment. We do the same here to mimic the same behavior for in-process
+        # agents used by the test suite.
+        token = protocol.encode_token(client_types=["agent"], environment=environment)
+
+    a = Agent(environment, token=token)
 
     executor = InProcessExecutorManager(
         environment,
@@ -985,7 +1194,7 @@ async def agent_multi(server_multi, environment_multi):
     executor = WriteBarierExecutorManager(executor)
     a.executor_manager = executor
     a.scheduler.executor_manager = executor
-    a.scheduler.code_manager = utils.DummyCodeManager(a._client)
+    a.scheduler.code_manager = utils.DummyCodeManager()
 
     await a.start()
 
@@ -1060,6 +1269,7 @@ async def environment_creator() -> AsyncIterator[Callable[[protocol.Client, str,
         :return: The uuid of the newly created environment as a string.
         """
         result = await client.create_environment(project_id=project_id, name=env_name)
+        assert result.code == 200, result
         env_id = result.result["environment"]["id"]
 
         cfg_env.set(env_id)
@@ -1251,7 +1461,6 @@ class SnippetCompilationTest(KeepOnFail):
         snippet: str,
         *,
         autostd: bool = False,
-        ministd: bool = False,
         install_project: bool = True,
         install_v2_modules: Optional[list[LocalPackagePath]] = None,
         add_to_module_path: Optional[list[str]] = None,
@@ -1260,11 +1469,11 @@ class SnippetCompilationTest(KeepOnFail):
         python_requires: Optional[list[Requirement]] = None,
         install_mode: Optional[InstallMode] = None,
         relation_precedence_rules: Optional[list[RelationPrecedenceRule]] = None,
-        strict_deps_check: Optional[bool] = None,
         use_pip_config_file: bool = False,
         index_url: Optional[str] = None,
         extra_index_url: list[str] = [],
         main_file: str = "main.cf",
+        pre: bool | None = None,
     ) -> Project:
         """
         Sets up the project to compile a snippet of inmanta DSL. Activates the compiler environment (and patches
@@ -1282,15 +1491,12 @@ class SnippetCompilationTest(KeepOnFail):
                              no install mode is set explicitly in the project.yml file.
         :param relation_precedence_policy: The relation precedence policy that should be stored in the project.yml file of the
                                            Inmanta project.
-        :param strict_deps_check: True iff the returned project should have strict dependency checking enabled.
         :param use_pip_config_file: True iff the pip config file should be used and no source is required for v2 to work
                                     False if a package source is needed for v2 modules to work
         :param main_file: Path to the .cf file to use as main entry point. A relative or an absolute path can be provided.
             If a relative path is used, it's interpreted relative to the root of the project directory.
         :param autostd: do we automatically import std? This does have a performance impact!
             it is small on individual test cases, (100 ms) but it adds up quickly (as this is 50% of the run time)
-        :param ministd: if we need some of std, but not everything, this loads a small, embedded version of std, that has less
-            overhead
         """
         self.setup_for_snippet_external(
             snippet,
@@ -1304,15 +1510,15 @@ class SnippetCompilationTest(KeepOnFail):
             index_url,
             extra_index_url,
             main_file,
+            pre=pre,
         )
 
         dirty_venv = autostd or install_project or install_v2_modules or self.re_check_venv or python_requires
 
         return self._load_project(
-            autostd or ministd,
+            autostd,
             install_project,
             install_v2_modules,
-            strict_deps_check=strict_deps_check,
             main_file=main_file,
             dirty_venv=dirty_venv,
         )
@@ -1323,13 +1529,10 @@ class SnippetCompilationTest(KeepOnFail):
         install_project: bool,
         install_v2_modules: Optional[list[LocalPackagePath]] = None,
         main_file: str = "main.cf",
-        strict_deps_check: Optional[bool] = None,
         dirty_venv: bool = True,
     ):
         loader.PluginModuleFinder.reset()
-        self.project = Project(
-            self.project_dir, autostd=autostd, main_file=main_file, venv_path=self.venv, strict_deps_check=strict_deps_check
-        )
+        self.project = Project(self.project_dir, autostd=autostd, main_file=main_file, venv_path=self.venv)
         Project.set(self.project)
 
         if dirty_venv:
@@ -1376,7 +1579,8 @@ class SnippetCompilationTest(KeepOnFail):
         index_url: Optional[str] = None,
         extra_index_url: list[str] = [],
         main_file: str = "main.cf",
-        ministd: bool = False,
+        environment_settings: dict[str, EnvSettingType] | None = None,
+        pre: bool | None = None,
     ) -> None:
         add_to_module_path = add_to_module_path if add_to_module_path is not None else []
         python_package_sources = python_package_sources if python_package_sources is not None else []
@@ -1384,20 +1588,15 @@ class SnippetCompilationTest(KeepOnFail):
         project_requires = project_requires if project_requires is not None else []
         python_requires = python_requires if python_requires is not None else []
         relation_precedence_rules = relation_precedence_rules if relation_precedence_rules else []
-        ministd_path = os.path.join(__file__, "..", "data/mini_str_container")
-        if ministd:
-            add_to_module_path += ministd_path
         with open(os.path.join(self.project_dir, "project.yml"), "w", encoding="utf-8") as cfg:
-            cfg.write(
-                f"""
+            cfg.write(f"""
             name: snippet test
             modulepath: {self._get_modulepath_for_project_yml_file(add_to_module_path)}
             downloadpath: {self.libs}
             version: 1.0
             repo:
                 - {{type: git, url: {self.repo} }}
-            """.rstrip()
-            )
+            """.rstrip())
 
             if relation_precedence_rules:
                 cfg.write("\n            relation_precedence_policy:\n")
@@ -1408,22 +1607,22 @@ class SnippetCompilationTest(KeepOnFail):
             if install_mode:
                 cfg.write(f"\n            install_mode: {install_mode.value}")
 
-            cfg.write(
-                f"""
+            cfg.write(f"""
             pip:
                 use_system_config: {use_pip_config_file}
-"""
-            )
+""")
             if index_url:
-                cfg.write(
-                    f"""                index_url: {index_url}
-"""
-                )
+                cfg.write(f"""                index_url: {index_url}
+""")
             if extra_index_url:
-                cfg.write(
-                    f"""                extra_index_url: [{", ".join(url for url in extra_index_url)}]
-"""
-                )
+                cfg.write(f"""                extra_index_url: [{", ".join(url for url in extra_index_url)}]
+""")
+            if pre is not None:
+                cfg.write(f"""                pre: {str(pre).lower()}
+""")
+            if environment_settings:
+                cfg.write("\n            environment_settings:\n")
+                cfg.write("\n".join(f"                {name}: {value}" for name, value in environment_settings.items()))
         with open(os.path.join(self.project_dir, "requirements.txt"), "w", encoding="utf-8") as fd:
             fd.write("\n".join(str(req) for req in python_requires))
         self.main = os.path.join(self.project_dir, main_file)
@@ -1486,7 +1685,7 @@ class SnippetCompilationTest(KeepOnFail):
         from inmanta.export import Exporter  # noqa: H307
 
         try:
-            (types, scopes) = compiler.do_compile()
+            types, scopes = compiler.do_compile()
         except Exception:
             types, scopes = (None, None)
             if do_raise:
@@ -1501,10 +1700,10 @@ class SnippetCompilationTest(KeepOnFail):
         return export.run(
             types,
             scopes,
-            model_export=False,
             include_status=include_status,
             partial_compile=partial_compile,
             resource_sets_to_remove=resource_sets_to_remove,
+            export_env_var_settings=deploy,
         )
 
     async def do_export_and_deploy(
@@ -1533,14 +1732,13 @@ class SnippetCompilationTest(KeepOnFail):
         snippet,
         shouldbe,
         indent_offset=0,
-        ministd: bool = False,
         autostd: bool = False,
     ):
         """
         Set up project to expect an error during compilation or project install.
         """
         try:
-            self.setup_for_snippet(snippet, ministd=ministd, autostd=autostd)
+            self.setup_for_snippet(snippet, autostd=autostd)
             compiler.do_compile()
             assert False, "Should get exception"
         except CompilerException as e:
@@ -1569,28 +1767,6 @@ class SnippetCompilationTest(KeepOnFail):
         os.symlink(self.env, venv)
         return self._load_project(autostd=False, install_project=True, main_file=main_file)
 
-    def create_module(self, name: str, initcf: str = "", initpy: str = "") -> None:
-        module_dir = os.path.join(self.libs, name)
-        os.mkdir(module_dir)
-        os.mkdir(os.path.join(module_dir, "model"))
-        os.mkdir(os.path.join(module_dir, "files"))
-        os.mkdir(os.path.join(module_dir, "templates"))
-        os.mkdir(os.path.join(module_dir, "plugins"))
-
-        with open(os.path.join(module_dir, "model", "_init.cf"), "w+") as fd:
-            fd.write(initcf)
-
-        with open(os.path.join(module_dir, "plugins", "__init__.py"), "w+") as fd:
-            fd.write(initpy)
-
-        with open(os.path.join(module_dir, "module.yml"), "w+") as fd:
-            fd.write(
-                f"""name: {name}
-version: 0.1
-license: Test License
-                """
-            )
-
 
 @pytest.fixture(scope="session")
 def snippetcompiler_global() -> Iterator[SnippetCompilationTest]:
@@ -1600,9 +1776,67 @@ def snippetcompiler_global() -> Iterator[SnippetCompilationTest]:
     ast.tearDownClass()
 
 
+# The test modules in modules_v2_dir that every snippetcompiler test can import.
+# The install_snippet_test_modules fixture adds them to the venv that all snippetcompiler tests share.
+# The other modules in modules_v2_dir stay out of that venv. The tests that use them install them as they need.
+# Add a module to this list when tests only import it. Leave it out when tests check how it installs.
+SNIPPET_TEST_MODULES: Sequence[str] = [
+    "catch_all_arguments",
+    "dataclasses",
+    "exp",
+    "keyword_only_arguments",
+    "lma",
+    "math",
+    "mod4",
+    "plugin_context_and_defaults",
+    "plugin_invalid_union_type",
+    "plugin_missing_type_annotation",
+    "plugin_native_types",
+    "plugin_returned_type_validation",
+    "plugin_typing",
+    "test_1221",
+    "test_1774",
+    "test_1920",
+    "test_5790",
+    "test_5790_follow_up_mod_a",
+    "test_5790_follow_up_mod_b",
+    "test_674",
+    "test_plugin_load_error",
+    "test_resources",
+    "testmodule_integer_id",
+    "tests",
+    "type_hinting",
+]
+
+
+@pytest.fixture(scope="session")
+def install_snippet_test_modules(request: pytest.FixtureRequest, snippetcompiler_global: SnippetCompilationTest) -> None:
+    """
+    Installs the SNIPPET_TEST_MODULES in the compiler venv of the snippetcompiler fixture, once per test session.
+    Does nothing when this conftest runs as the pytest-inmanta-extensions plugin, which doesn't ship these modules.
+    """
+    if PYTEST_PLUGIN_MODE:
+        return
+    # Requested here rather than as an argument, so that plugin mode doesn't build the index
+    local_module_package_index: str = request.getfixturevalue("local_module_package_index")
+    venv: ReentrantVirtualEnv = snippetcompiler_global.venv
+    venv.use_virtual_env()
+    try:
+        venv.install_for_config(
+            requirements=inmanta.util.parse_requirements([f"inmanta-module-{name}" for name in SNIPPET_TEST_MODULES]),
+            config=PipConfig(index_url=local_module_package_index),
+        )
+    finally:
+        venv.deactivate()
+
+
 @pytest.fixture(scope="function")
 def snippetcompiler(
-    inmanta_config: ConfigParser, snippetcompiler_global: SnippetCompilationTest, modules_dir: str, clean_reset
+    inmanta_config: ConfigParser,
+    snippetcompiler_global: SnippetCompilationTest,
+    install_snippet_test_modules: None,
+    modules_dir: str,
+    clean_reset,
 ) -> Iterator[SnippetCompilationTest]:
     """
     Yields a SnippetCompilationTest instance with shared libs directory and compiler venv.
@@ -1644,7 +1878,7 @@ class CLI:
     async def run(self, *args, **kwargs):
         # set column width very wide so lines are not wrapped
         os.environ["COLUMNS"] = "1000"
-        runner = testing.CliRunner(mix_stderr=False)
+        runner = testing.CliRunner()
         cmd_args = ["--host", "localhost", "--port", config.Config.get("cmdline_rest_transport", "port")]
         cmd_args.extend(args)
 
@@ -1874,7 +2108,7 @@ def create_empty_local_package_index_factory() -> Callable[[str], str]:
         """
         tmpdir = tempfile.mkdtemp(prefix=f"{prefix}-")
         created_directories.append(tmpdir)  # Keep track of the tempdir for cleanup
-        dir2pi(argv=["dir2pi", tmpdir])
+        libpip2pi.dir2pi(tmpdir)
         index_dir = os.path.join(tmpdir, "simple")  # The 'simple' directory is created inside the tmpdir by dir2pi
         return index_dir
 
@@ -1886,54 +2120,17 @@ def create_empty_local_package_index_factory() -> Callable[[str], str]:
 
 
 @pytest.fixture(scope="session")
-def local_module_package_index(modules_v2_dir: str) -> Iterator[str]:
+def local_module_package_index(modules_v2_dir: str, set_running_tests: None) -> str:
     """
     Creates a local pip index for all v2 modules in the modules v2 dir. The modules are built and published to the index.
+    It requests set_running_tests, so that the builds use the build environment that the test suite shares.
+
+    The index is cached across test sessions, see utils.build_module_package_index().
+
     :return: The path to the index
     """
-
     cache_dir = os.path.abspath(os.path.join(os.path.dirname(modules_v2_dir), f"{os.path.basename(modules_v2_dir)}.cache"))
-    build_dir = os.path.join(cache_dir, "build")
-    index_dir = os.path.join(build_dir, "simple")
-    timestamp_file = os.path.join(cache_dir, "cache_creation_timestamp")
-
-    def _should_rebuild_cache() -> bool:
-        if any(not os.path.exists(f) for f in [build_dir, index_dir, timestamp_file]):
-            # Cache doesn't exist
-            return True
-        if len(os.listdir(index_dir)) != len(os.listdir(modules_v2_dir)) + 3:  # #modules + index.html + setuptools + wheel
-            # Modules were added/removed from the build_dir
-            return True
-        # Cache is dirty
-        return any(
-            os.path.getmtime(os.path.join(root, f)) > os.path.getmtime(timestamp_file)
-            for root, _, files in os.walk(modules_v2_dir)
-            for f in files
-            if "egg-info" not in root  # we write egg info in some test, messing up the tests
-        )
-
-    if _should_rebuild_cache():
-        logger.info("Cache %s is dirty. Rebuilding cache.", cache_dir)  # Remove cache
-        if os.path.exists(cache_dir):
-            shutil.rmtree(cache_dir)
-        os.makedirs(build_dir)
-        # Build modules
-        for module_dir in os.listdir(modules_v2_dir):
-            path: str = os.path.join(modules_v2_dir, module_dir)
-            ModuleTool().build(path=path, output_dir=build_dir, wheel=True)
-        # Download bare necessities
-        CommandRunner(logging.getLogger(__name__)).run_command_and_log_output(
-            ["pip", "download", "setuptools", "wheel"], cwd=build_dir
-        )
-
-        # Build python package repository
-        dir2pi(argv=["dir2pi", build_dir])
-        # Update timestamp file
-        open(timestamp_file, "w").close()
-    else:
-        logger.info("Using cache %s", cache_dir)
-
-    yield index_dir
+    return utils.build_module_package_index(modules_v2_dir, cache_dir)
 
 
 @pytest.fixture
@@ -2026,10 +2223,12 @@ def guard_testing_venv():
     assert not venv_was_altered, error_message
 
 
-@pytest.fixture(scope="function", autouse=True)
-async def set_running_tests():
+@pytest.fixture(scope="session", autouse=True)
+def set_running_tests() -> None:
     """
-    Ensure the RUNNING_TESTS variable is True when running tests
+    Ensure the RUNNING_TESTS variable is True when running tests.
+    The fixture is session-scoped, so it sets the variable only once. If a test changes the variable directly,
+    the change leaks into the tests that run after it. Tests that change it should use monkeypatch.
     """
     inmanta.RUNNING_TESTS = True
 
@@ -2309,15 +2508,14 @@ def resource_container(clean_reset):
                 current.value = self.get(resource.id.get_agent_name(), resource.key)
             else:
                 current.value = None
-
+            # Fail in read stage to test reporting resources
+            if self.fail(resource.id.get_agent_name(), resource.key):
+                raise Exception("Failed")
             return current
 
         def do_changes(self, ctx, resource, changes):
             if self.skip(resource.id.get_agent_name(), resource.key):
                 raise SkipResource()
-
-            if self.fail(resource.id.get_agent_name(), resource.key):
-                raise Exception("Failed")
 
             if "purged" in changes:
                 self.touch(resource.id.get_agent_name(), resource.key)
@@ -2730,3 +2928,161 @@ def resource_container(clean_reset):
         wait_for_condition_with_waiters=wait_for_condition_with_waiters,
     )
     Provider.reset()
+
+
+@pytest.fixture
+async def mixed_resource_generator(
+    server, client, null_agent, monkeypatch
+) -> AsyncIterator[Callable[[str, int, int], Awaitable[None]]]:
+    """
+    Generates resources with a mix of different status in the provided environment.
+
+    Each instance creates 2 new versions with put_partial (except for the first one that does a full compile)
+    The first version creates <resources_per_version> resources
+    The second version updates (changes an attribute of) <resources_per_version> - 10 resources and creates 10 new ones
+        The resources that are not updated on the second version are orphaned
+    This gives us a total of <instances> * (<resources_per_version> + 10) resources:
+        <instances> undefined
+        <instances> skipped for undefined
+        <instances> failed
+        <instances> skipped
+        <instances> deploying
+        <instances> non-compliant
+        min(<resources_per_version> / 2, 10) *<instances> orphans
+        <resources_per_version> - 5 deployed
+    """
+
+    async def _mixed_resource_generator(environment: str, instances: int, resources_per_version: int) -> None:
+        env_obj = await data.Environment.get_by_id(environment)
+        await env_obj.set(data.AUTO_DEPLOY, True)
+
+        if resources_per_version < 5:
+            raise Exception("resources_per_version cannot be less than 5")
+        deploy_counter = 0
+
+        dummy_scheduler = scheduler.ResourceScheduler(uuid.UUID(environment), executor_manager=None, client=null_agent._client)
+
+        async def mock_run(self) -> None:
+            """Mocks the call to TaskRunner._run."""
+            return
+
+        # We want dummy_scheduler._running=True so that read_version runs correctly
+        # But we don't want the TaskRunner to actually run anything that is scheduled (we will do that manually)
+        monkeypatch.setattr("inmanta.deploy.scheduler.TaskRunner._run", mock_run)
+        await dummy_scheduler._initialize()
+
+        async def make_resource_set(agent_index: int, iteration: int) -> tuple[list[dict[str, object]], int]:
+            is_full = agent_index == 0 and iteration == 0
+            if is_full:
+                version = await utils.ClientHelper(client, environment).get_version()
+            else:
+                version = 0
+
+            def resource_id(ri: int) -> str:
+                if iteration > 0 and ri >= resources_per_version / 2:
+                    ri += 10
+                return f"test::XResource{int(ri / (resources_per_version / 5))}[agent{agent_index},sub={ri}]"
+
+            attributes = [
+                {
+                    "id": f"{resource_id(ri)},v={version}",
+                    "send_event": False,
+                    "purged": False,
+                    "requires": [] if ri % 2 == 0 else [resource_id(ri - 1)],
+                    "my_attribute": iteration,
+                }
+                for ri in range(resources_per_version)
+            ]
+            resource_state = {resource_id(0): ResourceState.undefined}
+            resource_sets = {resource_id(ri): f"set{agent_index}" for ri in range(resources_per_version)}
+            if is_full:
+                result = await client.put_version(
+                    environment,
+                    version,
+                    attributes,
+                    module_version_info={},
+                    resource_state=resource_state,
+                    unknowns=[],
+                    version_info={},
+                    resource_sets=resource_sets,
+                )
+                assert result.code == 200
+            else:
+                result = await client.put_partial(
+                    environment,
+                    module_version_info={},
+                    resource_state=resource_state,
+                    unknowns=[],
+                    version_info={},
+                    resources=attributes,
+                    resource_sets=resource_sets,
+                )
+                assert result.code == 200
+                version = result.result["data"]
+            await utils.wait_until_version_is_released(client, environment, version)
+
+            # Updates the scheduler state
+            await dummy_scheduler.read_version()
+
+            # Get all resources
+            result = await client.get_version(tid=environment, id=version)
+            assert result.code == 200
+            all_resources: list[dict[str, object]] = result.result["resources"]
+
+            resources_in_dirty_set: list[dict[str, object]] = [
+                r
+                for r in all_resources
+                if r["resource_id"] in dummy_scheduler._state.dirty and r["agent"] == f"agent{agent_index}"
+            ]
+
+            async def deploy(resource: dict[str, object]) -> None:
+                nonlocal deploy_counter
+                deploy_counter = deploy_counter + 1
+                rid = ResourceIdStr(resource["resource_id"])
+                action_id = uuid.uuid4()
+                deploy_intent = await dummy_scheduler.deploy_start(action_id, rid)
+                if "sub=4]" in rid:
+                    # never finish deploying r4
+                    return
+                reported_resource_state: const.HandlerResourceState
+                if "sub=2]" in rid:
+                    reported_resource_state = const.HandlerResourceState.failed
+                elif "sub=3]" in rid:
+                    reported_resource_state = const.HandlerResourceState.skipped
+                elif "sub=5]" in rid:
+                    reported_resource_state = const.HandlerResourceState.non_compliant
+                else:
+                    reported_resource_state = const.HandlerResourceState.deployed
+
+                if deploy_intent is not None:
+                    await dummy_scheduler.deploy_done(
+                        deploy_intent,
+                        DeployReport(
+                            rvid=ResourceVersionIdStr(f"{rid},v={version}"),
+                            action_id=action_id,
+                            resource_state=reported_resource_state,
+                            messages=[],
+                            changes={},
+                            change=None,
+                        ),
+                    )
+
+            await asyncio.gather(*(deploy(resource) for resource in resources_in_dirty_set))
+            return resources_in_dirty_set, version
+
+        first_iteration_resources = {}
+        for agent in range(instances):
+            for iteration in [0, 1]:
+                resources, version = await make_resource_set(agent, iteration)
+                logger.warning("deploys: %d, agent: %d, iteration: %d", deploy_counter, agent, iteration)
+                # Since we are using null_agent we need to manually mark orphans
+                if iteration == 0:
+                    first_iteration_resources[agent] = {Id.parse_id(res["resource_id"]).resource_str() for res in resources}
+                elif iteration == 1:
+                    new_rids = {Id.parse_id(res["resource_id"]).resource_str() for res in resources}
+                    orphans = first_iteration_resources[agent] - new_rids
+                    await dummy_scheduler.state_update_manager.mark_as_orphan(
+                        environment=environment, orphaned_resources={rid: version - 1 for rid in orphans}
+                    )
+
+    yield _mixed_resource_generator

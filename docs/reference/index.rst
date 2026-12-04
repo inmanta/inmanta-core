@@ -16,7 +16,9 @@ Inmanta, please check out the :doc:`../quickstart` guide.
     projectyml
     api
     json
+    expertfeatures
     modules
-    openapi
+    python_client
+    swagger
     compatibility
     apilinks

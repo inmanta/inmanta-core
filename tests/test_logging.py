@@ -18,6 +18,7 @@ Contact: code@inmanta.com
 
 import logging
 import os.path
+import re
 import sys
 import uuid
 from asyncio import TimeoutError, subprocess, wait_for
@@ -347,7 +348,7 @@ def test_scheduler_documentation_conformance(inmanta_config, monkeypatch):
     )
     default = LoggingConfigBuilder()
     from_config = default.get_logging_config_from_options(
-        sys.stdout, Options(log_file_level="DEBUG"), component="scheduler", context={"environment": env}
+        sys.stdout, Options(log_file_level="DEBUG"), component="scheduler", context={"environment": str(env)}
     )
 
     assert from_config._to_dict_config() == from_file_dict
@@ -375,8 +376,7 @@ def test_logging_config_content_environment_variables(monkeypatch, capsys, tmpdi
     """
     logging_config_file = os.path.join(tmpdir, "config.yml")
     with open(logging_config_file, "w") as fh:
-        fh.write(
-            """
+        fh.write("""
                 disable_existing_loggers: false
                 formatters:
                   console_formatter:
@@ -392,8 +392,7 @@ def test_logging_config_content_environment_variables(monkeypatch, capsys, tmpdi
                   - console_handler
                   level: INFO
                 version: 1
-            """
-        )
+            """)
     logging_config.set(logging_config_file)
 
     # Set the INMANTA_CONFIG_LOGGING_CONFIG_TMPL environment variable and verify that it overrides
@@ -489,8 +488,7 @@ def test_logging_config_content_environment_variables(monkeypatch, capsys, tmpdi
     # Verify that the --logging-config CLI option still overrides all other config.
     other_logging_config_file = os.path.join(tmpdir, "cli.yml")
     with open(other_logging_config_file, "w") as fh:
-        fh.write(
-            """
+        fh.write("""
                 disable_existing_loggers: false
                 formatters:
                   console_formatter:
@@ -506,8 +504,7 @@ def test_logging_config_content_environment_variables(monkeypatch, capsys, tmpdi
                   - console_handler
                   level: INFO
                 version: 1
-            """
-        )
+            """)
     inmanta_logging_config.clean_instance()
     inmanta_logging_config = InmantaLoggerConfig.get_instance(stream=sys.stdout)
     inmanta_logging_config.apply_options(
@@ -556,7 +553,7 @@ async def test_output_default_logging_cmd(inmanta_config, tmp_path):
         # Assert we get an error if the output file already exists
         process = await subprocess.create_subprocess_exec(*args, stderr=subprocess.PIPE)
         try:
-            (_, stderr) = await wait_for(process.communicate(), timeout=5)
+            _, stderr = await wait_for(process.communicate(), timeout=5)
             assert f"The requested output location already exists: {output_file}" in stderr.decode()
         except TimeoutError as e:
             process.kill()
@@ -581,7 +578,7 @@ async def test_output_default_logging_cmd(inmanta_config, tmp_path):
     ]
     process = await subprocess.create_subprocess_exec(*args, stderr=subprocess.PIPE)
     try:
-        (_, stderr) = await wait_for(process.communicate(), timeout=5)
+        _, stderr = await wait_for(process.communicate(), timeout=5)
     except TimeoutError as e:
         process.kill()
         await process.communicate()
@@ -591,3 +588,137 @@ async def test_output_default_logging_cmd(inmanta_config, tmp_path):
         "The config being generated will be a template, but the given filename doesn't end with the .tmpl suffix."
         in stderr.decode()
     )
+
+
+async def test_sqlalchemy_logs(server, client, environment, caplog) -> None:
+    """
+    Verify that we don't produce sqlalchemy logs at INFO level or lower.
+    """
+    with caplog.at_level(logging.DEBUG):
+        # Perform a query that relies on SQLAlchemy
+        query = """
+        {
+            environments {
+                edges {
+                    node {
+                      id
+                    }
+                }
+            }
+        }
+        """
+        result = await client.graphql(query=query)
+        assert result.code == 200
+        # Verify that we don't have logs that contain queries.
+        assert not re.search(r"SELECT.*FROM", caplog.text, flags=re.DOTALL)
+
+
+@pytest.mark.parametrize("set_scheduler_logging_config", [True, False])
+async def test_get_all_log_files_logging_config(tmp_path, monkeypatch, set_scheduler_logging_config: bool):
+    """
+    Verify the behavior of the get_all_log_files() method when a logging
+    config is configured.
+    """
+    env_id = uuid.uuid4()
+    path_log_file_one = str(tmp_path / "one.log")
+    path_log_file_two = str(tmp_path / "two.log")
+    server_logging_config = f"""
+        disable_existing_loggers: false
+        formatters:
+          custom_formatter:
+            format: "%(message)s"
+        handlers:
+          handler_one:
+            class: logging.handlers.WatchedFileHandler
+            level: INFO
+            formatter: custom_formatter
+            filename: {path_log_file_one}
+            mode: a+
+          handler_two:
+            class: logging.FileHandler
+            level: ERROR
+            formatter: custom_formatter
+            filename: {path_log_file_two}
+            mode: a+
+          console_handler:
+            class: logging.StreamHandler
+            formatter: custom_formatter
+            level: INFO
+            stream: ext://sys.stdout
+        root:
+          handlers:
+          - handler_one
+          level: INFO
+        version: 1
+    """
+    monkeypatch.setenv("INMANTA_LOGGING_SERVER_CONTENT", server_logging_config)
+    if set_scheduler_logging_config:
+        path_log_file_three = str(tmp_path / "three.log")
+        scheduler_logging_config = f"""
+            disable_existing_loggers: false
+            formatters:
+              custom_formatter:
+                format: "%(message)s"
+            handlers:
+              handler_three:
+                class: logging.handlers.WatchedFileHandler
+                level: INFO
+                formatter: custom_formatter
+                filename: {path_log_file_three}
+                mode: a+
+              console_handler:
+                class: logging.StreamHandler
+                formatter: custom_formatter
+                level: INFO
+                stream: ext://sys.stdout
+            root:
+              handlers:
+              - handler_three
+              level: INFO
+            version: 1
+        """
+        monkeypatch.setenv("INMANTA_LOGGING_SCHEDULER_CONTENT", scheduler_logging_config)
+
+    inmanta_logging_config = InmantaLoggerConfig.get_instance(stream=sys.stdout)
+    inmanta_logging_config.apply_options(options=Options(), component="server", context={"environment": env_id})
+    expected_server_log_files = [path_log_file_one, path_log_file_two]
+    expected_scheduler_log_files = (
+        [
+            path_log_file_three,
+            f"/var/log/inmanta/agent-{env_id}.err",
+            f"/var/log/inmanta/agent-{env_id}.out",
+            "/var/log/inmanta/policy_engine.log",
+        ]
+        if set_scheduler_logging_config
+        else [
+            f"/var/log/inmanta/agent-{env_id}.err",
+            f"/var/log/inmanta/agent-{env_id}.log",
+            f"/var/log/inmanta/agent-{env_id}.out",
+            "/var/log/inmanta/policy_engine.log",
+            f"/var/log/inmanta/resource-actions-{env_id}.log",
+        ]
+    )
+    expected_log_files = [*expected_server_log_files, *expected_scheduler_log_files]
+    assert sorted(inmanta_logging_config.get_all_log_files(env_ids=[env_id])) == sorted(expected_log_files)
+
+
+async def test_get_all_log_files_no_logging_config(tmp_path):
+    """
+    Verify the behavior of the get_all_log_files() method when no logging config
+    has been configured.
+    """
+    env_id = uuid.uuid4()
+    log_file = str(tmp_path / "test.log")
+    inmanta_logging_config = InmantaLoggerConfig.get_instance(stream=sys.stdout)
+    inmanta_logging_config.apply_options(
+        options=Options(log_file=log_file), component="server", context={"environment": env_id}
+    )
+    expected_log_files = [
+        log_file,
+        f"/var/log/inmanta/agent-{env_id}.err",
+        f"/var/log/inmanta/agent-{env_id}.log",
+        f"/var/log/inmanta/agent-{env_id}.out",
+        f"/var/log/inmanta/resource-actions-{env_id}.log",
+        "/var/log/inmanta/policy_engine.log",
+    ]
+    assert sorted(inmanta_logging_config.get_all_log_files(env_ids=[env_id])) == sorted(expected_log_files)

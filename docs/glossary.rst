@@ -100,7 +100,7 @@ Glossary
         but can also delegate tasks to other (existing) tools.
 
     plugin
-        A plugin is a python function that can be used in the :term:`DSL`. This function recieves
+        A plugin is a python function that can be used in the :term:`DSL`. This function receives
         arguments from the configuration model and navigate relations and read attributes in the
         runtime model. Each function can also return a value to the model. Plugins are used for
         complex transformation based on data in the configuration model or to query external systems
@@ -116,6 +116,10 @@ Glossary
         configuration. Many configuration parameters, such a the IP address of a virtual machine at
         a cloud provider will not be known upfront. Inmanta marks this parameters as **unknown**.
         The state of any resource that uses such an unknown parameter becomes undefined.
+
+        For more context, see
+        :ref:`how unknowns propagate through the configuration model <language_unknowns>` and
+        :ref:`how the exporter deals with them <model_export_format>`.
 
     entity
         Concepts in the infrastructure are modelled in the configuration with entities. An entity
@@ -144,7 +148,7 @@ Glossary
         any servers (e.g. "serverless")
 
     infrastructure-as-code
-        Wikepedia defines "Infrastructure as code" as *the process of managing and provisioning
+        Wikipedia defines "Infrastructure as code" as *the process of managing and provisioning
         computer data centers through machine-readable definition files, rather than physical
         hardware configuration or interactive configuration tools.* Inmanta achieves this by using a
         desired state configuration model that is entirely expressed in code.

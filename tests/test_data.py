@@ -23,31 +23,36 @@ import logging
 import time
 import uuid
 from collections import abc
-from datetime import UTC
-from typing import Optional, cast
+from typing import Iterator, Optional
 
 import asyncpg
 import pytest
-from asyncpg import Connection, ForeignKeyViolationError
-from asyncpg.pool import Pool
+from asyncpg import Connection, Pool
 
 import utils
-from inmanta import const, data, util
+from inmanta import const, data
 from inmanta.const import AgentStatus, LogLevel
+from inmanta.data import model  # noqa
 from inmanta.data import ArgumentCollector, QueryType
 from inmanta.deploy import state
 from inmanta.resources import Id
-from inmanta.types import ResourceVersionIdStr
+from inmanta.types import ResourceIdStr, ResourceVersionIdStr
 
 
-async def test_connect_too_small_connection_pool(postgres_db, database_name: str, create_db_schema: bool = False):
-    pool: Pool = await data.connect(
+async def make_resource_set(environment: uuid.UUID, version: list[int]) -> data.ResourceSet:
+    resource_set = data.ResourceSet(environment=environment, id=uuid.uuid4())
+    await utils.insert_with_link_to_configuration_model(resource_set, versions=version)
+    return resource_set
+
+
+async def test_connect_too_small_connection_pool(postgres_db, database_name: str):
+    pool: Pool = await data.connect_pool(
         postgres_db.host,
         postgres_db.port,
         database_name,
         postgres_db.user,
         postgres_db.password,
-        create_db_schema,
+        create_db_schema=False,
         connection_pool_min_size=1,
         connection_pool_max_size=1,
         connection_timeout=120,
@@ -59,11 +64,11 @@ async def test_connect_too_small_connection_pool(postgres_db, database_name: str
             await pool.acquire(timeout=1.0)
     finally:
         await connection.close()
-        await data.disconnect()
+        await data.disconnect_pool()
 
 
 async def test_connect_default_parameters(postgres_db, database_name: str, create_db_schema: bool = False):
-    pool: Pool = await data.connect(
+    pool: Pool = await data.connect_pool(
         postgres_db.host, postgres_db.port, database_name, postgres_db.user, postgres_db.password, create_db_schema
     )
     assert pool is not None
@@ -71,13 +76,13 @@ async def test_connect_default_parameters(postgres_db, database_name: str, creat
         async with pool.acquire() as connection:
             assert connection is not None
     finally:
-        await data.disconnect()
+        await data.disconnect_pool()
 
 
 @pytest.mark.parametrize("min_size, max_size", [(-1, 1), (2, 1), (-2, -2)])
 async def test_connect_invalid_parameters(postgres_db, min_size, max_size, database_name: str, create_db_schema: bool = False):
     with pytest.raises(ValueError):
-        await data.connect(
+        await data.connect_pool(
             postgres_db.host,
             postgres_db.port,
             database_name,
@@ -90,9 +95,12 @@ async def test_connect_invalid_parameters(postgres_db, min_size, max_size, datab
 
 
 async def test_connection_failure(unused_tcp_port_factory, database_name, clean_reset):
+    """
+    Basic connectivity test: using an incorrect port raises an error
+    """
     port = unused_tcp_port_factory()
     with pytest.raises(OSError):
-        await data.connect("localhost", port, database_name, "testuser", None)
+        await data.connect_pool("localhost", port, database_name, "testuser", None)
 
 
 async def test_postgres_client(postgresql_client):
@@ -115,7 +123,7 @@ async def test_db_schema_enum_consistency(init_dataclasses_and_load_schema) -> N
     all_db_document_classes: abc.Set[type[data.BaseDocument]] = utils.get_all_subclasses(data.BaseDocument) - {
         data.BaseDocument
     }
-    exclude_enums = [state.DeployResult, state.Blocked]  # These enums are modelled in the db using a varchar
+    exclude_enums = [state.HandlerResult, state.Blocked]  # These enums are modelled in the db using a varchar
     for cls in all_db_document_classes:
         enums: abc.Mapping[str, data.Field] = {
             name: field
@@ -175,48 +183,42 @@ async def test_project_cascade_delete(init_dataclasses_and_load_schema):
         env = data.Environment(name=environment_name, project=project.id, repo_url="", repo_branch="")
         await env.insert()
 
-        agent_proc = data.AgentProcess(
+        agent_proc = data.SchedulerSession(
             hostname="testhost",
             environment=env.id,
             first_seen=datetime.datetime.now(),
-            last_seen=datetime.datetime.now(),
             sid=uuid.uuid4(),
         )
         await agent_proc.insert()
 
-        agi1 = data.AgentInstance(process=agent_proc.sid, name="agi1", tid=env.id)
-        await agi1.insert()
-        agi2 = data.AgentInstance(process=agent_proc.sid, name="agi2", tid=env.id)
-        await agi2.insert()
-
-        agent = data.Agent(
-            environment=env.id, name="agi1", last_failover=datetime.datetime.now(), paused=False, id_primary=agi1.id
-        )
+        agent = data.Agent(environment=env.id, name="agi1", paused=False)
         await agent.insert()
 
         version = int(time.time())
-        cm = data.ConfigurationModel(version=version, environment=env.id, is_suitable_for_partial_compiles=False)
+        cm = data.ConfigurationModel(version=version, environment=env.id)
         await cm.insert()
+        resource_set = await make_resource_set(env.id, [version])
 
         resource_ids = []
         for i in range(5):
             name = "file" + str(i)
             key = "std::testing::NullResource[agent1,name=" + name + "]"
-            res1 = data.Resource.new(environment=env.id, resource_version_id=key + ",v=%d" % version, attributes={"name": name})
+            rvid = key + ",v=%d" % version
+            res1 = data.Resource.new(
+                environment=env.id,
+                resource_version_id=rvid,
+                resource_set=resource_set,
+                attributes={"name": name},
+            )
             await res1.insert()
-            resource_ids.append((res1.environment, res1.resource_version_id))
-
-        code = data.Code(version=version, resource="std::testing::NullResource", environment=env.id)
-        await code.insert()
+            resource_ids.append((res1.environment, rvid))
 
         unknown_parameter = data.UnknownParameter(name="test", environment=env.id, version=version, source="")
         await unknown_parameter.insert()
 
-        return project, env, agent_proc, [agi1, agi2], agent, resource_ids, code, unknown_parameter
+        return project, env, agent_proc, agent, resource_ids, unknown_parameter
 
-    async def assert_project_exists(
-        project, env, agent_proc, agent_instances, agent, resource_ids, code, unknown_parameter, exists
-    ):
+    async def assert_project_exists(project, env, agent_proc, agent, resource_ids, unknown_parameter, exists):
         def func(x):
             if exists:
                 return x is not None
@@ -225,14 +227,15 @@ async def test_project_cascade_delete(init_dataclasses_and_load_schema):
 
         assert func(await data.Project.get_by_id(project.id))
         assert func(await data.Environment.get_by_id(env.id))
-        assert func(await data.AgentProcess.get_one(sid=agent_proc.sid))
-        assert func(await data.AgentInstance.get_by_id(agent_instances[0].id))
-        assert func(await data.AgentInstance.get_by_id(agent_instances[1].id))
+        assert func(await data.SchedulerSession.get_one(sid=agent_proc.sid))
         assert func(await data.Agent.get_one(environment=agent.environment, name=agent.name))
         for environment, resource_version_id in resource_ids:
             id = Id.parse_id(resource_version_id)
-            assert func(await data.Resource.get_one(environment=environment, resource_id=id.resource_str(), model=id.version))
-        assert func(await data.Code.get_one(environment=code.environment, resource=code.resource, version=code.version))
+            assert func(
+                await data.Resource.get_resource_for_version(
+                    environment=environment, resource_id=id.resource_str(), version=id.version
+                )
+            )
         assert func(await data.UnknownParameter.get_by_id(unknown_parameter.id))
 
     # Setup two environments
@@ -289,34 +292,35 @@ async def test_environment_cascade_content_only(init_dataclasses_and_load_schema
     env = data.Environment(name="dev", project=project.id, repo_url="", repo_branch="")
     await env.insert()
 
-    agent_proc = data.AgentProcess(
+    agent_proc = data.SchedulerSession(
         hostname="testhost",
         environment=env.id,
         first_seen=datetime.datetime.now(),
-        last_seen=datetime.datetime.now(),
         sid=uuid.uuid4(),
     )
     await agent_proc.insert()
 
-    agi1 = data.AgentInstance(process=agent_proc.sid, name="agi1", tid=env.id)
-    await agi1.insert()
-    agi2 = data.AgentInstance(process=agent_proc.sid, name="agi2", tid=env.id)
-    await agi2.insert()
-
-    agent = data.Agent(environment=env.id, name="agi1", last_failover=datetime.datetime.now(), paused=False, id_primary=agi1.id)
+    agent = data.Agent(environment=env.id, name="agi1", paused=False)
     await agent.insert()
 
     version = int(time.time())
-    cm = data.ConfigurationModel(version=version, environment=env.id, is_suitable_for_partial_compiles=False)
+    cm = data.ConfigurationModel(version=version, environment=env.id)
     await cm.insert()
+    resource_set = await make_resource_set(env.id, [version])
 
     resource_ids = []
     for i in range(5):
         name = "file" + str(i)
         key = "std::testing::NullResource[agent1,name=" + name + "]"
-        res1 = data.Resource.new(environment=env.id, resource_version_id=key + ",v=%d" % version, attributes={"name": name})
+        rvid = key + ",v=%d" % version
+        res1 = data.Resource.new(
+            environment=env.id,
+            resource_version_id=rvid,
+            resource_set=resource_set,
+            attributes={"name": name},
+        )
         await res1.insert()
-        resource_ids.append((res1.environment, res1.resource_version_id))
+        resource_ids.append((res1.environment, rvid))
 
     resource_version_ids = [
         f"std::testing::NullResource[agent1,name=file0],v={version}",
@@ -332,9 +336,6 @@ async def test_environment_cascade_content_only(init_dataclasses_and_load_schema
     )
     await resource_action.insert()
 
-    code = data.Code(version=version, resource="std::testing::NullResource", environment=env.id)
-    await code.insert()
-
     unknown_parameter = data.UnknownParameter(name="test", environment=env.id, version=version, source="")
     await unknown_parameter.insert()
 
@@ -342,17 +343,16 @@ async def test_environment_cascade_content_only(init_dataclasses_and_load_schema
 
     assert (await data.Project.get_by_id(project.id)) is not None
     assert (await data.Environment.get_by_id(env.id)) is not None
-    assert (await data.AgentProcess.get_one(sid=agent_proc.sid)) is not None
-    assert (await data.AgentInstance.get_by_id(agi1.id)) is not None
-    assert (await data.AgentInstance.get_by_id(agi2.id)) is not None
+    assert (await data.SchedulerSession.get_one(sid=agent_proc.sid)) is not None
     assert (await data.Agent.get_one(environment=agent.environment, name=agent.name)) is not None
     for environment, resource_version_id in resource_ids:
         id = Id.parse_id(resource_version_id)
         assert (
-            await data.Resource.get_one(environment=environment, resource_id=id.resource_str(), model=id.version)
+            await data.Resource.get_resource_for_version(
+                environment=environment, resource_id=id.resource_str(), version=id.version
+            )
         ) is not None
     assert await data.ResourceAction.get_by_id(resource_action.action_id) is not None
-    assert (await data.Code.get_one(environment=code.environment, resource=code.resource, version=code.version)) is not None
     assert (await data.UnknownParameter.get_by_id(unknown_parameter.id)) is not None
     assert (await env.get(data.AUTO_DEPLOY)) is True
 
@@ -360,15 +360,16 @@ async def test_environment_cascade_content_only(init_dataclasses_and_load_schema
 
     assert (await data.Project.get_by_id(project.id)) is not None
     assert (await data.Environment.get_by_id(env.id)) is not None
-    assert (await data.AgentProcess.get_one(sid=agent_proc.sid)) is None
-    assert (await data.AgentInstance.get_by_id(agi1.id)) is None
-    assert (await data.AgentInstance.get_by_id(agi2.id)) is None
+    assert (await data.SchedulerSession.get_one(sid=agent_proc.sid)) is None
     assert (await data.Agent.get_one(environment=agent.environment, name=agent.name)) is None
     for environment, resource_version_id in resource_ids:
         id = Id.parse_id(resource_version_id)
-        assert (await data.Resource.get_one(environment=environment, resource_id=id.resource_str(), model=id.version)) is None
+        assert (
+            await data.Resource.get_resource_for_version(
+                environment=environment, resource_id=id.resource_str(), version=id.version
+            )
+        ) is None
     assert await data.ResourceAction.get_by_id(resource_action.action_id) is None
-    assert (await data.Code.get_one(environment=code.environment, version=code.version)) is None
     assert (await data.UnknownParameter.get_by_id(unknown_parameter.id)) is None
     assert (await env.get(data.AUTO_DEPLOY)) is True
 
@@ -397,8 +398,8 @@ async def test_environment_set_setting_parameter(init_dataclasses_and_load_schem
 async def test_population_settings_dict_on_get_of_setting(init_dataclasses_and_load_schema):
     """
     Verify that executing the `Environment.get(<name_env_setting>)` method on an environment object which doesn't have the
-    <name_env_setting> in its settings dictionary, doesn't override the value of the setting with the default value in
-    the database when another transaction has written a value for this setting to the database.
+    <name_env_setting> in its settings dictionary, doesn't override the value of the setting in the database when another
+    transaction has written a value for this setting to the database.
     """
     # Create project and environment
     project = data.Project(name="proj")
@@ -412,7 +413,10 @@ async def test_population_settings_dict_on_get_of_setting(init_dataclasses_and_l
         expected_available_versions_to_keep.
         """
         async with data.Environment.get_connection() as connection:
-            query = f"SELECT setting->'{data.AVAILABLE_VERSIONS_TO_KEEP}' FROM {data.Environment.table_name()} WHERE id=$1"
+            query = (
+                f"SELECT settings->'settings'->'{data.AVAILABLE_VERSIONS_TO_KEEP}'->'value' "
+                f"FROM {data.Environment.table_name()} WHERE id=$1"
+            )
             result = await connection.fetchval(query, env.id)
             assert int(result) == expected_available_versions_to_keep
 
@@ -423,10 +427,11 @@ async def test_population_settings_dict_on_get_of_setting(init_dataclasses_and_l
     # Add AVAILABLE_VERSIONS_TO_KEEP key to settings dict
     await env_obj1.set(data.AVAILABLE_VERSIONS_TO_KEEP, 5)
 
-    assert assert_setting_in_db(5)
+    await assert_setting_in_db(5)
     # Make sure that get for AVAILABLE_VERSIONS_TO_KEEP on env_obj2 object doesn't override setting with default value.
-    assert await env_obj2.get(data.AVAILABLE_VERSIONS_TO_KEEP) == 5
-    assert assert_setting_in_db(5)
+    await env_obj2.get(data.AVAILABLE_VERSIONS_TO_KEEP)
+    await assert_setting_in_db(5)
+    assert await (await data.Environment.get_by_id(env.id)).get(data.AVAILABLE_VERSIONS_TO_KEEP) == 5
 
 
 async def test_agent_process(init_dataclasses_and_load_schema):
@@ -437,48 +442,39 @@ async def test_agent_process(init_dataclasses_and_load_schema):
     await env.insert()
 
     sid = uuid.uuid4()
-    agent_proc = data.AgentProcess(
-        hostname="testhost", environment=env.id, first_seen=datetime.datetime.now(), last_seen=datetime.datetime.now(), sid=sid
-    )
+    agent_proc = data.SchedulerSession(hostname="testhost", environment=env.id, first_seen=datetime.datetime.now(), sid=sid)
     await agent_proc.insert()
 
-    agi1 = data.AgentInstance(process=agent_proc.sid, name="agi1", tid=env.id)
-    await agi1.insert()
-    agi2 = data.AgentInstance(process=agent_proc.sid, name="agi2", tid=env.id)
-    await agi2.insert()
-
-    agent_procs = await data.AgentProcess.get_list(environment=env.id, order_by_column="last_seen", order="ASC NULLS LAST")
+    agent_procs = await data.SchedulerSession.get_list(environment=env.id, order_by_column="first_seen", order="ASC NULLS LAST")
     assert len(agent_procs) == 1
     assert agent_procs[0].sid == agent_proc.sid
 
-    assert (await data.AgentProcess.get_by_sid(sid)).sid == agent_proc.sid
-    assert (await data.AgentProcess.get_by_sid(uuid.UUID(int=1))) is None
+    assert (await data.SchedulerSession.get_by_sid(sid)).sid == agent_proc.sid
+    assert (await data.SchedulerSession.get_by_sid(uuid.UUID(int=1))) is None
 
-    live_procs = await data.AgentProcess.get_live()
+    live_procs = await data.SchedulerSession.get_live()
     assert len(live_procs) == 1
     assert live_procs[0].sid == agent_proc.sid
 
-    live_by_env_procs = await data.AgentProcess.get_list(
-        environment=env.id, expired=None, order_by_column="last_seen", order="ASC NULLS LAST"
+    live_by_env_procs = await data.SchedulerSession.get_list(
+        environment=env.id, expired=None, order_by_column="first_seen", order="ASC NULLS LAST"
     )
     assert len(live_by_env_procs) == 1
     assert live_by_env_procs[0].sid == agent_proc.sid
 
     await agent_proc.update_fields(expired=datetime.datetime.now())
 
-    live_procs = await data.AgentProcess.get_live()
+    live_procs = await data.SchedulerSession.get_live()
     assert len(live_procs) == 0
 
-    live_by_env_procs = await data.AgentProcess.get_list(
-        environment=env.id, expired=None, order_by_column="last_seen", order="ASC NULLS LAST"
+    live_by_env_procs = await data.SchedulerSession.get_list(
+        environment=env.id, expired=None, order_by_column="first_seen", order="ASC NULLS LAST"
     )
     assert len(live_by_env_procs) == 0
 
     await agent_proc.delete_cascade()
 
-    assert (await data.AgentProcess.get_one(sid=agent_proc.sid)) is None
-    assert (await data.AgentInstance.get_by_id(agi1.id)) is None
-    assert (await data.AgentInstance.get_by_id(agi2.id)) is None
+    assert (await data.SchedulerSession.get_one(sid=agent_proc.sid)) is None
 
 
 @pytest.mark.parametrize("env1_halted", [True, False])
@@ -494,41 +490,23 @@ async def test_agentprocess_cleanup(init_dataclasses_and_load_schema, postgresql
     env2 = data.Environment(name="env2", project=project.id, repo_url="", repo_branch="")
     await env2.insert()
 
-    now = datetime.datetime.now()
+    async def insert_session(env_id: uuid.UUID, hostname: str, expired_proc: Optional[datetime.datetime]) -> None:
+        session = data.SchedulerSession(hostname=hostname, environment=env_id, expired=expired_proc, sid=uuid.uuid4())
+        await session.insert()
 
-    async def insert_agent_proc_and_instances(
-        env_id: uuid.UUID, hostname: str, expired_proc: Optional[datetime.datetime], expired_instances: list[datetime.datetime]
-    ) -> None:
-        agent_proc = data.AgentProcess(hostname=hostname, environment=env_id, expired=expired_proc, sid=uuid.uuid4())
-        await agent_proc.insert()
-        for i in range(len(expired_instances)):
-            agent_instance = data.AgentInstance(
-                id=uuid.uuid4(), process=agent_proc.sid, name=f"agent_instance{i}", expired=expired_instances[i], tid=env_id
-            )
-            await agent_instance.insert()
-
-    async def verify_nr_of_records(env: uuid.UUID, hostname: str, expected_nr_procs: int, expected_nr_instances: int):
-        # Verify expected_nr_procs
-        result = await data.AgentProcess.get_list(environment=env, hostname=hostname)
+    async def verify_nr_of_records(env: uuid.UUID, hostname: str, expected_nr_procs: int) -> None:
+        result = await data.SchedulerSession.get_list(environment=env, hostname=hostname)
         assert len(result) == expected_nr_procs, result
-        # Verify expected_nr_instances
-        query = """
-            SELECT count(*)
-            FROM agentprocess AS proc INNER JOIN agentinstance AS instance ON proc.sid=instance.process
-            WHERE environment=$1 AND hostname=$2
-        """
-        result = await postgresql_client.fetch(query, env, hostname)
-        assert result[0]["count"] == expected_nr_instances, result
 
-    # Setup env1
-    await insert_agent_proc_and_instances(env1.id, "proc1", None, [None])
-    await insert_agent_proc_and_instances(env1.id, "proc1", datetime.datetime(2020, 1, 1, 1, 0), [now])
-    await insert_agent_proc_and_instances(env1.id, "proc2", None, [None])
-    # Setup env2
-    await insert_agent_proc_and_instances(env2.id, "proc2", None, [None, None])
-    await insert_agent_proc_and_instances(env2.id, "proc2", datetime.datetime(2020, 1, 1, 1, 0), [now, now, now])
-    await insert_agent_proc_and_instances(env2.id, "proc2", datetime.datetime(2020, 1, 1, 2, 0), [now, now])
-    await insert_agent_proc_and_instances(env2.id, "proc2", datetime.datetime(2020, 1, 1, 3, 0), [now])
+    # Setup env1: 1 live + 1 expired for proc1, 1 live for proc2
+    await insert_session(env1.id, "proc1", None)
+    await insert_session(env1.id, "proc1", datetime.datetime(2020, 1, 1, 1, 0))
+    await insert_session(env1.id, "proc2", None)
+    # Setup env2: 1 live + 3 expired for proc2
+    await insert_session(env2.id, "proc2", None)
+    await insert_session(env2.id, "proc2", datetime.datetime(2020, 1, 1, 1, 0))
+    await insert_session(env2.id, "proc2", datetime.datetime(2020, 1, 1, 2, 0))
+    await insert_session(env2.id, "proc2", datetime.datetime(2020, 1, 1, 3, 0))
 
     if env1_halted:
         await env1.update_fields(halted=True)
@@ -537,53 +515,30 @@ async def test_agentprocess_cleanup(init_dataclasses_and_load_schema, postgresql
 
     # Run cleanup twice to verify stability
     for i in range(2):
-        # Perform cleanup
-        await data.AgentProcess.cleanup(nr_expired_records_to_keep=1)
+        # Perform cleanup, keeping 1 expired record per hostname
+        await data.SchedulerSession.cleanup(nr_expired_records_to_keep=1)
         # Assert outcome
-        # Halting env1 has no impact on the cleanup: an expired instance will be kept in both cases
-        # Halting env2 has an impact on the cleanup: if it's halted 5 expired instances in 2 processes will not be removed.
-        await verify_nr_of_records(env1.id, hostname="proc1", expected_nr_procs=2, expected_nr_instances=2)
-        await verify_nr_of_records(env1.id, hostname="proc2", expected_nr_procs=1, expected_nr_instances=1)
-        await verify_nr_of_records(
-            env2.id, hostname="proc2", expected_nr_procs=4 if env2_halted else 2, expected_nr_instances=8 if env2_halted else 3
-        )
+        # env1/proc1: 1 live + 1 expired, cleanup keeps the 1 expired -> 2 total
+        await verify_nr_of_records(env1.id, hostname="proc1", expected_nr_procs=2)
+        # env1/proc2: 1 live, no expired -> 1 total
+        await verify_nr_of_records(env1.id, hostname="proc2", expected_nr_procs=1)
+        # env2/proc2: 1 live + 3 expired. If halted, keep all -> 4. Else keep 1 expired -> 2.
+        await verify_nr_of_records(env2.id, hostname="proc2", expected_nr_procs=4 if env2_halted else 2)
         # Assert records are deleted in the correct order
         query = """
             SELECT expired
-            FROM agentprocess
+            FROM schedulersession
             WHERE environment=$1 AND hostname=$2 AND expired IS NOT NULL
         """
         result = await postgresql_client.fetch(query, env2.id, "proc2")
-        assert len(result) == 3 if env2_halted else 1
+        assert len(result) == (3 if env2_halted else 1)
         if len(result) == 1:
             # if the cleanup was done (env2 not halted), verify the expired record that was kept is the right one.
             assert result[0]["expired"] == datetime.datetime(2020, 1, 1, 3, 0).astimezone()
 
 
-async def test_delete_agentinstance_which_is_primary(init_dataclasses_and_load_schema):
-    """
-    It should be impossible to delete an AgentInstance record which is references
-    from the Agent stable.
-    """
-    project = data.Project(name="test")
-    await project.insert()
-    env = data.Environment(name="env1", project=project.id, repo_url="", repo_branch="")
-    await env.insert()
-
-    agent_proc = data.AgentProcess(hostname="test", environment=env.id, expired=None, sid=uuid.uuid4())
-    await agent_proc.insert()
-    agent_instance = data.AgentInstance(
-        id=uuid.uuid4(), process=agent_proc.sid, name="agent_instance", expired=None, tid=env.id
-    )
-    await agent_instance.insert()
-    agent = data.Agent(environment=env.id, name="test", id_primary=agent_instance.id)
-    await agent.insert()
-
-    with pytest.raises(ForeignKeyViolationError):
-        await agent_instance.delete()
-
-
-async def test_agent_instance(init_dataclasses_and_load_schema):
+async def test_scheduler_session(init_dataclasses_and_load_schema):
+    """Test basic CRUD operations on the SchedulerSession model."""
     project = data.Project(name="test")
     await project.insert()
 
@@ -591,47 +546,24 @@ async def test_agent_instance(init_dataclasses_and_load_schema):
     await env.insert()
 
     sid = uuid.uuid4()
-    agent_proc = data.AgentProcess(
-        hostname="testhost", environment=env.id, first_seen=datetime.datetime.now(), last_seen=datetime.datetime.now(), sid=sid
-    )
+    agent_proc = data.SchedulerSession(hostname="testhost", environment=env.id, first_seen=datetime.datetime.now(), sid=sid)
     await agent_proc.insert()
 
-    agi1_name = "agi1"
-    agi1 = data.AgentInstance(process=agent_proc.sid, name=agi1_name, tid=env.id)
-    await agi1.insert()
-    agi2_name = "agi2"
-    agi2 = data.AgentInstance(process=agent_proc.sid, name=agi2_name, tid=env.id)
-    await agi2.insert()
+    # Verify session can be retrieved
+    retrieved = await data.SchedulerSession.get_by_sid(sid)
+    assert retrieved is not None
+    assert retrieved.sid == sid
+    assert retrieved.hostname == "testhost"
 
-    active_instances = await data.AgentInstance.active()
-    assert len(active_instances) == 2
-    assert agi1.id in [x.id for x in active_instances]
-    assert agi2.id in [x.id for x in active_instances]
+    # Verify get_live returns unexpired sessions
+    live = await data.SchedulerSession.get_live(environment=env.id)
+    assert len(live) == 1
+    assert live[0].sid == sid
 
-    current_instances = await data.AgentInstance.active_for(env.id, agi1_name)
-    assert len(current_instances) == 1
-    assert current_instances[0].id == agi1.id
-    current_instances = await data.AgentInstance.active_for(env.id, agi2_name)
-    assert len(current_instances) == 1
-    assert current_instances[0].id == agi2.id
-
-    await data.AgentInstance.log_instance_expiry(sid=agent_proc.sid, endpoints={agi1_name}, now=datetime.datetime.now())
-
-    active_instances = await data.AgentInstance.active()
-    assert len(active_instances) == 1
-    assert agi1.id not in [x.id for x in active_instances]
-    assert agi2.id in [x.id for x in active_instances]
-
-    current_instances = await data.AgentInstance.active_for(env.id, agi1_name)
-    assert len(current_instances) == 0
-    current_instances = await data.AgentInstance.active_for(env.id, agi2_name)
-    assert len(current_instances) == 1
-    assert current_instances[0].id == agi2.id
-
-    await data.AgentInstance.log_instance_creation(process=agent_proc.sid, endpoints={agi1_name}, tid=env.id)
-    current_instances = await data.AgentInstance.active_for(env.id, agi1_name)
-    assert len(current_instances) == 1
-    assert current_instances[0].id == agi1.id
+    # Expire the session
+    await agent_proc.update_fields(expired=datetime.datetime.now())
+    live = await data.SchedulerSession.get_live(environment=env.id)
+    assert len(live) == 0
 
 
 async def test_agent(init_dataclasses_and_load_schema):
@@ -641,19 +573,7 @@ async def test_agent(init_dataclasses_and_load_schema):
     env = data.Environment(name="dev", project=project.id, repo_url="", repo_branch="")
     await env.insert()
 
-    sid = uuid.uuid4()
-    agent_proc = data.AgentProcess(
-        hostname="testhost", environment=env.id, first_seen=datetime.datetime.now(), last_seen=datetime.datetime.now(), sid=sid
-    )
-    await agent_proc.insert()
-
-    agi1_name = "agi1"
-    agi1 = data.AgentInstance(process=agent_proc.sid, name=agi1_name, tid=env.id)
-    await agi1.insert()
-
-    agent1 = data.Agent(
-        environment=env.id, name="agi1_agent1", last_failover=datetime.datetime.now(), paused=False, id_primary=agi1.id
-    )
+    agent1 = data.Agent(environment=env.id, name="agi1_agent1", paused=False)
     await agent1.insert()
     agent2 = data.Agent(environment=env.id, name="agi1_agent2", paused=False)
     await agent2.insert()
@@ -671,25 +591,20 @@ async def test_agent(init_dataclasses_and_load_schema):
         assert retrieved_agent.environment == agent.environment
         assert retrieved_agent.name == agent.name
 
-    assert agent1.get_status() == AgentStatus.up
-    assert agent2.get_status() == AgentStatus.down
-    assert agent3.get_status() == AgentStatus.paused
+    # Without an active session, non-paused agents report as down
+    assert agent1.get_status(has_active_session=False) == AgentStatus.down
+    assert agent2.get_status(has_active_session=False) == AgentStatus.down
+    assert agent3.get_status(has_active_session=False) == AgentStatus.paused
 
-    for agent in [agent1, agent2, agent3]:
-        assert AgentStatus(agent.to_dict()["state"]) == agent.get_status()
+    # With an active session, non-paused agents report as up
+    assert agent1.get_status(has_active_session=True) == AgentStatus.up
+    assert agent3.get_status(has_active_session=True) == AgentStatus.paused
 
     await agent1.update_fields(paused=True)
-    assert agent1.get_status() == AgentStatus.paused
-
-    await agent2.update_fields(primary=agi1.id)
-    assert agent2.get_status() == AgentStatus.up
+    assert agent1.get_status(has_active_session=True) == AgentStatus.paused
 
     await agent3.update_fields(paused=False)
-    assert agent3.get_status() == AgentStatus.down
-
-    primary_instance = await data.AgentInstance.get_by_id(agent1.primary)
-    primary_process = await data.AgentProcess.get_one(sid=primary_instance.process)
-    assert primary_process.sid == agent_proc.sid
+    assert agent3.get_status(has_active_session=False) == AgentStatus.down
 
 
 async def test_pause_agent_endpoint_set(environment):
@@ -698,7 +613,7 @@ async def test_pause_agent_endpoint_set(environment):
     """
     env_id = uuid.UUID(environment)
     agent_name = "test"
-    agent = data.Agent(environment=env_id, name=agent_name, last_failover=datetime.datetime.now(), paused=False)
+    agent = data.Agent(environment=env_id, name=agent_name, paused=False)
     await agent.insert()
 
     # Verify not paused
@@ -726,9 +641,9 @@ async def test_pause_all_agent_in_environment(init_dataclasses_and_load_schema):
     env2 = data.Environment(name="env2", project=project.id)
     await env2.insert()
 
-    await data.Agent(environment=env1.id, name="agent1", last_failover=datetime.datetime.now(), paused=False).insert()
-    await data.Agent(environment=env1.id, name="agent2", last_failover=datetime.datetime.now(), paused=False).insert()
-    await data.Agent(environment=env2.id, name="agent3", last_failover=datetime.datetime.now(), paused=False).insert()
+    await data.Agent(environment=env1.id, name="agent1", paused=False).insert()
+    await data.Agent(environment=env1.id, name="agent2", paused=False).insert()
+    await data.Agent(environment=env2.id, name="agent3", paused=False).insert()
     agents_in_env1 = ["agent1", "agent2"]
 
     async def assert_paused(env_paused_map: dict[uuid.UUID, bool]) -> None:
@@ -764,13 +679,15 @@ async def test_config_model(init_dataclasses_and_load_schema):
         date=datetime.datetime.now(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
+    resource_set = await make_resource_set(env.id, [version])
 
     # create resources
     key = "std::testing::NullResource[agent1,name=motd]"
-    res1 = data.Resource.new(environment=env.id, resource_version_id=key + ",v=%d" % version, attributes={"name": "motd"})
+    res1 = data.Resource.new(
+        environment=env.id, resource_version_id=key + ",v=%d" % version, resource_set=resource_set, attributes={"name": "motd"}
+    )
     await res1.insert()
 
     agents = await data.ConfigurationModel.get_agents(env.id, version)
@@ -792,7 +709,6 @@ async def test_model_list(init_dataclasses_and_load_schema):
             date=datetime.datetime.now(),
             total=0,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 
@@ -830,7 +746,6 @@ async def test_model_get_latest_version(init_dataclasses_and_load_schema):
             date=datetime.datetime.now(),
             total=0,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
         cms.append(cm)
@@ -864,25 +779,17 @@ async def test_model_get_list(init_dataclasses_and_load_schema):
                 date=datetime.datetime.now(),
                 total=0,
                 version_info={},
-                is_suitable_for_partial_compiles=False,
             )
             await cm.insert()
+            resource_set = await make_resource_set(env.id, [i])
 
             for r in range(3):
-                if r % 2 == 0:
-                    res = data.Resource.new(
-                        environment=env.id,
-                        status=const.ResourceState.deployed,
-                        resource_version_id=f"std::testing::NullResource[agent1,name=file{r}],v={i}",
-                        attributes={"purge_on_delete": False, "name": f"file{r}"},
-                    )
-                else:
-                    res = data.Resource.new(
-                        environment=env.id,
-                        status=const.ResourceState.deploying,
-                        resource_version_id=f"std::testing::NullResource[agent1,name=file{r}],v={i}",
-                        attributes={"purge_on_delete": False, "name": f"file{r}"},
-                    )
+                res = data.Resource.new(
+                    environment=env.id,
+                    resource_version_id=f"std::testing::NullResource[agent1,name=file{r}],v={i}",
+                    resource_set=resource_set,
+                    attributes={"purge_on_delete": False, "name": f"file{r}"},
+                )
                 await res.insert()
 
     for env in [env1, env2]:
@@ -904,18 +811,18 @@ async def test_model_serialization(init_dataclasses_and_load_schema):
 
     version = int(time.time())
     now = datetime.datetime.now().astimezone()
-    cm = data.ConfigurationModel(
-        environment=env.id, version=version, date=now, total=1, version_info={}, is_suitable_for_partial_compiles=False
-    )
+    cm = data.ConfigurationModel(environment=env.id, version=version, date=now, total=1, version_info={})
     await cm.insert()
+
+    resource_set = await make_resource_set(env.id, [version])
 
     name = "file"
     key = "std::testing::NullResource[agent1,name=" + name + "]"
     resource = data.Resource.new(
         environment=env.id,
         resource_version_id=key + ",v=%d" % version,
+        resource_set=resource_set,
         attributes={"name": name},
-        status=const.ResourceState.deployed,
     )
     await resource.insert()
 
@@ -932,40 +839,60 @@ async def test_model_delete_cascade(init_dataclasses_and_load_schema):
     project = data.Project(name="test")
     await project.insert()
 
-    env = data.Environment(name="dev", project=project.id, repo_url="", repo_branch="")
-    await env.insert()
+    environments = []
+    for i in range(0, 2):
+        env = data.Environment(name=f"dev{i}", project=project.id, repo_url="", repo_branch="")
+        environments.append(env.id)
+        await env.insert()
 
-    version = int(time.time())
-    cm = data.ConfigurationModel(
-        environment=env.id,
-        version=version,
-        date=datetime.datetime.now(),
-        total=0,
-        version_info={},
-        is_suitable_for_partial_compiles=False,
-    )
-    await cm.insert()
+        version = int(time.time())
+        cm = data.ConfigurationModel(
+            environment=env.id,
+            version=version,
+            date=datetime.datetime.now(),
+            total=0,
+            version_info={},
+        )
+        await cm.insert()
 
-    name = "file"
-    key = "std::testing::NullResource[agent1,name=" + name + "]"
-    resource = data.Resource.new(environment=env.id, resource_version_id=key + ",v=%d" % version, attributes={"name": name})
-    await resource.insert()
+        name = "file"
+        key = "std::testing::NullResource[agent1,name=" + name + "]"
+        resource_set = await make_resource_set(env.id, [version])
+        rvid = key + ",v=%d" % version
 
-    code = data.Code(version=version, resource="std::testing::NullResource", environment=env.id)
-    await code.insert()
+        resource = data.Resource.new(
+            environment=env.id, resource_version_id=rvid, resource_set=resource_set, attributes={"name": name}
+        )
+        await resource.insert()
+        parameter = data.Parameter(
+            name="param",
+            value="test_val",
+            environment=env.id,
+            source="test",
+            updated=datetime.datetime.now(),
+            resource_id=key,
+            expires=True,
+        )
+        await parameter.insert()
 
-    unknown_parameter = data.UnknownParameter(name="test", environment=env.id, version=version, source="")
-    await unknown_parameter.insert()
+        unknown_parameter = data.UnknownParameter(name="test", environment=env.id, version=version, source="")
+        await unknown_parameter.insert()
 
+    # delete the last cm created
     await cm.delete_cascade()
 
-    assert (await data.ConfigurationModel.get_list()) == []
-    id = Id.parse_resource_version_id(resource.resource_version_id)
+    id = Id.parse_resource_version_id(rvid)
     assert (
-        await data.Resource.get_one(environment=resource.environment, resource_id=id.resource_str(), model=id.version)
+        await data.Resource.get_resource_for_version(
+            environment=resource.environment, resource_id=id.resource_str(), version=id.version
+        )
     ) is None
-    assert (await data.Code.get_one(environment=code.environment, resource=code.resource, version=code.version)) is None
     assert (await data.UnknownParameter.get_by_id(unknown_parameter.id)) is None
+
+    # Resources and Parameters on other environments remain untouched
+    assert len(await data.Resource.get_list(environment=environments[0])) == 1
+    assert len(await data.Parameter.get_list(environment=environments[0])) == 1
+    assert len(await data.UnknownParameter.get_list(environment=environments[0])) == 1
 
 
 async def test_model_get_version_nr_latest_version(init_dataclasses_and_load_schema):
@@ -978,78 +905,16 @@ async def test_model_get_version_nr_latest_version(init_dataclasses_and_load_sch
     await env_prod.insert()
 
     now = datetime.datetime.now()
-    await data.ConfigurationModel(
-        environment=env_dev.id, version=4, total=0, date=now, released=True, is_suitable_for_partial_compiles=False
-    ).insert()
-    await data.ConfigurationModel(
-        environment=env_dev.id, version=7, total=0, date=now, released=True, is_suitable_for_partial_compiles=False
-    ).insert()
-    await data.ConfigurationModel(
-        environment=env_dev.id, version=9, total=0, date=now, released=False, is_suitable_for_partial_compiles=False
-    ).insert()
+    await data.ConfigurationModel(environment=env_dev.id, version=4, total=0, date=now, released=True).insert()
+    await data.ConfigurationModel(environment=env_dev.id, version=7, total=0, date=now, released=True).insert()
+    await data.ConfigurationModel(environment=env_dev.id, version=9, total=0, date=now, released=False).insert()
 
-    await data.ConfigurationModel(
-        environment=env_prod.id, version=15, total=0, date=now, released=False, is_suitable_for_partial_compiles=False
-    ).insert()
-    await data.ConfigurationModel(
-        environment=env_prod.id, version=11, total=0, date=now, released=False, is_suitable_for_partial_compiles=False
-    ).insert()
+    await data.ConfigurationModel(environment=env_prod.id, version=15, total=0, date=now, released=False).insert()
+    await data.ConfigurationModel(environment=env_prod.id, version=11, total=0, date=now, released=False).insert()
 
     assert await data.ConfigurationModel.get_version_nr_latest_version(env_dev.id) == 7
     assert await data.ConfigurationModel.get_version_nr_latest_version(env_prod.id) is None
     assert await data.ConfigurationModel.get_version_nr_latest_version(uuid.uuid4()) is None
-
-
-async def test_get_latest_resource(init_dataclasses_and_load_schema, postgresql_client):
-    project = data.Project(name="test")
-    await project.insert()
-
-    env = data.Environment(name="dev", project=project.id, repo_url="", repo_branch="")
-    await env.insert()
-
-    key = "std::testing::NullResource[agent1,name=motd]"
-    assert (await data.Resource.get_latest_version(env.id, key)) is None
-
-    version = 1
-    cm2 = data.ConfigurationModel(
-        environment=env.id,
-        version=version,
-        date=datetime.datetime.now(),
-        total=1,
-        version_info={},
-        released=False,
-        is_suitable_for_partial_compiles=False,
-    )
-    await cm2.insert()
-    res11 = data.Resource.new(
-        environment=env.id,
-        resource_version_id=key + ",v=%d" % version,
-        status=const.ResourceState.deployed,
-        attributes={"name": "motd", "purge_on_delete": True, "purged": False},
-    )
-    await res11.insert()
-
-    version = 2
-    cm2 = data.ConfigurationModel(
-        environment=env.id,
-        version=version,
-        date=datetime.datetime.now(),
-        total=1,
-        version_info={},
-        released=False,
-        is_suitable_for_partial_compiles=False,
-    )
-    await cm2.insert()
-    res12 = data.Resource.new(
-        environment=env.id,
-        resource_version_id=key + ",v=%d" % version,
-        status=const.ResourceState.deployed,
-        attributes={"name": "motd", "purge_on_delete": True, "purged": True},
-    )
-    await res12.insert()
-
-    res = await data.Resource.get_latest_version(env.id, key)
-    assert res.model == 2
 
 
 async def test_order_by_validation(init_dataclasses_and_load_schema):
@@ -1078,24 +943,25 @@ async def test_get_resources(init_dataclasses_and_load_schema):
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm1.insert()
 
+    resource_set = await make_resource_set(env.id, [version])
+
     resource_ids = []
     for i in range(1, 11):
+        rvid = "std::testing::NullResource[agent1,name=file%d],v=%d" % (i, version)
         res = data.Resource.new(
             environment=env.id,
-            resource_version_id="std::testing::NullResource[agent1,name=file%d],v=%d" % (i, version),
-            status=const.ResourceState.deployed,
+            resource_version_id=rvid,
+            resource_set=resource_set,
             attributes={"name": "motd", "purge_on_delete": True, "purged": False},
         )
         await res.insert()
-        resource_ids.append(res.resource_version_id)
+        resource_ids.append(rvid)
 
     resources = await data.Resource.get_resources(env.id, resource_ids)
     assert len(resources) == len(resource_ids)
-    assert sorted([x.resource_version_id for x in resources]) == sorted(resource_ids)
 
     resources = await data.Resource.get_resources(env.id, [resource_ids[0], "abcd"])
     assert len(resources) == 1
@@ -1105,6 +971,7 @@ async def test_get_resources(init_dataclasses_and_load_schema):
 
 
 async def test_model_get_resources_for_version(init_dataclasses_and_load_schema):
+
     project = data.Project(name="test")
     await project.insert()
 
@@ -1120,18 +987,20 @@ async def test_model_get_resources_for_version(init_dataclasses_and_load_schema)
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
+    resource_set = await make_resource_set(env.id, [version])
+
     for i in range(1, 11):
+        rvid = "std::testing::NullResource[agent1,name=file%d],v=%d" % (i, version)
         res = data.Resource.new(
             environment=env.id,
-            resource_version_id="std::testing::NullResource[agent1,name=file%d],v=%d" % (i, version),
-            status=const.ResourceState.deployed,
+            resource_version_id=rvid,
+            resource_set=resource_set,
             attributes={"name": "motd", "purge_on_delete": True, "purged": False},
         )
         await res.insert()
-        resource_ids_version_one.append(res.resource_version_id)
+        resource_ids_version_one.append(rvid)
 
     resource_ids_version_two = []
     version += 1
@@ -1142,18 +1011,21 @@ async def test_model_get_resources_for_version(init_dataclasses_and_load_schema)
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
+
+    resource_set = await make_resource_set(env.id, [version])
+
     for i in range(11, 21):
+        rvid = "std::testing::NullResource[agent2,path=file%d],v=%d" % (i, version)
         res = data.Resource.new(
             environment=env.id,
-            resource_version_id="std::testing::NullResource[agent2,path=file%d],v=%d" % (i, version),
-            status=const.ResourceState.deployed,
+            resource_version_id=rvid,
+            resource_set=resource_set,
             attributes={"name": "motd", "purge_on_delete": True, "purged": False},
         )
         await res.insert()
-        resource_ids_version_two.append(res.resource_version_id)
+        resource_ids_version_two.append(rvid)
 
     for version in range(3, 5):
         cm = data.ConfigurationModel(
@@ -1163,37 +1035,77 @@ async def test_model_get_resources_for_version(init_dataclasses_and_load_schema)
             total=1,
             version_info={},
             released=True,
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 
-    async def make_with_status(i, status):
+    resource_set = await make_resource_set(env.id, [3])
+
+    async def make_with_status(i, is_undefined=False):
+        rvid = "std::testing::NullResource[agent3,path=file%d],v=3" % i
         res = data.Resource.new(
             environment=env.id,
-            resource_version_id="std::testing::NullResource[agent3,path=file%d],v=3" % i,
-            status=status,
+            resource_version_id=rvid,
+            resource_set=resource_set,
+            is_undefined=is_undefined,
             attributes={"path": "motd", "purge_on_delete": True, "purged": False},
         )
         await res.insert()
-        return res.resource_version_id
+        return Id.parse_id(rvid)
 
-    d = await make_with_status(1, const.ResourceState.deployed)
-    s = await make_with_status(2, const.ResourceState.skipped)
-    su = await make_with_status(3, const.ResourceState.skipped_for_undefined)
-    u = await make_with_status(4, const.ResourceState.undefined)
+    d = await make_with_status(1)
+    s = await make_with_status(2)
+    su = await make_with_status(3)
+    u = await make_with_status(4, is_undefined=True)
+
+    # Populate rps for version 3
+    await data.ResourcePersistentState.populate_for_version(environment=env.id, model_version=3)
+
+    # Make deployed
+    rps_d = await data.ResourcePersistentState.get_one(environment=env.id, resource_id=d.resource_str())
+    assert rps_d
+    await rps_d.update_fields(
+        last_non_deploying_status=const.NonDeployingResourceState.deployed,
+        current_intent_attribute_hash="dummy-hash",
+        last_deployed_attribute_hash="dummy-hash",
+    )
+
+    # Make skipped
+    rps_s = await data.ResourcePersistentState.get_one(environment=env.id, resource_id=s.resource_str())
+    assert rps_s
+    await rps_s.update_fields(last_non_deploying_status=const.NonDeployingResourceState.skipped)
+
+    # Make skipped for undefined
+    rps_su = await data.ResourcePersistentState.get_one(environment=env.id, resource_id=su.resource_str())
+    assert rps_su
+    await rps_su.update_fields(blocked=state.Blocked.BLOCKED)
+
+    # Assert state of resources
+
+    # Mock a scheduler
+    scheduler = data.Scheduler(environment=env.id, last_processed_model_version=3)
+    await scheduler.insert()
+
+    version, states = await data.Resource.get_latest_resource_states(env.id)
+    assert version == 3
+    assert states[d.resource_str()] == const.ResourceState.deployed
+    assert states[s.resource_str()] == const.ResourceState.skipped
+    assert states[su.resource_str()] == const.ResourceState.skipped_for_undefined
+    assert states[u.resource_str()] == const.ResourceState.undefined
 
     resources = await data.Resource.get_resources_for_version(env.id, 1)
     assert len(resources) == 10
-    assert sorted(resource_ids_version_one) == sorted([x.resource_version_id for x in resources])
+    assert sorted(resource_ids_version_one) == sorted([x.resource_id + ",v=1" for x in resources])
     resources = await data.Resource.get_resources_for_version(env.id, 2)
     assert len(resources) == 10
-    assert sorted(resource_ids_version_two) == sorted([x.resource_version_id for x in resources])
+    assert sorted(resource_ids_version_two) == sorted([x.resource_id + ",v=2" for x in resources])
     resources = await data.Resource.get_resources_for_version(env.id, 4)
     assert resources == []
 
     resources = await data.Resource.get_resources_for_version(env.id, 3)
     assert len(resources) == 4
-    assert sorted([x.resource_version_id for x in resources]) == sorted([d, s, u, su])
+    assert sorted([x.resource_id + ",v=3" for x in resources]) == sorted(
+        [d.resource_version_str(), s.resource_version_str(), u.resource_version_str(), su.resource_version_str()]
+    )
 
 
 async def test_get_resources_in_latest_version(init_dataclasses_and_load_schema):
@@ -1204,7 +1116,6 @@ async def test_get_resources_in_latest_version(init_dataclasses_and_load_schema)
     await env.insert()
 
     for version in range(1, 3):
-        status = const.ResourceState.deployed if version == 1 else const.ResourceState.available
         cm = data.ConfigurationModel(
             environment=env.id,
             version=version,
@@ -1212,32 +1123,29 @@ async def test_get_resources_in_latest_version(init_dataclasses_and_load_schema)
             total=2,
             version_info={},
             released=True,
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
+        resource_set = await make_resource_set(env.id, [version])
+
         for i in range(1, 3):
             res = data.Resource.new(
                 environment=env.id,
                 resource_version_id="std::testing::NullResource[agent1,name=file%d],v=%d" % (i, version),
-                status=status,
+                resource_set=resource_set,
                 attributes={"name": f"motd{i}", "purge_on_delete": True, "purged": False},
             )
             await res.insert()
 
-    resources = await data.Resource.get_resources_in_latest_version(
+    resources = await data.Resource.get_resources_in_latest_version_as_dto(
         env.id,
         "std::testing::NullResource",
         {"name": "motd1", "purge_on_delete": True},
     )
     assert len(resources) == 1
     resource = resources[0]
-    expected_resource = data.Resource.new(
-        environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file1],v=2",
-        status=status,
-        attributes={"name": "motd1", "purge_on_delete": True, "purged": False},
-    )
-    assert resource.to_dict() == expected_resource.to_dict()
+    assert resource.resource_id == "std::testing::NullResource[agent1,name=file1]"
+    assert resource.resource_set is None  # shared set
+    assert resource.attributes == {"name": "motd1", "purge_on_delete": True, "purged": False}
 
     cm = data.ConfigurationModel(
         environment=env.id,
@@ -1246,10 +1154,9 @@ async def test_get_resources_in_latest_version(init_dataclasses_and_load_schema)
         total=2,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
-    resources = await data.Resource.get_resources_in_latest_version(
+    resources = await data.Resource.get_resources_in_latest_version_as_dto(
         env.id, "std::testing::NullResource", {"name": "motd1", "purge_on_delete": True}
     )
     assert len(resources) == 0
@@ -1269,29 +1176,31 @@ async def test_model_get_resources_for_version_optional_args(init_dataclasses_an
         date=datetime.datetime.now(),
         total=3,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
-    async def insert_resource(env_id, version, agent_name, name, status):
+    resource_set = await make_resource_set(env.id, [version])
+
+    async def insert_resource(env_id, version, agent_name, name, is_undefined):
         resource_version_id = f"std::testing::NullResource[{agent_name},name={name}],v={version}"
         resource = data.Resource.new(
             environment=env_id,
             resource_version_id=resource_version_id,
-            attributes={"name": name, "version": version},
-            status=status,
+            resource_set=resource_set,
+            attributes={"name": name},
+            is_undefined=is_undefined,
         )
         await resource.insert()
 
-    await insert_resource(env.id, version, "agent1", "path1", const.ResourceState.deployed)
-    await insert_resource(env.id, version, "agent2", "path2", const.ResourceState.available)
-    await insert_resource(env.id, version, "agent1", "path3", const.ResourceState.undefined)
+    await insert_resource(env.id, version, "agent1", "path1", is_undefined=False)
+    await insert_resource(env.id, version, "agent2", "path2", is_undefined=False)
+    await insert_resource(env.id, version, "agent1", "path3", is_undefined=True)
 
     result = await data.Resource.get_resources_for_version(env.id, version)
     assert len(result) == 3
     assert sorted([r.agent for r in result]) == ["agent1", "agent1", "agent2"]
     for r in result:
-        assert len(r.attributes) == 2
+        assert len(r.attributes) == 1
 
     result = await data.Resource.get_resources_for_version(env.id, version, agent="agent2")
     assert len(result) == 1
@@ -1301,7 +1210,7 @@ async def test_model_get_resources_for_version_optional_args(init_dataclasses_an
     assert len(result) == 3
     assert sorted([r["agent"] for r in result]) == ["agent1", "agent1", "agent2"]
     for r in result:
-        assert len(r["attributes"]) == 2
+        assert len(r["attributes"]) == 1
 
 
 async def test_escaped_resources(init_dataclasses_and_load_schema):
@@ -1319,74 +1228,24 @@ async def test_escaped_resources(init_dataclasses_and_load_schema):
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm1.insert()
+    resource_set = await make_resource_set(env.id, [version])
 
     routes = {"8.0.0.0/8": "1.2.3.4", "0.0.0.0/0": "127.0.0.1"}
+    rvid = "std::testing::NullResource[agent1,name=router],v=%d" % version
     res = data.Resource.new(
         environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=router],v=%d" % version,
-        status=const.ResourceState.deployed,
+        resource_version_id=rvid,
+        resource_set=resource_set,
         attributes={"name": "router", "purge_on_delete": True, "purged": False, "routes": routes},
     )
     await res.insert()
-    resource_id = res.resource_version_id
 
-    resources = await data.Resource.get_resources(env.id, [resource_id])
+    resources = await data.Resource.get_resources(env.id, [rvid])
     assert len(resources) == 1
 
     assert resources[0].attributes["routes"] == routes
-
-
-async def test_resource_provides(init_dataclasses_and_load_schema):
-    project = data.Project(name="test")
-    await project.insert()
-
-    env = data.Environment(name="dev", project=project.id, repo_url="", repo_branch="")
-    await env.insert()
-
-    version = 1
-    cm1 = data.ConfigurationModel(
-        environment=env.id,
-        version=version,
-        date=datetime.datetime.now(),
-        total=1,
-        version_info={},
-        released=True,
-        is_suitable_for_partial_compiles=False,
-    )
-    await cm1.insert()
-
-    res1 = data.Resource.new(
-        environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file1],v=%d" % version,
-        status=const.ResourceState.deployed,
-        attributes={"path": "/etc/motd", "purge_on_delete": True, "purged": False},
-    )
-    res2 = data.Resource.new(
-        environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file2],v=%d" % version,
-        status=const.ResourceState.deployed,
-        attributes={"path": "/etc/motd", "purge_on_delete": True, "purged": False},
-    )
-    res1.provides.append(res2.resource_version_id)
-
-    assert len(res1.provides) == 1
-    assert len(res2.provides) == 0
-    assert res1.provides[0] == res2.resource_version_id
-    assert res2.provides == []
-
-    await res1.insert()
-    await res2.insert()
-
-    res1 = await data.Resource.get(env.id, res1.resource_version_id)
-    res2 = await data.Resource.get(env.id, res2.resource_version_id)
-
-    assert len(res1.provides) == 1
-    assert len(res2.provides) == 0
-    assert res1.provides[0] == res2.resource_version_id
-    assert res2.provides == []
 
 
 async def test_resource_hash(init_dataclasses_and_load_schema):
@@ -1404,26 +1263,27 @@ async def test_resource_hash(init_dataclasses_and_load_schema):
             total=1,
             version_info={},
             released=True,
-            is_suitable_for_partial_compiles=False,
         )
         await cm1.insert()
 
+    rvids = [f"std::testing::NullResource[agent1,name=file1],v={i}" for i in range(1, 4)]
+    resource_sets = [await make_resource_set(env.id, [i]) for i in range(1, 4)]
     res1 = data.Resource.new(
         environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file1],v=1",
-        status=const.ResourceState.deployed,
+        resource_version_id=rvids[0],
+        resource_set=resource_sets[0],
         attributes={"name": "file1", "purge_on_delete": True, "purged": False},
     )
     res2 = data.Resource.new(
         environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file1],v=2",
-        status=const.ResourceState.deployed,
+        resource_version_id=rvids[1],
+        resource_set=resource_sets[1],
         attributes={"name": "file1", "purge_on_delete": True, "purged": False},
     )
     res3 = data.Resource.new(
         environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file1],v=3",
-        status=const.ResourceState.deployed,
+        resource_version_id=rvids[2],
+        resource_set=resource_sets[2],
         attributes={"name": "file1", "purge_on_delete": True, "purged": True},
     )
     await res1.insert()
@@ -1435,226 +1295,18 @@ async def test_resource_hash(init_dataclasses_and_load_schema):
     assert res3.attribute_hash is not None
     assert res1.attribute_hash != res3.attribute_hash
 
-    readres = await data.Resource.get_resources(
-        env.id, [res1.resource_version_id, res2.resource_version_id, res3.resource_version_id]
-    )
+    readres = await data.Resource.get_resources(env.id, resource_version_ids=rvids)
 
-    resource_map = {r.resource_version_id: r for r in readres}
-    res1 = resource_map[res1.resource_version_id]
-    res2 = resource_map[res2.resource_version_id]
-    res3 = resource_map[res3.resource_version_id]
+    # Use resource_set to determine which resource is which
+    resource_map = {r.resource_set: r for r in readres}
+    res1 = resource_map[res1.resource_set]
+    res2 = resource_map[res2.resource_set]
+    res3 = resource_map[res3.resource_set]
 
     assert res1.attribute_hash is not None
     assert res1.attribute_hash == res2.attribute_hash
     assert res3.attribute_hash is not None
     assert res1.attribute_hash != res3.attribute_hash
-
-
-async def test_get_resource_type_count_for_latest_version(init_dataclasses_and_load_schema):
-    """
-    Test for the get_resource_type_count_for_latest_version query
-    """
-    project = data.Project(name="test")
-    await project.insert()
-
-    env = data.Environment(name="dev", project=project.id, repo_url="", repo_branch="")
-    await env.insert()
-
-    async def assert_expected_count(expected_report: dict[str, int]):
-        # Checks the expected_report against the actual one
-        report = await data.Resource.get_resource_type_count_for_latest_version(env.id)
-        assert report == expected_report
-
-    # model 1
-    version = 1
-    cm1 = data.ConfigurationModel(
-        environment=env.id,
-        version=version,
-        date=datetime.datetime.now(),
-        total=1,
-        version_info={},
-        released=True,
-        is_suitable_for_partial_compiles=False,
-    )
-    await cm1.insert()
-
-    res1_1 = data.Resource.new(
-        environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file1],v=%s" % version,
-        status=const.ResourceState.deployed,
-        attributes={"name": "file1"},
-    )
-    await res1_1.insert()
-
-    await assert_expected_count({"std::testing::NullResource": 1})  # 1 NullResource resource in model v1
-
-    res2_1 = data.Resource.new(
-        environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file2],v=%s" % version,
-        status=const.ResourceState.deployed,
-        attributes={"name": "file2"},
-    )
-    await res2_1.insert()
-
-    await assert_expected_count({"std::testing::NullResource": 2})  # 2 NullResource resources in model v1
-
-    version += 1
-    cm2 = data.ConfigurationModel(
-        environment=env.id,
-        version=version,
-        date=datetime.datetime.now(),
-        total=1,
-        version_info={},
-        released=True,
-        is_suitable_for_partial_compiles=False,
-    )
-    await cm2.insert()
-
-    res2_2 = data.Resource.new(
-        environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file2],v=%s" % version,
-        status=const.ResourceState.deployed,
-        attributes={"name": "file2"},
-    )
-    await res2_2.insert()
-
-    await assert_expected_count({"std::testing::NullResource": 1})  # 1 NullResource resource in model v2
-
-    res3_2 = data.Resource.new(
-        environment=env.id,
-        resource_version_id="std::Dummy[agent1,path=/etc/file3],v=%s" % version,
-        status=const.ResourceState.deployed,
-    )
-    await res3_2.insert()
-
-    await assert_expected_count(
-        {"std::testing::NullResource": 1, "std::Dummy": 1}
-    )  # 1 NullResource resource and 1 Dummy resource in model v2
-
-
-async def test_resources_report(init_dataclasses_and_load_schema):
-    project = data.Project(name="test")
-    await project.insert()
-
-    env = data.Environment(name="dev", project=project.id, repo_url="", repo_branch="")
-    await env.insert()
-
-    # model 1
-    version = 1
-    cm1 = data.ConfigurationModel(
-        environment=env.id,
-        version=version,
-        date=datetime.datetime.now(),
-        total=1,
-        version_info={},
-        released=True,
-        is_suitable_for_partial_compiles=False,
-    )
-    await cm1.insert()
-
-    res11 = data.Resource.new(
-        environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file1],v=%s" % version,
-        status=const.ResourceState.deployed,
-        attributes={"name": "file1"},
-    )
-    await res11.insert()
-
-    res12 = data.Resource.new(
-        environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file2],v=%s" % version,
-        status=const.ResourceState.deployed,
-        attributes={"name": "file2"},
-    )
-    await res12.insert()
-    await data.ResourcePersistentState.populate_for_version(environment=env.id, model_version=version)
-    await res11.update_persistent_state(last_deployed_version=version, last_deploy=datetime.datetime(2018, 7, 14, 12, 30))
-    await res12.update_persistent_state(
-        last_deployed_version=version,
-        last_deploy=datetime.datetime(2018, 7, 14, 12, 30),
-    )
-
-    # model 2
-    version += 1
-    cm2 = data.ConfigurationModel(
-        environment=env.id,
-        version=version,
-        date=datetime.datetime.now(),
-        total=1,
-        version_info={},
-        released=False,
-        is_suitable_for_partial_compiles=False,
-    )
-    await cm2.insert()
-    res21 = data.Resource.new(
-        environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file1],v=%s" % version,
-        status=const.ResourceState.available,
-        attributes={"name": "file1"},
-    )
-    await res21.insert()
-
-    res22 = data.Resource.new(
-        environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file3],v=%s" % version,
-        status=const.ResourceState.available,
-        attributes={"name": "file3"},
-    )
-    await res22.insert()
-    await data.ResourcePersistentState.populate_for_version(environment=env.id, model_version=version)
-
-    # model 3
-    version += 1
-    cm3 = data.ConfigurationModel(
-        environment=env.id,
-        version=version,
-        date=datetime.datetime.now(),
-        total=1,
-        version_info={},
-        released=True,
-        is_suitable_for_partial_compiles=False,
-    )
-    await cm3.insert()
-
-    res31 = data.Resource.new(
-        environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file2],v=%s" % version,
-        status=const.ResourceState.deployed,
-        attributes={"name": "file2"},
-    )
-    await res31.insert()
-    await data.ResourcePersistentState.populate_for_version(environment=env.id, model_version=version)
-    await res31.update_persistent_state(last_deployed_version=version, last_deploy=datetime.datetime(2018, 7, 14, 14, 30))
-
-    report = await data.Resource.get_resources_report(env.id)
-    assert len(report) == 3
-    report_as_map = {x["resource_id"]: x for x in report}
-    for i in range(1, 4):
-        assert f"std::testing::NullResource[agent1,name=file{i}]" in report_as_map
-
-    assert report_as_map["std::testing::NullResource[agent1,name=file1]"]["resource_type"] == "std::testing::NullResource"
-    assert report_as_map["std::testing::NullResource[agent1,name=file1]"]["deployed_version"] == 1
-    assert report_as_map["std::testing::NullResource[agent1,name=file1]"]["latest_version"] == 2
-    assert (
-        report_as_map["std::testing::NullResource[agent1,name=file1]"]["last_deploy"]
-        == datetime.datetime(2018, 7, 14, 12, 30).astimezone()
-    )
-    assert report_as_map["std::testing::NullResource[agent1,name=file1]"]["agent"] == "agent1"
-
-    assert report_as_map["std::testing::NullResource[agent1,name=file2]"]["resource_type"] == "std::testing::NullResource"
-    assert report_as_map["std::testing::NullResource[agent1,name=file2]"]["deployed_version"] == 3
-    assert report_as_map["std::testing::NullResource[agent1,name=file2]"]["latest_version"] == 3
-    assert (
-        report_as_map["std::testing::NullResource[agent1,name=file2]"]["last_deploy"]
-        == datetime.datetime(2018, 7, 14, 14, 30).astimezone()
-    )
-    assert report_as_map["std::testing::NullResource[agent1,name=file2]"]["agent"] == "agent1"
-
-    assert report_as_map["std::testing::NullResource[agent1,name=file3]"]["resource_type"] == "std::testing::NullResource"
-    assert report_as_map["std::testing::NullResource[agent1,name=file3]"]["deployed_version"] is None
-    assert report_as_map["std::testing::NullResource[agent1,name=file3]"]["latest_version"] == 2
-    assert report_as_map["std::testing::NullResource[agent1,name=file3]"]["last_deploy"] is None
-    assert report_as_map["std::testing::NullResource[agent1,name=file3]"]["agent"] == "agent1"
 
 
 async def test_resource_action(init_dataclasses_and_load_schema):
@@ -1676,14 +1328,15 @@ async def test_resource_action(init_dataclasses_and_load_schema):
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
+
+    resource_set = await make_resource_set(env.id, [version])
 
     res1 = data.Resource.new(
         environment=env.id,
         resource_version_id="std::testing::NullResource[agent1,name=file1],v=1",
-        status=const.ResourceState.deployed,
+        resource_set=resource_set,
         attributes={"name": "file2"},
     )
     await res1.insert()
@@ -1691,7 +1344,7 @@ async def test_resource_action(init_dataclasses_and_load_schema):
     res2 = data.Resource.new(
         environment=env.id,
         resource_version_id="std::testing::NullResource[agent1,name=file2],v=1",
-        status=const.ResourceState.deployed,
+        resource_set=resource_set,
         attributes={"name": "file2"},
     )
     await res2.insert()
@@ -1761,15 +1414,15 @@ async def test_resource_action_get_logs(init_dataclasses_and_load_schema):
         date=datetime.datetime.now().astimezone(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
+    resource_set = await make_resource_set(env.id, [version])
     rv_id = f"std::testing::NullResource[agent1,name=motd],v={version}"
     res1 = data.Resource.new(
         environment=env.id,
         resource_version_id=rv_id,
-        status=const.ResourceState.deployed,
+        resource_set=resource_set,
         attributes={"name": "file2"},
     )
     await res1.insert()
@@ -1854,14 +1507,15 @@ async def test_data_document_recursion(init_dataclasses_and_load_schema):
         date=datetime.datetime.now(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
+    resource_set = await make_resource_set(env.id, [version])
+    rvid = "std::testing::NullResource[agent1,name=file1],v=1"
     res1 = data.Resource.new(
         environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file1],v=1",
-        status=const.ResourceState.deployed,
+        resource_version_id=rvid,
+        resource_set=resource_set,
         attributes={"name": "file2"},
     )
     await res1.insert()
@@ -1870,7 +1524,7 @@ async def test_data_document_recursion(init_dataclasses_and_load_schema):
     ra = data.ResourceAction(
         environment=env.id,
         version=version,
-        resource_version_ids=[res1.resource_version_id],
+        resource_version_ids=[rvid],
         action_id=uuid.uuid4(),
         action=const.ResourceAction.store,
         started=now,
@@ -1878,103 +1532,6 @@ async def test_data_document_recursion(init_dataclasses_and_load_schema):
         messages=[data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=2)],
     )
     await ra.insert()
-
-
-async def test_code(init_dataclasses_and_load_schema):
-    project = data.Project(name="test")
-    await project.insert()
-
-    env = data.Environment(name="dev", project=project.id, repo_url="", repo_branch="")
-    await env.insert()
-
-    version = int(time.time())
-    cm = data.ConfigurationModel(
-        environment=env.id,
-        version=version,
-        date=datetime.datetime.now(),
-        total=1,
-        version_info={},
-        is_suitable_for_partial_compiles=False,
-    )
-    await cm.insert()
-
-    code1 = data.Code(environment=env.id, resource="std::testing::NullResource", version=version, source_refs={"ref": "ref"})
-    await code1.insert()
-
-    code2 = data.Code(environment=env.id, resource="std::testing::NullResourceBis", version=version, source_refs={})
-    await code2.insert()
-
-    version2 = version + 1
-    cm2 = data.ConfigurationModel(
-        environment=env.id,
-        version=version2,
-        date=datetime.datetime.now(),
-        total=1,
-        version_info={},
-        is_suitable_for_partial_compiles=False,
-    )
-    await cm2.insert()
-
-    code3 = data.Code(environment=env.id, resource="std::testing::NullResourceBis", version=version2, source_refs={})
-    await code3.insert()
-
-    # Test behavior of copy_versions. Create second environment to verify the method is restricted to the first one
-    env2 = data.Environment(name="dev2", project=project.id, repo_url="", repo_branch="")
-    await env2.insert()
-    await data.ConfigurationModel(environment=env2.id, version=code3.version, is_suitable_for_partial_compiles=False).insert()
-    await data.Code(environment=env2.id, resource="std::testing::NullResource", version=code3.version, source_refs={}).insert()
-    await data.Code.copy_versions(env.id, code3.version, code3.version + 1)
-
-    def assert_match_code(code1, code2):
-        assert code1 is not None
-        assert code2 is not None
-        assert code1.environment == code1.environment
-        assert code1.resource == code2.resource
-        assert code1.version == code2.version
-        shared_keys_source_refs = [
-            k for k in code1.source_refs if k in code2.source_refs and code1.source_refs[k] == code2.source_refs[k]
-        ]
-        assert len(shared_keys_source_refs) == len(code1.source_refs.keys())
-
-    code_file = await data.Code.get_version(env.id, version, "std::testing::NullResource")
-    assert_match_code(code_file, code1)
-
-    code_directory = await data.Code.get_version(env.id, version, "std::testing::NullResourceBis")
-    assert_match_code(code_directory, code2)
-
-    code_test = await data.Code.get_version(env.id, version, "std::Test")
-    assert code_test is None
-
-    code_list = await data.Code.get_versions(env.id, version)
-    ids_code_lost = [(c.environment, c.resource, c.version) for c in code_list]
-    assert len(code_list) == 2
-    assert (code1.environment, code1.resource, code1.version) in ids_code_lost
-    assert (code2.environment, code2.resource, code2.version) in ids_code_lost
-    code_list = await data.Code.get_versions(env.id, version + 1)
-    assert len(code_list) == 1
-    code = code_list[0]
-    assert (code.environment, code.resource, code.version) == (code3.environment, code3.resource, code3.version)
-    code_list = await data.Code.get_versions(env.id, version + 2)
-    assert len(code_list) == 1
-    assert (code_list[0].environment, code_list[0].resource, code_list[0].version, code_list[0].source_refs) == (
-        code3.environment,
-        code3.resource,
-        code3.version + 1,
-        code3.source_refs,
-    )
-    code_list = await data.Code.get_versions(env.id, version + 3)
-    assert len(code_list) == 0
-
-    # env2
-    code_list = await data.Code.get_versions(env2.id, code3.version)
-    assert len(code_list) == 1
-    code_list = await data.Code.get_versions(env2.id, code3.version + 1)
-    assert len(code_list) == 0
-
-    # make sure deleting the base code does not delete the copied code
-    await code3.delete()
-    assert len(await data.Code.get_versions(env.id, code3.version)) == 0
-    assert len(await data.Code.get_versions(env.id, code3.version + 1)) == 1
 
 
 @pytest.mark.parametrize("halted", [True, False])
@@ -1994,14 +1551,14 @@ async def test_get_updated_before_active_env(init_dataclasses_and_load_schema, h
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm1.insert()
 
+    resource_set = await make_resource_set(env.id, [version])
     res = data.Resource.new(
         environment=env.id,
         resource_version_id=f"test::SetExpiringFact[agent1,key=key1],v={version}",
-        status=const.ResourceState.deployed,
+        resource_set=resource_set,
         attributes={"key": "key1", "purge_on_delete": True, "purged": False},
     )
     await res.insert()
@@ -2087,21 +1644,56 @@ async def test_dryrun(init_dataclasses_and_load_schema):
         date=datetime.datetime.now(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
-    dryrun = await data.DryRun.create(env.id, version, 10, 5)
+    dryrun = await data.DryRun.create(env.id, version, total=10)
+    dryrun_summary = await data.DryRun.get_dryrun(env.id, dryrun.id)
+    assert dryrun_summary is not None
+    assert dryrun_summary.todo == 10
 
-    resource_version_id = "std::testing::NullResource[agent1,name=motd],v=%s" % version
-    dryrun_data = {"id": resource_version_id, "changes": {}}
-    await data.DryRun.update_resource(dryrun.id, resource_version_id, dryrun_data)
+    resource_id = ResourceIdStr("std::testing::NullResource[agent1,name=motd]")
+    await data.DryRun.add_results(dryrun.id, [data.DryRunResult(resource_id=resource_id, changes={})])
+    dryrun_summary = await data.DryRun.get_dryrun(env.id, dryrun.id, model=version)
+    assert dryrun_summary is not None
+    assert dryrun_summary.todo == 9
+    assert await data.DryRun.get_dryrun(env.id, dryrun.id, model=version + 1) is None
+    assert await data.DryRun.get_dryrun(uuid.uuid4(), dryrun.id) is None
 
-    dryrun_retrieved = await data.DryRun.get_by_id(dryrun.id)
-    assert dryrun_retrieved.todo == 4
-    key = str(uuid.uuid5(dryrun.id, resource_version_id))
-    assert dryrun_retrieved.resources[key]["changes"] == {}
-    assert dryrun_retrieved.resources[key]["id"] == resource_version_id
+    # A resource that already has a result keeps it and is not counted twice
+    other_resource_id = ResourceIdStr("std::testing::NullResource[agent1,name=issue]")
+    undefined_resource_id = ResourceIdStr("std::testing::NullResource[agent1,name=undefined]")
+    await data.DryRun.add_results(
+        dryrun.id,
+        [
+            data.DryRunResult(resource_id=resource_id, changes={"name": {"current": "a", "desired": "b"}}),
+            data.DryRunResult(resource_id=other_resource_id, changes={"name": {"current": "c", "desired": "d"}}),
+            data.DryRunResult(resource_id=undefined_resource_id, changes={}, diff_status=model.ResourceDiffStatus.undefined),
+        ],
+    )
+    dryrun_summary = await data.DryRun.get_dryrun(env.id, dryrun.id)
+    assert dryrun_summary is not None
+    assert dryrun_summary.todo == 7
+    assert await data.DryRun.get_results(dryrun.id) == [
+        data.DryRunResult(resource_id=other_resource_id, changes={"name": {"current": "c", "desired": "d"}}),
+        data.DryRunResult(resource_id=resource_id, changes={}),
+        data.DryRunResult(resource_id=undefined_resource_id, changes={}, diff_status=model.ResourceDiffStatus.undefined),
+    ]
+
+    # Deleting a dry run deletes its results, and results that arrive after the delete are dropped
+    await data.DryRun.delete_dryruns(environment=env.id, model=version)
+    assert await data.DryRun.get_dryrun(env.id, dryrun.id) is None
+    assert await data.DryRun.get_results(dryrun.id) == []
+    await data.DryRun.add_results(dryrun.id, [data.DryRunResult(resource_id=resource_id, changes={})])
+    assert await data.DryRun.get_results(dryrun.id) == []
+
+    # Dropping the results doesn't abort the transaction of the caller
+    async with data.DryRun.get_connection() as connection:
+        async with connection.transaction():
+            await data.DryRun.add_results(
+                dryrun.id, [data.DryRunResult(resource_id=resource_id, changes={})], connection=connection
+            )
+            assert await data.DryRun.get_results(dryrun.id, connection=connection) == []
 
 
 async def test_reports_append(init_dataclasses_and_load_schema):
@@ -2257,7 +1849,8 @@ async def test_compile_get_report(init_dataclasses_and_load_schema):
     await report12.insert()
 
     # Compile 2
-    compile2 = data.Compile(environment=env.id)
+    links = {"self": ["link-1"], "instances": ["link-2", "link-3"]}
+    compile2 = data.Compile(environment=env.id, links=links)
     await compile2.insert()
     report21 = data.Report(
         started=datetime.datetime.now(), completed=datetime.datetime.now(), command="cmd", name="test", compile=compile2.id
@@ -2277,6 +1870,8 @@ async def test_compile_get_report(init_dataclasses_and_load_schema):
     report_of_compile = await data.Compile.get_report(compile2.id)
     reports = report_of_compile["reports"]
     assert len(reports) == 1
+    # Assert that links are passed to the CompileReport
+    assert report_of_compile["links"] == links
 
 
 async def test_match_tables_in_db_against_table_definitions_in_orm(
@@ -2287,9 +1882,24 @@ async def test_match_tables_in_db_against_table_definitions_in_orm(
     )
     table_names_in_database = [x["table_name"] for x in table_names]
     table_names_in_classes_list = [x.table_name() for x in data._classes]
-    # Schema management table is not in classes list
-    # Join tables on resource and resource action is not in the classes list
-    assert len(table_names_in_classes_list) + 2 == len(table_names_in_database)
+    # Schema management table and join tables are not in the classes list.
+    join_tables = {
+        "schemamanager",
+        "resourceaction_resource",
+        "role_assignment",
+        "resource_set_configuration_model",
+        "resource_diff",
+        "dryrun_resource",
+    }
+    # The following tables are not in the classes list, they are managed via the sqlalchemy ORM.
+    sql_alchemy_tables: set[str] = {
+        "inmanta_module",
+        "module_files",
+        "configurationmodel_modules",
+        "agent_modules",
+        "token",
+    }
+    assert len(table_names_in_classes_list) + len(join_tables) + len(sql_alchemy_tables) == len(table_names_in_database)
     for item in table_names_in_classes_list:
         # The DB table name for the User class is named inmanta_user
         if item == "user":
@@ -2299,7 +1909,10 @@ async def test_match_tables_in_db_against_table_definitions_in_orm(
 
 @pytest.mark.parametrize("env1_halted", [True, False])
 @pytest.mark.parametrize("env2_halted", [True, False])
-async def test_purgelog_test(init_dataclasses_and_load_schema, env1_halted, env2_halted):
+async def test_purge_log_and_diff(postgresql_client, init_dataclasses_and_load_schema, env1_halted, env2_halted):
+    """
+    Tests ResourceAction.purge_logs and ResourcePersistentState.persist_non_compliant_diff/purge_old_logs
+    """
     project = data.Project(name="test")
     await project.insert()
 
@@ -2307,6 +1920,9 @@ async def test_purgelog_test(init_dataclasses_and_load_schema, env1_halted, env2
 
     timestamp_eight_days_ago = datetime.datetime.now().astimezone() - datetime.timedelta(days=8)
     timestamp_six_days_ago = datetime.datetime.now().astimezone() - datetime.timedelta(days=6)
+
+    res1_id = ResourceIdStr("std::testing::NullResource[agent1,name=file1]")
+    res1_vid = f"{res1_id},v=1"
 
     for i in range(2):
         env = data.Environment(name=f"dev-{i}", project=project.id, repo_url="", repo_branch="")
@@ -2321,14 +1937,14 @@ async def test_purgelog_test(init_dataclasses_and_load_schema, env1_halted, env2
             total=1,
             version_info={},
             released=True,
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
+        resource_set = await make_resource_set(env.id, [version])
 
         res1 = data.Resource.new(
             environment=env.id,
-            resource_version_id="std::testing::NullResource[agent1,name=file1],v=1",
-            status=const.ResourceState.deployed,
+            resource_version_id=res1_vid,
+            resource_set=resource_set,
             attributes={"name": "file2"},
         )
         await res1.insert()
@@ -2340,7 +1956,7 @@ async def test_purgelog_test(init_dataclasses_and_load_schema, env1_halted, env2
         ra1 = data.ResourceAction(
             environment=env.id,
             version=version,
-            resource_version_ids=[res1.resource_version_id],
+            resource_version_ids=[res1_vid],
             action_id=action_id,
             action=const.ResourceAction.store,
             started=timestamp_eight_days_ago,
@@ -2349,10 +1965,11 @@ async def test_purgelog_test(init_dataclasses_and_load_schema, env1_halted, env2
         )
         await ra1.insert()
 
+        res2_vid = "std::testing::NullResource[agent1,name=file2],v=1"
         res2 = data.Resource.new(
             environment=env.id,
-            resource_version_id="std::testing::NullResource[agent1,name=file2],v=1",
-            status=const.ResourceState.deployed,
+            resource_version_id=res2_vid,
+            resource_set=resource_set,
             attributes={"name": "file2"},
         )
         await res2.insert()
@@ -2363,7 +1980,7 @@ async def test_purgelog_test(init_dataclasses_and_load_schema, env1_halted, env2
         ra2 = data.ResourceAction(
             environment=env.id,
             version=version,
-            resource_version_ids=[res2.resource_version_id],
+            resource_version_ids=[res2_vid],
             action_id=action_id,
             action=const.ResourceAction.store,
             started=timestamp_six_days_ago,
@@ -2371,6 +1988,27 @@ async def test_purgelog_test(init_dataclasses_and_load_schema, env1_halted, env2
             messages=[log_line_ra2],
         )
         await ra2.insert()
+
+        await data.ResourcePersistentState.populate_for_version(env.id, model_version=1)
+
+        # Create 3 different diffs 2 inactive/outdated diffs and one that is still referenced by the rps table (active):
+        # 1 diff past the time limit (inactive)
+        # 1 diff still in the time limit (inactive)
+        # 1 diff past the time limit (active)
+        # In practice, having a fresher inactive diff will not happen.
+        example_diff = {"name": {"current": None, "desired": "file1"}}
+        await data.ResourcePersistentState.persist_non_compliant_diff(
+            env.id, res1_id, created_at=timestamp_eight_days_ago, diff=example_diff
+        )
+        await data.ResourcePersistentState.persist_non_compliant_diff(
+            env.id, res1_id, created_at=timestamp_six_days_ago, diff=example_diff
+        )
+        diff_id = await data.ResourcePersistentState.persist_non_compliant_diff(
+            env.id, res1_id, created_at=timestamp_eight_days_ago, diff=example_diff
+        )
+        rps1 = await data.ResourcePersistentState.get_one(environment=env.id, resource_id=res1_id)
+        assert rps1
+        await rps1.update(non_compliant_diff=diff_id)
 
     if env1_halted:
         await envs[0].update_fields(halted=True)
@@ -2392,8 +2030,33 @@ async def test_purgelog_test(init_dataclasses_and_load_schema, env1_halted, env2
         assert remaining_resource_action.environment == envs[0].id
         assert remaining_resource_action.started == timestamp_six_days_ago
 
+    resource_diffs = await postgresql_client.fetch("SELECT * FROM public.resource_diff")
+    assert len(resource_diffs) == 6  # 3 diffs in each environment
+    await data.ResourcePersistentState.purge_old_diffs()
+    number_diffs_env1 = 3 if env1_halted else 2  # if not halted one inactive diff is cleaned up
+    number_diffs_env2 = 3 if env2_halted else 1  # if not halted both inactive diffs are cleaned up
+    resource_diffs = await postgresql_client.fetch("SELECT * FROM public.resource_diff")
+    assert len(resource_diffs) == number_diffs_env2 + number_diffs_env1
 
-async def test_insert_many(init_dataclasses_and_load_schema, postgresql_client):
+    if not env1_halted:
+        rps_1 = await data.ResourcePersistentState.get_one(environment=envs[0].id, resource_id=res1_id)
+        env_1_diffs = [diff for diff in resource_diffs if diff["environment"] == envs[0].id]
+        assert len(env_1_diffs) == number_diffs_env1
+        active_diff = [diff for diff in env_1_diffs if diff["created"] == timestamp_eight_days_ago]
+        assert len(active_diff) == 1
+        assert rps_1.non_compliant_diff == active_diff[0]["id"]
+        inactive_diff = [diff for diff in env_1_diffs if diff["created"] == timestamp_six_days_ago]
+        assert len(inactive_diff) == 1
+        assert rps_1.non_compliant_diff != inactive_diff[0]["id"]
+
+    if not env2_halted:
+        rps_1 = await data.ResourcePersistentState.get_one(environment=envs[1].id, resource_id=res1_id)
+        env_2_diffs = [diff for diff in resource_diffs if diff["environment"] == envs[1].id]
+        assert len(env_2_diffs) == number_diffs_env2
+        assert rps_1.non_compliant_diff == env_2_diffs[0]["id"]
+
+
+async def test_insert_many(init_dataclasses_and_load_schema):
     project1 = data.Project(name="proj1")
     project2 = data.Project(name="proj2")
     projects = [project1, project2]
@@ -2420,20 +2083,23 @@ async def test_resources_json(init_dataclasses_and_load_schema):
         total=1,
         version_info={},
         released=True,
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
+    resource_set = await make_resource_set(env.id, [version])
+    rvid = "std::testing::NullResource[agent1,name=file1],v=%s" % version
     res1 = data.Resource.new(
         environment=env.id,
-        resource_version_id="std::testing::NullResource[agent1,name=file1],v=%s" % version,
-        status=const.ResourceState.deployed,
+        resource_version_id=rvid,
+        resource_set=resource_set,
         attributes={"attr": [{"a": 1, "b": "c"}]},
     )
     await res1.insert()
 
-    id = Id.parse_resource_version_id(res1.resource_version_id)
-    res = await data.Resource.get_one(environment=res1.environment, resource_id=id.resource_str(), model=id.version)
+    id = Id.parse_resource_version_id(rvid)
+    res = await data.Resource.get_resource_for_version(
+        environment=res1.environment, resource_id=id.resource_str(), version=id.version
+    )
 
     assert res1.attributes == res.attributes
 
@@ -2473,7 +2139,6 @@ async def test_query_resource_actions_simple(init_dataclasses_and_load_schema):
         date=datetime.datetime.now(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -2485,7 +2150,6 @@ async def test_query_resource_actions_simple(init_dataclasses_and_load_schema):
             date=datetime.datetime.now() + datetime.timedelta(minutes=i),
             total=1,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 
@@ -2493,10 +2157,11 @@ async def test_query_resource_actions_simple(init_dataclasses_and_load_schema):
     motd_first_start_time = datetime.datetime.now()
 
     async def make_file_resourceaction(version, offset=0, name="motd", log_level=logging.INFO):
+        rvid = f"std::testing::NullResource[agent1,name={name}],v={version}"
         res1 = data.Resource.new(
             environment=env.id,
-            resource_version_id=f"std::testing::NullResource[agent1,name={name}],v={version}",
-            status=const.ResourceState.deployed,
+            resource_version_id=rvid,
+            resource_set=await make_resource_set(env.id, [version]),
             attributes={"attr": [{"a": 1, "b": "c"}], "name": name},
         )
         await res1.insert()
@@ -2504,7 +2169,7 @@ async def test_query_resource_actions_simple(init_dataclasses_and_load_schema):
         resource_action = data.ResourceAction(
             environment=env.id,
             version=version,
-            resource_version_ids=[res1.resource_version_id],
+            resource_version_ids=[rvid],
             action_id=action_id,
             action=const.ResourceAction.deploy,
             started=motd_first_start_time + datetime.timedelta(minutes=offset),
@@ -2520,12 +2185,19 @@ async def test_query_resource_actions_simple(init_dataclasses_and_load_schema):
 
     # Add resource for file
     resource_ids = []
+    resource_set = await make_resource_set(env.id, [version])
     for i in range(5):
         name = "file" + str(i)
         key = "std::testing::NullResource[agent1,name=" + name + "]"
-        res1 = data.Resource.new(environment=env.id, resource_version_id=key + ",v=%d" % version, attributes={"name": name})
+        rvid = key + ",v=%d" % version
+        res1 = data.Resource.new(
+            environment=env.id,
+            resource_version_id=rvid,
+            resource_set=resource_set,
+            attributes={"name": name},
+        )
         await res1.insert()
-        resource_ids.append((res1.environment, res1.resource_version_id))
+        resource_ids.append((res1.environment, rvid))
 
     # Add resource actions for file
     for i in range(5):
@@ -2542,7 +2214,9 @@ async def test_query_resource_actions_simple(init_dataclasses_and_load_schema):
     # Add resource and resourceaction for host
     key = "std::Host[agent1,name=host1]"
     resource_version_id = key + ",v=%d" % version
-    res1 = data.Resource.new(environment=env.id, resource_version_id=resource_version_id, attributes={"name": "host1"})
+    res1 = data.Resource.new(
+        environment=env.id, resource_version_id=resource_version_id, resource_set=resource_set, attributes={"name": "host1"}
+    )
     await res1.insert()
     resource_action = data.ResourceAction(
         environment=env.id,
@@ -2557,7 +2231,9 @@ async def test_query_resource_actions_simple(init_dataclasses_and_load_schema):
     # Add resource and resourceaction for host with different agent
     key = "std::Host[agent2,name=host1]"
     resource_version_id = key + ",v=%d" % version
-    res1 = data.Resource.new(environment=env.id, resource_version_id=resource_version_id, attributes={"name": "host1"})
+    res1 = data.Resource.new(
+        environment=env.id, resource_version_id=resource_version_id, resource_set=resource_set, attributes={"name": "host1"}
+    )
     await res1.insert()
     resource_action = data.ResourceAction(
         environment=env.id,
@@ -2668,7 +2344,6 @@ async def test_query_resource_actions_non_unique_timestamps(init_dataclasses_and
         date=datetime.datetime.now(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
     # Add multiple versions of model
@@ -2679,15 +2354,15 @@ async def test_query_resource_actions_non_unique_timestamps(init_dataclasses_and
             date=datetime.datetime.now(),
             total=1,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 
     for i in range(1, 12):
+
         res1 = data.Resource.new(
             environment=env.id,
             resource_version_id="std::testing::NullResource[agent1,name=motd],v=%s" % str(i),
-            status=const.ResourceState.deployed,
+            resource_set=await make_resource_set(env.id, [i]),
             attributes={"attr": [{"a": 1, "b": "c"}], "name": "motd"},
         )
         await res1.insert()
@@ -2805,147 +2480,6 @@ async def test_query_resource_actions_non_unique_timestamps(init_dataclasses_and
     assert [resource_action.action_id for resource_action in resource_actions] == expected_ids_on_page
 
 
-async def test_get_last_non_deploying_state_for_dependencies(init_dataclasses_and_load_schema):
-    project = data.Project(name="test")
-    await project.insert()
-
-    env = data.Environment(name="dev", project=project.id, repo_url="", repo_branch="")
-    await env.insert()
-
-    async def assert_last_non_deploying_state(
-        environment: uuid.UUID,
-        resource_version_id: ResourceVersionIdStr,
-        expected_states: dict[ResourceVersionIdStr, const.ResourceState],
-    ) -> None:
-        rvid_to_resource_state = await data.Resource.get_last_non_deploying_state_for_dependencies(
-            environment=environment, resource_version_id=Id.parse_id(resource_version_id)
-        )
-        assert expected_states == rvid_to_resource_state
-
-    # V1
-    cm = data.ConfigurationModel(version=1, environment=env.id, is_suitable_for_partial_compiles=False)
-    await cm.insert()
-
-    rid_r1_v1 = "std::testing::NullResource[agent1,name=file1]"
-    rid_r2_v1 = "std::testing::NullResource[agent1,name=file2]"
-    rid_r3_v1 = "std::testing::NullResource[agent1,name=file3]"
-    rid_r4_v1 = "std::testing::NullResource[agent1,name=file4]"
-
-    rvid_r1_v1 = rid_r1_v1 + ",v=1"
-    rvid_r2_v1 = rid_r2_v1 + ",v=1"
-    rvid_r3_v1 = rid_r3_v1 + ",v=1"
-    rvid_r4_v1 = rid_r4_v1 + ",v=1"
-
-    async def make_resource_with_last_non_deploying_status(
-        status: const.ResourceState,
-        last_non_deploying_status: const.NonDeployingResourceState,
-        resource_version_id: str,
-        attributes: dict[str, object],
-    ) -> data.Resource:
-        r1 = data.Resource.new(
-            environment=env.id,
-            status=status,
-            resource_version_id=resource_version_id,
-            attributes=attributes,
-        )
-        await r1.insert()
-        await data.ResourcePersistentState.populate_for_version(
-            environment=env.id, model_version=Id.parse_id(resource_version_id).version
-        )
-        await r1.update_persistent_state(
-            last_deploy=datetime.datetime.now(tz=UTC), last_non_deploying_status=last_non_deploying_status
-        )
-
-    await make_resource_with_last_non_deploying_status(
-        status=const.ResourceState.available,
-        last_non_deploying_status=const.NonDeployingResourceState.available,
-        resource_version_id=rvid_r1_v1,
-        attributes={"purge_on_delete": False, "requires": [rid_r2_v1, rid_r3_v1, rid_r4_v1]},
-    )
-    await make_resource_with_last_non_deploying_status(
-        status=const.ResourceState.deployed,
-        last_non_deploying_status=const.NonDeployingResourceState.deployed,
-        resource_version_id=rvid_r2_v1,
-        attributes={"purge_on_delete": False, "requires": []},
-    )
-    await make_resource_with_last_non_deploying_status(
-        status=const.ResourceState.failed,
-        last_non_deploying_status=const.NonDeployingResourceState.failed,
-        resource_version_id=rvid_r3_v1,
-        attributes={"purge_on_delete": False, "requires": []},
-    )
-    await make_resource_with_last_non_deploying_status(
-        status=const.ResourceState.available,
-        last_non_deploying_status=const.NonDeployingResourceState.available,
-        resource_version_id=rvid_r4_v1,
-        attributes={"purge_on_delete": False, "requires": []},
-    )
-
-    expected_states = {
-        rvid_r2_v1: const.ResourceState.deployed,
-        rvid_r3_v1: const.ResourceState.failed,
-        rvid_r4_v1: const.ResourceState.available,
-    }
-    await assert_last_non_deploying_state(env.id, rvid_r1_v1, expected_states=expected_states)
-    await assert_last_non_deploying_state(env.id, rvid_r2_v1, expected_states={})
-    await assert_last_non_deploying_state(env.id, rvid_r3_v1, expected_states={})
-    await assert_last_non_deploying_state(env.id, rvid_r4_v1, expected_states={})
-
-    # V2
-    cm = data.ConfigurationModel(version=2, environment=env.id, is_suitable_for_partial_compiles=False)
-    await cm.insert()
-
-    rid_r2_v2 = "std::testing::NullResource[agent1,name=file2]"
-    rid_r3_v2 = "std::testing::NullResource[agent1,name=file3]"
-
-    rvid_r1_v2 = cast(ResourceVersionIdStr, "std::testing::NullResource[agent1,name=file1],v=2")
-    rvid_r2_v2 = cast(ResourceVersionIdStr, "std::testing::NullResource[agent1,name=file2],v=2")
-    rvid_r3_v2 = cast(ResourceVersionIdStr, "std::testing::NullResource[agent1,name=file3],v=2")
-    rvid_r4_v2 = cast(ResourceVersionIdStr, "std::testing::NullResource[agent1,name=file4],v=2")
-    rvid_r5_v2 = cast(ResourceVersionIdStr, "std::testing::NullResource[agent1,name=file5],v=2")
-
-    await make_resource_with_last_non_deploying_status(
-        status=const.ResourceState.skipped,
-        last_non_deploying_status=const.NonDeployingResourceState.skipped,
-        resource_version_id=rvid_r1_v2,
-        attributes={"purge_on_delete": False, "requires": [rid_r2_v2, rid_r3_v2]},
-    )
-    await make_resource_with_last_non_deploying_status(
-        status=const.ResourceState.failed,
-        last_non_deploying_status=const.NonDeployingResourceState.failed,
-        resource_version_id=rvid_r2_v2,
-        attributes={"purge_on_delete": False, "requires": []},
-    )
-    await make_resource_with_last_non_deploying_status(
-        status=const.ResourceState.deployed,
-        last_non_deploying_status=const.NonDeployingResourceState.deployed,
-        resource_version_id=rvid_r3_v2,
-        attributes={"purge_on_delete": False, "requires": []},
-    )
-    await make_resource_with_last_non_deploying_status(
-        status=const.ResourceState.deployed,
-        last_non_deploying_status=const.NonDeployingResourceState.deployed,
-        resource_version_id=rvid_r4_v2,
-        attributes={"purge_on_delete": False, "requires": [rid_r3_v2]},
-    )
-    await make_resource_with_last_non_deploying_status(
-        status=const.ResourceState.deployed,
-        last_non_deploying_status=const.NonDeployingResourceState.deployed,
-        resource_version_id=rvid_r5_v2,
-        attributes={"purge_on_delete": False, "requires": []},
-    )
-
-    expected_states = {
-        rvid_r2_v2: const.ResourceState.failed,
-        rvid_r3_v2: const.ResourceState.deployed,
-    }
-    await assert_last_non_deploying_state(env.id, rvid_r1_v2, expected_states=expected_states)
-    await assert_last_non_deploying_state(env.id, rvid_r2_v2, expected_states={})
-    await assert_last_non_deploying_state(env.id, rvid_r3_v2, expected_states={})
-    await assert_last_non_deploying_state(env.id, rvid_r4_v2, expected_states={rvid_r3_v2: const.ResourceState.deployed})
-    await assert_last_non_deploying_state(env.id, rvid_r5_v2, expected_states={})
-
-
 def test_validate_combined_filter():
     combined_filter, values = data.Resource.get_filter_for_combined_query_type(
         "status", {QueryType.IS_NOT_NULL: None, QueryType.CONTAINS: ["deployed"]}, 1
@@ -3026,7 +2560,7 @@ async def test_get_current_resource_state(server, environment, client, clienthel
             },
         ],
         resource_state={},
-        compiler_version=util.get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200, result.result
 
@@ -3061,7 +2595,7 @@ async def test_get_current_resource_state(server, environment, client, clienthel
             },
         ],
         resource_state={"std::testing::NullResource[agent1,name=test1]": const.ResourceState.undefined},
-        compiler_version=util.get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200, result.result
 
@@ -3082,3 +2616,251 @@ async def test_get_current_resource_state(server, environment, client, clienthel
         rid="std::testing::NullResource[agent1,name=test1]",
     )
     assert state is const.ResourceState.undefined
+
+
+@pytest.mark.slowtest
+async def test_get_partial_resources_since_version_raw(environment, server, postgresql_client, client):
+    """
+    Verify the behavior of the get_partial_resources_since_version_raw and get_resources_for_version_raw methods,
+    used by the scheduler to apply partial and full versions respectively.
+
+    Setup:
+        - Generate `nb_resource_sets` sets with integers as names
+        - Each set contains `nb_resources_per_set` resources
+        - Resource ids are predictable: `...,id={resource_set}-{resource_index}`
+        - Resources contain a single attribute (other than required ones) `exported`: the version in which it was exported
+
+    Test approach:
+        for a few different `partial_size` sizes of partial:
+            - Choose `partial_size` resource sets, evenly distributed over all sets (e.g. sets 1, 11, 21, ...)
+            - Regenerate these sets as described in setup and do a `put_partial` and release
+            - Verify results of `get_partial_resources_since_version_raw` and `get_resources_for_version_raw`:
+                Verify that the methods return only the differing resource sets, and the appropriate resources
+                for those sets.
+
+        Verify behavior of the two methods for some special scenarios: multiple versions, non-released versions,
+        deleted sets, ...
+    """
+    nb_resource_sets: int = 100
+    nb_resources_per_set: int = 100
+
+    def get_resource_set_names(partial_size: int) -> Iterator[str]:
+        if partial_size == 0:
+            return iter(())
+        return (str(i) for i in range(1, nb_resource_sets + 1, max(nb_resource_sets // partial_size, 1)))
+
+    def get_resource_id(resource_set: str, index: int, *, version: Optional[int] = None) -> ResourceVersionIdStr:
+        without_version = ResourceIdStr(f"mymodule::Myresource[myagent,id={resource_set}-{index}]")
+        return ResourceVersionIdStr(f"{without_version},v={version}") if version is not None else without_version
+
+    async def release(version: Optional[int] = None) -> None:
+        """
+        Mark all versions as released, without actually releasing it.
+        """
+        condition = f"WHERE version = {version}" if version is not None else ""
+        await postgresql_client.execute(f"UPDATE configurationmodel SET released=true {condition}")
+
+    # set up initial state by releasing a single base version
+    version: int = await client.reserve_version(tid=environment).value()
+    result = await client.put_version(
+        tid=environment,
+        version=version,
+        module_version_info={},
+        resources=[
+            {"id": get_resource_id(s, i, version=version), "requires": [], "exported": version}
+            for s in get_resource_set_names(nb_resource_sets)
+            for i in range(nb_resources_per_set)
+        ],
+        resource_sets={
+            get_resource_id(s, i): s for s in get_resource_set_names(nb_resource_sets) for i in range(nb_resources_per_set)
+        },
+    )
+    assert result.code == 200, result.result
+    await release()
+
+    all_models: list[tuple[int, object]] = []
+    full_models: list[tuple[int, object]] = []
+    partial_size: int  # number of resource sets in a partial export
+    for iteration, partial_size in enumerate([0, 1, 3, 10, 25]):  # choose size for partially overlapping sets
+        base_version: int = iteration + 1
+        new_version: int = base_version + 1
+
+        # build up data sets before starting timer
+        resources = [
+            {"id": get_resource_id(s, i, version=0), "requires": [], "exported": new_version}
+            for s in get_resource_set_names(partial_size)
+            for i in range(nb_resources_per_set)
+        ]
+        resource_sets = {
+            get_resource_id(s, i): s for s in get_resource_set_names(partial_size) for i in range(nb_resources_per_set)
+        }
+
+        insert_start: float = time.monotonic()
+        await client.put_partial(
+            tid=environment,
+            module_version_info={},
+            resources=resources,
+            resource_sets=resource_sets,
+        ).value()
+        insert_done: float = time.monotonic()
+
+        await release()
+        # Tell postgres to analyze after major update. During normal operation this is handled by autovacuum daemon
+        await postgresql_client.execute("ANALYZE")
+
+        fetch_start: float = time.monotonic()
+        models = await data.Resource.get_partial_resources_since_version_raw(
+            environment=environment,
+            since=base_version,
+            projection=["resource_id"],
+            connection=postgresql_client,
+        )
+        fetch_done: float = time.monotonic()
+
+        full_fetch_start: float = time.monotonic()
+        full_model = await data.Resource.get_resources_for_version_raw(
+            # don't specify version to get latest one. Further down we test behavior with version specified
+            environment=environment,
+            projection=["resource_id"],
+            project_attributes=["exported"],
+            connection=postgresql_client,
+        )
+        full_fetch_done: float = time.monotonic()
+
+        # show with pytest -s
+        print(
+            f"with {iteration + 1 : >4,} older versions with {nb_resource_sets : >4,} resource sets of size"
+            f" {nb_resources_per_set : >4,} each, an export for {partial_size : >4,} resource sets took"
+            f" {1000 * (insert_done - insert_start) : >5,.0f}ms to export, {1000 * (fetch_done - fetch_start) : >3,.0f}ms"
+            f" to fetch and {1000 * (full_fetch_done - full_fetch_start) : >3,.0f}ms to fetch the full version"
+        )
+
+        # verify the result
+        assert len(models) == 1
+        version, resource_sets = models[0]
+        assert version == new_version
+        assert resource_sets.keys() == set(get_resource_set_names(partial_size))
+        for resource_set, resources in resource_sets.items():
+            assert {r["resource_id"] for r in resources} == {
+                f"mymodule::Myresource[myagent,id={resource_set}-{i}]" for i in range(nb_resources_per_set)
+            }
+        all_models.extend(models)
+
+        assert full_model is not None
+        assert full_model[0] == version
+        assert full_model[1].keys() == set(str(i) for i in range(1, nb_resource_sets + 1))
+        for resource_set, resources in full_model[1].items():
+            expected_version: int
+            for version, version_sets in reversed(all_models):
+                if resource_set in version_sets:
+                    expected_version = version
+                    break
+            else:
+                expected_version = 1
+
+            assert {r["resource_id"] for r in resources} == {
+                f"mymodule::Myresource[myagent,id={resource_set}-{i}]" for i in range(nb_resources_per_set)
+            }
+            assert all(r["exported"] == expected_version for r in resources)
+        full_models.append(full_model)
+
+    # verify get_resources_for_version_raw behavior with version specified
+    for full_model in full_models:
+        by_version = await data.Resource.get_resources_for_version_raw(
+            environment=environment,
+            version=full_model[0],
+            projection=["resource_id"],
+            project_attributes=["exported"],
+            connection=postgresql_client,
+        )
+        assert by_version == full_model
+
+    # verify both methods' behavior when the specified version doesn't exist
+    resources_for_non_existent_version = await data.Resource.get_resources_for_version_raw(
+        environment=environment,
+        version=new_version + 1,
+        projection=["resource_id"],
+        project_attributes=["exported"],
+        connection=postgresql_client,
+    )
+    assert resources_for_non_existent_version is None
+    with pytest.raises(data.PartialBaseMissing):
+        await data.Resource.get_partial_resources_since_version_raw(
+            environment=environment,
+            since=new_version + 1,
+            projection=["resource_id"],
+            connection=postgresql_client,
+        )
+    # or when it does exist but it is already the latest
+    no_partial_updates = await data.Resource.get_partial_resources_since_version_raw(
+        environment=environment,
+        since=new_version,
+        projection=["resource_id"],
+        connection=postgresql_client,
+    )
+    assert no_partial_updates == []
+
+    # push a new version without releasing it
+    base_version = new_version
+    new_version += 1
+    await client.put_partial(
+        tid=environment,
+        module_version_info={},
+        resources=[],
+        resource_sets={},
+    ).value()
+
+    # get_resources_for_version_raw can fetch non-released versions when requested
+    resources_for_non_released_version = await data.Resource.get_resources_for_version_raw(
+        environment=environment,
+        version=new_version,
+        projection=["resource_id"],
+        project_attributes=["exported"],
+        connection=postgresql_client,
+    )
+    assert resources_for_non_released_version is not None
+    assert resources_for_non_released_version[0] == new_version
+    # but default is still latest released
+    latest_released_version = await data.Resource.get_resources_for_version_raw(
+        environment=environment,
+        version=None,
+        projection=["resource_id"],
+        project_attributes=["exported"],
+        connection=postgresql_client,
+    )
+    assert latest_released_version is not None
+    assert latest_released_version[0] == new_version - 1
+
+    # verify that the method can fetch multiple models at once, as a sequence of partial diffs, and excludes the non-released
+    models = await data.Resource.get_partial_resources_since_version_raw(
+        environment=environment,
+        since=1,
+        projection=["resource_id"],
+        connection=postgresql_client,
+    )
+    assert models == all_models
+
+    # delete a resource set
+    base_version = new_version
+    new_version += 1
+    await client.put_partial(
+        tid=environment,
+        module_version_info={},
+        resources=[],
+        resource_sets={},
+        removed_resource_sets=["10"],
+    ).value()
+
+    await release(version=new_version)
+
+    # verify that the partial diff contains the deleted set as empty
+    models = await data.Resource.get_partial_resources_since_version_raw(
+        environment=environment,
+        since=base_version - 1,  # -1 because previous version was not released
+        projection=["resource_id"],
+        connection=postgresql_client,
+    )
+    assert len(models) == 1
+    version, resource_sets = models[0]
+    assert version == new_version
+    assert resource_sets == {"10": []}

@@ -20,19 +20,55 @@ Module defining the v2 rest api
 
 import datetime
 import uuid
-from typing import Literal, Optional, Union
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal, Optional, Union
+
+from pydantic import SecretStr
 
 import inmanta.types
-from inmanta.const import AgentAction, ApiDocsFormat, Change, ClientType, ParameterSource, ResourceState
-from inmanta.data import model
-from inmanta.data.model import DataBaseReport, LinkedDiscoveredResource, PipConfig
+from inmanta import const
+from inmanta.const import AgentAction, AllAgentAction, ApiDocsFormat, Change, ClientType, ParameterSource, ResourceState
+from inmanta.dto.agent import Agent, AgentProcess
+from inmanta.dto.auth import CurrentUser, LoginReturn, RoleAssignmentsPerEnvironment, Token, User, UserWithRoles
+from inmanta.dto.code import InmantaModule
+from inmanta.dto.compile import CompileData, CompileDetails, CompileReport
+from inmanta.dto.desiredstate import DesiredStateVersion, PromoteTriggerMethod
+from inmanta.dto.diff import ResourceComplianceDiff, ResourceDiff
+from inmanta.dto.discovery import DiscoveredResourceInput, DiscoveredResourceOutput
+from inmanta.dto.dryrun import DryRun, DryRunIdentity, DryRunReport
+from inmanta.dto.environment import (
+    Environment,
+    EnvironmentMetricsResult,
+    EnvironmentSettingsReponse,
+    EnvSettingType,
+    Project,
+    ProtectedBy,
+)
+from inmanta.dto.install import PipConfig
+from inmanta.dto.log import ResourceLog
+from inmanta.dto.notification import Notification
+from inmanta.dto.parameter import Fact, Parameter
+from inmanta.dto.resource import (
+    LatestReleasedResource,
+    ReleasedResourceDetails,
+    ResourceAction,
+    ResourceHistory,
+    VersionedResource,
+    VersionedResourceDetails,
+)
+from inmanta.dto.scheduler import SchedulerStatusReport
+from inmanta.dto.status import DataBaseReport
+from inmanta.graphql.rest_filter import ResourceFilterArg
+from inmanta.graphql.result import GraphQLResult
 from inmanta.protocol import methods
+from inmanta.protocol.auth.decorators import auth
 from inmanta.protocol.common import ReturnValue
 from inmanta.protocol.decorators import typedmethod
 from inmanta.protocol.openapi.model import OpenAPI
 from inmanta.types import PrimitiveTypes, ResourceIdStr
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.DESIRED_STATE_WRITE, read_only=False, environment_param="tid")
 @typedmethod(
     path="/version/partial",
     operation="PUT",
@@ -43,11 +79,13 @@ from inmanta.types import PrimitiveTypes, ResourceIdStr
 )
 def put_partial(
     tid: uuid.UUID,
-    resource_state: Optional[dict[ResourceIdStr, Literal[ResourceState.available, ResourceState.undefined]]] = None,
-    unknowns: Optional[list[dict[str, PrimitiveTypes]]] = None,
-    resource_sets: Optional[dict[ResourceIdStr, Optional[str]]] = None,
-    removed_resource_sets: Optional[list[str]] = None,
+    module_version_info: Mapping[str, InmantaModule],
+    resource_state: Optional[Mapping[ResourceIdStr, Literal[ResourceState.available, ResourceState.undefined]]] = None,
+    unknowns: Optional[Sequence[Mapping[str, PrimitiveTypes]]] = None,
+    resource_sets: Optional[Mapping[ResourceIdStr, Optional[str]]] = None,
+    removed_resource_sets: Optional[Sequence[str]] = None,
     pip_config: Optional[PipConfig] = None,
+    allow_handler_code_update: bool = False,
     **kwargs: object,  # bypass the type checking for the resources and version_info argument
 ) -> ReturnValue[int]:
     """
@@ -72,13 +110,23 @@ def put_partial(
               * resources: a list of resource objects. Since the version is not known yet resource versions should be set to 0.
               * version_info: Model version information
     :param pip_config: Pip config used by this version
+    :param module_version_info: Map of (module name, module version) to InmantaModule
+    :param allow_handler_code_update: [Expert] Allow handler code update during partial compile. This is otherwise
+        only allowed for full compiles. Use with extreme caution, and only when confident that all code is compatible
+        with previous versions.
+
     :return: The newly stored version number.
+    :raises BadRequest: The requires relationships of the new version, i.e. the latest version merged with this partial
+                        export, contain a cycle.
+    :raises BadRequest: The partial export removes a resource that is required by a resource in a resource set that is not
+                        part of this partial export.
     """
 
 
 # Method for working with projects
+@auth(auth_label=const.CoreAuthorizationLabel.PROJECT_CREATE, read_only=False)
 @typedmethod(path="/project", operation="PUT", client_types=[ClientType.api], api_version=2)
-def project_create(name: str, project_id: Optional[uuid.UUID] = None) -> model.Project:
+def project_create(name: str, project_id: Optional[uuid.UUID] = None) -> Project:
     """
     Create a new project
 
@@ -87,8 +135,9 @@ def project_create(name: str, project_id: Optional[uuid.UUID] = None) -> model.P
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.PROJECT_MODIFY, read_only=False)
 @typedmethod(path="/project/<id>", operation="POST", client_types=[ClientType.api], api_version=2)
-def project_modify(id: uuid.UUID, name: str) -> model.Project:
+def project_modify(id: uuid.UUID, name: str) -> Project:
     """
     Rename the given project
 
@@ -97,6 +146,7 @@ def project_modify(id: uuid.UUID, name: str) -> model.Project:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.PROJECT_DELETE, read_only=False)
 @typedmethod(path="/project/<id>", operation="DELETE", client_types=[ClientType.api], api_version=2)
 def project_delete(id: uuid.UUID) -> None:
     """
@@ -106,8 +156,9 @@ def project_delete(id: uuid.UUID) -> None:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.PROJECT_READ, read_only=True)
 @typedmethod(path="/project", operation="GET", client_types=[ClientType.api], api_version=2)
-def project_list(environment_details: bool = False) -> list[model.Project]:
+def project_list(environment_details: bool = False) -> list[Project]:
     """
     Returns a list of projects ordered alphabetically by name. The environments within each project are also sorted by name.
 
@@ -115,8 +166,9 @@ def project_list(environment_details: bool = False) -> list[model.Project]:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.PROJECT_READ, read_only=True)
 @typedmethod(path="/project/<id>", operation="GET", client_types=[ClientType.api], api_version=2)
-def project_get(id: uuid.UUID, environment_details: bool = False) -> model.Project:
+def project_get(id: uuid.UUID, environment_details: bool = False) -> Project:
     """
     Get a project and a list of the environments under this project
 
@@ -126,6 +178,7 @@ def project_get(id: uuid.UUID, environment_details: bool = False) -> model.Proje
 
 
 # Methods for working with environments
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_CREATE, read_only=False)
 @typedmethod(path="/environment", operation="PUT", client_types=[ClientType.api], api_version=2)
 def environment_create(
     project_id: uuid.UUID,
@@ -135,7 +188,7 @@ def environment_create(
     environment_id: Optional[uuid.UUID] = None,
     description: str = "",
     icon: str = "",
-) -> model.Environment:
+) -> Environment:
     """
     Create a new environment
 
@@ -154,6 +207,7 @@ def environment_create(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_MODIFY, read_only=False, environment_param="id")
 @typedmethod(path="/environment/<id>", operation="POST", client_types=[ClientType.api], api_version=2)
 def environment_modify(
     id: uuid.UUID,
@@ -163,7 +217,7 @@ def environment_modify(
     project_id: Optional[uuid.UUID] = None,
     description: Optional[str] = None,
     icon: Optional[str] = None,
-) -> model.Environment:
+) -> Environment:
     """
     Modify the given environment
     The optional parameters that are unspecified will be left unchanged by the update.
@@ -185,6 +239,7 @@ def environment_modify(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_DELETE, read_only=False, environment_param="id")
 @typedmethod(path="/environment/<id>", operation="DELETE", client_types=[ClientType.api], api_version=2)
 def environment_delete(id: uuid.UUID) -> None:
     """
@@ -197,8 +252,9 @@ def environment_delete(id: uuid.UUID) -> None:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_READ, read_only=True)
 @typedmethod(path="/environment", operation="GET", client_types=[ClientType.api], api_version=2)
-def environment_list(details: bool = False) -> list[model.Environment]:
+def environment_list(details: bool = False) -> list[Environment]:
     """
     Returns a list of environments
 
@@ -206,6 +262,7 @@ def environment_list(details: bool = False) -> list[model.Environment]:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_READ, read_only=True, environment_param="id")
 @typedmethod(
     path="/environment/<id>",
     operation="GET",
@@ -213,7 +270,7 @@ def environment_list(details: bool = False) -> list[model.Environment]:
     arg_options={"id": methods.ArgOption(getter=methods.add_env)},
     api_version=2,
 )
-def environment_get(id: uuid.UUID, details: bool = False) -> model.Environment:
+def environment_get(id: uuid.UUID, details: bool = False) -> Environment:
     """
     Get an environment and all versions associated
 
@@ -222,6 +279,7 @@ def environment_get(id: uuid.UUID, details: bool = False) -> model.Environment:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_HALT_RESUME, read_only=False, environment_param="tid")
 @typedmethod(
     path="/actions/environment/halt",
     operation="POST",
@@ -241,6 +299,7 @@ def halt_environment(tid: uuid.UUID) -> None:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_HALT_RESUME, read_only=False, environment_param="tid")
 @typedmethod(
     path="/actions/environment/resume",
     operation="POST",
@@ -259,6 +318,7 @@ def resume_environment(tid: uuid.UUID) -> None:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_CLEAR, read_only=False, environment_param="id")
 @typedmethod(
     path="/decommission/<id>",
     operation="DELETE",
@@ -278,6 +338,7 @@ def environment_clear(id: uuid.UUID) -> None:
 
 
 # Method for listing and creating auth tokens for an environment that can be used by the agent and compilers
+@auth(auth_label=const.CoreAuthorizationLabel.TOKEN, read_only=False, environment_param="tid")
 @typedmethod(
     path="/environment_auth",
     operation="POST",
@@ -285,7 +346,9 @@ def environment_clear(id: uuid.UUID) -> None:
     client_types=[ClientType.api, ClientType.compiler],
     api_version=2,
 )
-def environment_create_token(tid: uuid.UUID, client_types: list[str], idempotent: bool = True) -> str:
+def environment_create_token(
+    tid: uuid.UUID, client_types: Sequence[str], idempotent: bool = False, expire: int | None = None
+) -> str:
     """
     Create or get a new token for the given client types. Tokens generated with this call are scoped to the current
     environment.
@@ -293,12 +356,53 @@ def environment_create_token(tid: uuid.UUID, client_types: list[str], idempotent
     :param tid: The environment id
     :param client_types: The client types for which this token is valid (api, agent, compiler)
     :param idempotent: The token should be idempotent, such tokens do not have an expire or issued at set so their
-                       value will not change.
+                       value will not change, but they cannot be individually revoked. By default a unique token is
+                       created that is tracked in the token registry and can be listed and revoked.
+    :param expire: The lifetime of the token in seconds. When not set, the expiry configured on the signing
+                   configuration applies, if any. Cannot be combined with an idempotent token, which never expires.
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.TOKEN, read_only=True, environment_param="tid")
+@typedmethod(
+    path="/environment_auth",
+    operation="GET",
+    arg_options=methods.ENV_OPTS,
+    client_types=[ClientType.api],
+    api_version=2,
+)
+def environment_token_list(tid: uuid.UUID) -> list[Token]:
+    """
+    List the registered, revocable tokens for an environment. Only non-idempotent tokens are tracked in
+    the registry; idempotent (reproducible) tokens are not listed. Expired and revoked tokens remain
+    listed for auditing until they are cleaned up, as configured by
+    :inmanta.config:option:`server.token-retention`.
+
+    :param tid: The id of the environment.
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.TOKEN, read_only=False, environment_param="tid")
+@typedmethod(
+    path="/environment_auth/<jti>",
+    operation="DELETE",
+    arg_options=methods.ENV_OPTS,
+    client_types=[ClientType.api],
+    api_version=2,
+)
+def environment_token_revoke(tid: uuid.UUID, jti: uuid.UUID) -> None:
+    """
+    Revoke a registered token by its jti so that it is rejected on subsequent requests. The signing key
+    is not affected, so other tokens remain valid.
+
+    :param tid: The id of the environment the token belongs to.
+    :param jti: The unique identifier (the jti claim) of the token to revoke.
     """
 
 
 # Method for listing/getting/setting/removing settings of an environment. This API is also used by agents to configure
 # environments.
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_SETTING_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/environment_settings",
     operation="GET",
@@ -308,7 +412,7 @@ def environment_create_token(tid: uuid.UUID, client_types: list[str], idempotent
     client_types=[ClientType.api, ClientType.agent, ClientType.compiler],
     api_version=2,
 )
-def environment_settings_list(tid: uuid.UUID) -> model.EnvironmentSettingsReponse:
+def environment_settings_list(tid: uuid.UUID) -> EnvironmentSettingsReponse:
     """
     List the settings in the current environment ordered by name alphabetically.
 
@@ -316,6 +420,7 @@ def environment_settings_list(tid: uuid.UUID) -> model.EnvironmentSettingsRepons
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_SETTING_WRITE, read_only=False, environment_param="tid")
 @typedmethod(
     path="/environment_settings/<id>",
     operation="POST",
@@ -325,7 +430,7 @@ def environment_settings_list(tid: uuid.UUID) -> model.EnvironmentSettingsRepons
     client_types=[ClientType.api, ClientType.agent, ClientType.compiler],
     api_version=2,
 )
-def environment_settings_set(tid: uuid.UUID, id: str, value: model.EnvSettingType) -> ReturnValue[None]:
+def environment_settings_set(tid: uuid.UUID, id: str, value: EnvSettingType) -> ReturnValue[None]:
     """
     Set a specific setting in an environment's configuration.
 
@@ -336,6 +441,7 @@ def environment_settings_set(tid: uuid.UUID, id: str, value: model.EnvSettingTyp
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_SETTING_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/environment_settings/<id>",
     operation="GET",
@@ -345,7 +451,7 @@ def environment_settings_set(tid: uuid.UUID, id: str, value: model.EnvSettingTyp
     client_types=[ClientType.api, ClientType.agent],
     api_version=2,
 )
-def environment_setting_get(tid: uuid.UUID, id: str) -> model.EnvironmentSettingsReponse:
+def environment_setting_get(tid: uuid.UUID, id: str) -> EnvironmentSettingsReponse:
     """
     Retrieve a specific setting from an environment's configuration.
 
@@ -355,6 +461,7 @@ def environment_setting_get(tid: uuid.UUID, id: str) -> model.EnvironmentSetting
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_SETTING_WRITE, read_only=False, environment_param="tid")
 @typedmethod(
     path="/environment_settings/<id>",
     operation="DELETE",
@@ -374,6 +481,29 @@ def environment_setting_delete(tid: uuid.UUID, id: str) -> ReturnValue[None]:
 
 
 @typedmethod(
+    path="/protected_environment_settings",
+    operation="POST",
+    arg_options=methods.ENV_OPTS,
+    api=True,
+    client_types=[ClientType.compiler],
+    api_version=2,
+)
+def protected_environment_settings_set_batch(
+    tid: uuid.UUID, settings: dict[str, EnvSettingType], protected_by: ProtectedBy
+) -> None:
+    """
+    Set the values for the given environment settings and mark them as protected.
+    If any other environment setting in that environment was protected for the same reason,
+    its protected status will be cancelled.
+
+    :param tid: The id of the environment from which to update the environment settings.
+    :param settings: The values for each environment setting that has to be updated.
+    :param protected_by: The reason why the environment settings must be protected.
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.DESIRED_STATE_WRITE, read_only=False, environment_param="tid")
+@typedmethod(
     path="/reserve_version", operation="POST", arg_options=methods.ENV_OPTS, client_types=[ClientType.compiler], api_version=2
 )
 def reserve_version(tid: uuid.UUID) -> int:
@@ -384,15 +514,29 @@ def reserve_version(tid: uuid.UUID) -> int:
     """
 
 
-@typedmethod(path="/docs", operation="GET", client_types=[ClientType.api], api_version=2)
-def get_api_docs(format: Optional[ApiDocsFormat] = ApiDocsFormat.swagger) -> ReturnValue[Union[OpenAPI, str]]:
+@auth(auth_label=const.CoreAuthorizationLabel.DOCS_READ, read_only=True)
+@typedmethod(
+    path="/docs",
+    operation="GET",
+    client_types=[ClientType.api],
+    api_version=2,
+    token_param="token",
+    include_response_in_docs_swagger=False,
+)
+def get_api_docs(
+    format: Optional[ApiDocsFormat] = ApiDocsFormat.swagger, token: str | None = None, swagger_description: str | None = None
+) -> ReturnValue[Union[OpenAPI, str]]:
     """
     Get the OpenAPI definition of the API
 
     :param format: Use 'openapi' to get the schema in json format, leave empty or use 'swagger' to get the Swagger-UI view
+    :param token: If provided, use this token to authorize the request instead of the value from the authorization header.
+    :param swagger_description: When using the 'swagger' format, the 'description' field of the returned swagger will be set
+    to the value of this parameter.
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.STATUS_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/scheduler_status",
     operation="GET",
@@ -400,12 +544,14 @@ def get_api_docs(format: Optional[ApiDocsFormat] = ApiDocsFormat.swagger) -> Ret
     client_types=[ClientType.api],
     api_version=2,
 )
-def get_scheduler_status(tid: uuid.UUID) -> model.SchedulerStatusReport:
+def get_scheduler_status(tid: uuid.UUID) -> SchedulerStatusReport:
     """
     Inspect the scheduler state from the given environment.
 
     :param tid: The id of the environment in which to inspect the scheduler.
-    :raise NotFound: No scheduler is running. For example because the environment is halted.
+    :raise NotFound: The environment does not exist.
+    :raise Conflict: No scheduler is running because the environment is halted.
+    :raise ServiceUnavailable: The scheduler for this environment could not be reached.
     """
 
 
@@ -418,7 +564,7 @@ def get_scheduler_status(tid: uuid.UUID) -> model.SchedulerStatusReport:
     client_types=[],
     api_version=2,
 )
-def trigger_get_status(tid: uuid.UUID) -> model.SchedulerStatusReport:
+def trigger_get_status(tid: uuid.UUID) -> SchedulerStatusReport:
     """
     Get a snapshot of the scheduler state
 
@@ -443,6 +589,23 @@ def notify_timer_update(tid: uuid.UUID) -> None:
 
 
 @typedmethod(
+    path="/executors/remove_venvs",
+    operation="DELETE",
+    server_agent=True,
+    timeout=5,
+    arg_options=methods.AGENT_ENV_OPTS,
+    client_types=[],
+    reply=False,
+    enforce_auth=False,
+)
+def remove_executor_venvs() -> None:
+    """
+    Remove all the Python virtual environments.
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.AGENT_PAUSE_RESUME, read_only=False, environment_param="tid")
+@typedmethod(
     path="/agent/<name>/<action>", operation="POST", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2
 )
 def agent_action(tid: uuid.UUID, name: str, action: AgentAction) -> None:
@@ -457,34 +620,45 @@ def agent_action(tid: uuid.UUID, name: str, action: AgentAction) -> None:
                     * pause: A paused agent cannot execute any deploy operations.
                     * unpause: A unpaused agent will be able to execute deploy operations.
                     * keep_paused_on_resume: The agent will still be paused when the environment is resumed
-                    * unpause_on_resume: The agent will be unpaused when the environment is resumed
+                    * unpause_on_resume: The agent will be unpaused when the environment is resumed.
 
     :raises Forbidden: The given environment has been halted and the action is pause/unpause,
                         or the environment is not halted and the action is related to the on_resume behavior
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_HALT_RESUME, read_only=False, environment_param="tid")
 @typedmethod(
     path="/agents/<action>", operation="POST", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2
 )
-def all_agents_action(tid: uuid.UUID, action: AgentAction) -> None:
+def all_agents_action(tid: uuid.UUID, action: AllAgentAction) -> None:
     """
     Execute an action on all agents in the given environment.
 
     :param tid: The environment of the agents.
     :param action: The type of action that should be executed on the agents.
-                    Pause and unpause can only be used when the environment is not halted,
-                    while the on_resume actions can only be used when the environment is halted.
-                    * pause: A paused agent cannot execute any deploy operations.
-                    * unpause: A unpaused agent will be able to execute deploy operations.
-                    * keep_paused_on_resume: The agents will still be paused when the environment is resumed
-                    * unpause_on_resume: The agents will be unpaused when the environment is resumed
+
+      Pause and unpause can only be used when the environment is not halted,
+      while the on_resume actions can only be used when the environment is halted.
+
+      * pause: A paused agent cannot execute any deploy operations.
+      * unpause: A unpaused agent will be able to execute deploy operations.
+      * keep_paused_on_resume: The agents will still be paused when the environment is resumed
+      * unpause_on_resume: The agents will be unpaused when the environment is resumed
+      * remove_all_agent_venvs: Remove all agent venvs in the given environment. During this
+         process the agent operations in that environment are temporarily
+         suspended. The removal of the agent venvs will happen asynchronously
+         with respect to this API call. It might take a long time until the
+         venvs are actually removed, because all executing agent operations
+         will be allowed to finish first. As such, a long deploy operation
+         might delay the removal of the venvs considerably.
 
     :raises Forbidden: The given environment has been halted and the action is pause/unpause,
                         or the environment is not halted and the action is related to the on_resume behavior
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.AGENT_READ, read_only=True, environment_param="tid")
 @typedmethod(path="/agents", operation="GET", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2)
 def get_agents(
     tid: uuid.UUID,
@@ -493,9 +667,9 @@ def get_agents(
     end: Optional[Union[datetime.datetime, bool, str]] = None,
     first_id: Optional[str] = None,
     last_id: Optional[str] = None,
-    filter: Optional[dict[str, list[str]]] = None,
+    filter: Optional[Mapping[str, Sequence[str]]] = None,
     sort: str = "name.asc",
-) -> list[model.Agent]:
+) -> list[Agent]:
     """
     Get all of the agents in the given environment
 
@@ -512,7 +686,7 @@ def get_agents(
     :param filter: Filter the list of returned agents.
         Filtering by 'name', 'process_name' and 'status' is supported.
     :param sort: Return the results sorted according to the parameter value.
-        Sorting by 'name', 'process_name', 'status', 'paused' and 'last_failover' is supported.
+        Sorting by 'name', 'process_name', 'status' and 'paused' is supported.
         The following orders are supported: 'asc', 'desc'
     :return: A list of all matching agents
     :raise NotFound: This exception is raised when the referenced environment is not found
@@ -520,10 +694,11 @@ def get_agents(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.AGENT_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/agents/process/<id>", operation="GET", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2
 )
-def get_agent_process_details(tid: uuid.UUID, id: uuid.UUID, report: bool = False) -> model.AgentProcess:
+def get_agent_process_details(tid: uuid.UUID, id: uuid.UUID, report: bool = False) -> AgentProcess:
     """
     Get the details of an agent process
 
@@ -535,6 +710,7 @@ def get_agent_process_details(tid: uuid.UUID, id: uuid.UUID, report: bool = Fals
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.STATUS_READ, read_only=True)
 @typedmethod(
     path="/db_status", api=False, server_agent=True, enforce_auth=False, operation="POST", client_types=[], api_version=2
 )
@@ -544,13 +720,14 @@ def get_db_status() -> DataBaseReport:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.COMPILE_REPORT_READ, read_only=True)
 @typedmethod(
     path="/compiledata/<id>",
     operation="GET",
     client_types=[ClientType.api],
     api_version=2,
 )
-def get_compile_data(id: uuid.UUID) -> Optional[model.CompileData]:
+def get_compile_data(id: uuid.UUID) -> Optional[CompileData]:
     """
     Get the compile data for the given compile request.
 
@@ -558,6 +735,7 @@ def get_compile_data(id: uuid.UUID) -> Optional[model.CompileData]:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.RESOURCE_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/resource_actions", operation="GET", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2
 )
@@ -572,8 +750,8 @@ def get_resource_actions(
     action_id: Optional[uuid.UUID] = None,
     first_timestamp: Optional[datetime.datetime] = None,
     last_timestamp: Optional[datetime.datetime] = None,
-    exclude_changes: Optional[list[Change]] = None,
-) -> ReturnValue[list[model.ResourceAction]]:
+    exclude_changes: Optional[Sequence[Change]] = None,
+) -> ReturnValue[list[ResourceAction]]:
     """
     Return resource actions matching the search criteria.
 
@@ -604,6 +782,7 @@ def get_resource_actions(
 
 
 # No pagination support is provided for this endpoint because there is no elegant way to page the output of this endpoint.
+@auth(auth_label=const.CoreAuthorizationLabel.RESOURCE_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/resource/<rvid>/events",
     operation="GET",
@@ -616,7 +795,7 @@ def get_resource_events(
     tid: uuid.UUID,
     rvid: inmanta.types.ResourceVersionIdStr,
     exclude_change: Optional[Change] = None,
-) -> dict[inmanta.types.ResourceIdStr, list[model.ResourceAction]]:
+) -> dict[inmanta.types.ResourceIdStr, list[ResourceAction]]:
     """
     Return relevant events for a resource, i.e. all deploy actions for each of its dependencies since this resources' last
     successful deploy or all deploy actions if this resources hasn't been deployed before. The resource actions are sorted in
@@ -659,6 +838,7 @@ def resource_did_dependency_change(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.RESOURCE_READ, read_only=True, environment_param="tid")
 @typedmethod(path="/resource", operation="GET", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2)
 def resource_list(
     tid: uuid.UUID,
@@ -667,10 +847,10 @@ def resource_list(
     last_id: Optional[inmanta.types.ResourceVersionIdStr] = None,
     start: Optional[str] = None,
     end: Optional[str] = None,
-    filter: Optional[dict[str, list[str]]] = None,
+    filter: Optional[Mapping[str, Sequence[str]]] = None,
     sort: str = "resource_type.desc",
     deploy_summary: bool = False,
-) -> list[model.LatestReleasedResource]:
+) -> list[LatestReleasedResource]:
     """
     :param tid: The id of the environment this resource belongs to
     :param limit: Limit the number of instances that are returned
@@ -696,8 +876,13 @@ def resource_list(
                 resource_type: filter by the type of the resource
                 resource_id_value: filter by the attribute values of the resource
                 status: filter by the current status of the resource.
-                For status filters it's also possible to invert the condition with '!', for example
-                `filter.status=!orphaned` will return all the resources that are not in 'orphaned' state
+                For status filters it's also possible to invert the condition with '!'.
+                The inverted status filter works as a separate filter from the normal status filter.
+                For example: `filter.status=!orphaned` will return all the resources that are not in 'orphaned' state.
+                If multiple values are provided to the inverted filter, resources are returned if they don't match
+                any of the filter values.
+                For example: `?filter.status=!deployed&filter.status=!available`
+                returns all instances except those whose status is deployed or available.
                 The values for the 'agent', 'resource_type' and 'value' filters are matched partially.
     :param sort: Return the results sorted according to the parameter value.
                 It should follow the pattern `<attribute_to_sort_by>.<order>`, for example `resource_type.desc`
@@ -714,10 +899,11 @@ def resource_list(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.RESOURCE_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/resource/<rid>", operation="GET", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2
 )
-def resource_details(tid: uuid.UUID, rid: inmanta.types.ResourceIdStr) -> model.ReleasedResourceDetails:
+def resource_details(tid: uuid.UUID, rid: inmanta.types.ResourceIdStr) -> ReleasedResourceDetails:
     """
     :param tid: The id of the environment from which the resource's details are being requested.
     :param rid: The unique identifier (ResourceIdStr) of the resource. This value specifies the particular resource
@@ -728,6 +914,7 @@ def resource_details(tid: uuid.UUID, rid: inmanta.types.ResourceIdStr) -> model.
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.RESOURCE_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/resource/<rid>/history", operation="GET", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2
 )
@@ -740,7 +927,7 @@ def resource_history(
     start: Optional[datetime.datetime] = None,
     end: Optional[datetime.datetime] = None,
     sort: str = "date.desc",
-) -> list[model.ResourceHistory]:
+) -> list[ResourceHistory]:
     """
     :param tid: The id of the environment this resource belongs to
     :param rid: The id of the resource
@@ -764,6 +951,7 @@ def resource_history(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.RESOURCE_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/resource/<rid>/logs", operation="GET", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2
 )
@@ -773,9 +961,9 @@ def resource_logs(
     limit: Optional[int] = None,
     start: Optional[datetime.datetime] = None,
     end: Optional[datetime.datetime] = None,
-    filter: Optional[dict[str, list[str]]] = None,
+    filter: Optional[Mapping[str, Sequence[str]]] = None,
     sort: str = "timestamp.desc",
-) -> list[model.ResourceLog]:
+) -> list[ResourceLog]:
     """
     Get the logs of a specific resource.
 
@@ -825,10 +1013,15 @@ def resource_logs(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.FACT_READ, read_only=True, environment_param="tid")
 @typedmethod(
-    path="/resource/<rid>/facts", operation="GET", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2
+    path="/resource/<rid>/facts",
+    operation="GET",
+    arg_options=methods.ENV_OPTS,
+    client_types=[ClientType.api, ClientType.agent],
+    api_version=2,
 )
-def get_facts(tid: uuid.UUID, rid: inmanta.types.ResourceIdStr) -> list[model.Fact]:
+def get_facts(tid: uuid.UUID, rid: inmanta.types.ResourceIdStr) -> list[Fact]:
     """
     Get the facts related to a specific resource. The results are sorted alphabetically by name.
     :param tid: The id of the environment
@@ -838,14 +1031,15 @@ def get_facts(tid: uuid.UUID, rid: inmanta.types.ResourceIdStr) -> list[model.Fa
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.FACT_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/resource/<rid>/facts/<id>",
     operation="GET",
     arg_options=methods.ENV_OPTS,
-    client_types=[ClientType.api],
+    client_types=[ClientType.api, ClientType.agent],
     api_version=2,
 )
-def get_fact(tid: uuid.UUID, rid: inmanta.types.ResourceIdStr, id: uuid.UUID) -> model.Fact:
+def get_fact(tid: uuid.UUID, rid: inmanta.types.ResourceIdStr, id: uuid.UUID) -> Fact:
     """
     Get one specific fact
     :param tid: The id of the environment
@@ -856,6 +1050,7 @@ def get_fact(tid: uuid.UUID, rid: inmanta.types.ResourceIdStr, id: uuid.UUID) ->
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.COMPILE_REPORT_READ, read_only=True, environment_param="tid")
 @typedmethod(path="/compilereport", operation="GET", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2)
 def get_compile_reports(
     tid: uuid.UUID,
@@ -864,11 +1059,14 @@ def get_compile_reports(
     last_id: Optional[uuid.UUID] = None,
     start: Optional[datetime.datetime] = None,
     end: Optional[datetime.datetime] = None,
-    filter: Optional[dict[str, list[str]]] = None,
+    filter: Optional[Mapping[str, Sequence[str]]] = None,
     sort: str = "requested.desc",
-) -> list[model.CompileReport]:
+) -> list[CompileReport]:
     """
     Get the compile reports from an environment.
+
+    The returned compile report objects may carry links to other objects, e.g. a service instance.
+    The full list of supported links can be found :ref:`here <api_self_referencing_links>`.
 
     :param tid: The id of the environment
     :param limit: Limit the number of instances that are returned
@@ -912,11 +1110,15 @@ def get_compile_reports(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.COMPILE_REPORT_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/compilereport/<id>", operation="GET", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2
 )
-def compile_details(tid: uuid.UUID, id: uuid.UUID) -> model.CompileDetails:
+def compile_details(tid: uuid.UUID, id: uuid.UUID) -> CompileDetails:
     """
+    The returned compile details object may carry links to other objects, e.g. a service instance.
+    The full list of supported links can be found :ref:`here <api_self_referencing_links>`.
+
     :param tid: The id of the environment in which the compilation process occurred.
     :param id: The id of the compile for which the details are being requested.
 
@@ -925,15 +1127,16 @@ def compile_details(tid: uuid.UUID, id: uuid.UUID) -> model.CompileDetails:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.DESIRED_STATE_READ, read_only=True, environment_param="tid")
 @typedmethod(path="/desiredstate", operation="GET", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2)
 def list_desired_state_versions(
     tid: uuid.UUID,
     limit: Optional[int] = None,
     start: Optional[int] = None,
     end: Optional[int] = None,
-    filter: Optional[dict[str, list[str]]] = None,
+    filter: Optional[Mapping[str, Sequence[str]]] = None,
     sort: str = "version.desc",
-) -> list[model.DesiredStateVersion]:
+) -> list[DesiredStateVersion]:
     """
     Get the desired state versions from an environment.
 
@@ -954,6 +1157,7 @@ def list_desired_state_versions(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.DESIRED_STATE_WRITE, read_only=False, environment_param="tid")
 @typedmethod(
     path="/desiredstate/<version>/promote",
     operation="POST",
@@ -961,9 +1165,7 @@ def list_desired_state_versions(
     client_types=[ClientType.api],
     api_version=2,
 )
-def promote_desired_state_version(
-    tid: uuid.UUID, version: int, trigger_method: Optional[model.PromoteTriggerMethod] = None
-) -> None:
+def promote_desired_state_version(tid: uuid.UUID, version: int, trigger_method: Optional[PromoteTriggerMethod] = None) -> None:
     """
     Promote a desired state version, making it the active version in the environment.
 
@@ -973,6 +1175,7 @@ def promote_desired_state_version(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.RESOURCE_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/desiredstate/<version>",
     operation="GET",
@@ -988,9 +1191,9 @@ def get_resources_in_version(
     last_id: Optional[inmanta.types.ResourceVersionIdStr] = None,
     start: Optional[str] = None,
     end: Optional[str] = None,
-    filter: Optional[dict[str, list[str]]] = None,
+    filter: Optional[Mapping[str, Sequence[str]]] = None,
     sort: str = "resource_type.desc",
-) -> list[model.VersionedResource]:
+) -> list[VersionedResource]:
     """
     Get the resources that belong to a specific version.
 
@@ -1019,6 +1222,7 @@ def get_resources_in_version(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.DESIRED_STATE_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/desiredstate/diff/<from_version>/<to_version>",
     operation="GET",
@@ -1030,7 +1234,7 @@ def get_diff_of_versions(
     tid: uuid.UUID,
     from_version: int,
     to_version: int,
-) -> list[model.ResourceDiff]:
+) -> list[ResourceDiff]:
     """
     Compare two versions of desired states, and provide the difference between them,
     with regard to their resources and the attributes of these resources.
@@ -1050,6 +1254,7 @@ def get_diff_of_versions(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.RESOURCE_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/desiredstate/<version>/resource/<rid>",
     operation="GET",
@@ -1057,9 +1262,7 @@ def get_diff_of_versions(
     client_types=[ClientType.api],
     api_version=2,
 )
-def versioned_resource_details(
-    tid: uuid.UUID, version: int, rid: inmanta.types.ResourceIdStr
-) -> model.VersionedResourceDetails:
+def versioned_resource_details(tid: uuid.UUID, version: int, rid: inmanta.types.ResourceIdStr) -> VersionedResourceDetails:
     """
     :param tid: The id of the environment
     :param version: The version number of the resource
@@ -1069,6 +1272,7 @@ def versioned_resource_details(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.PARAMETER_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/parameters",
     operation="GET",
@@ -1083,9 +1287,9 @@ def get_parameters(
     last_id: Optional[uuid.UUID] = None,
     start: Optional[Union[datetime.datetime, str]] = None,
     end: Optional[Union[datetime.datetime, str]] = None,
-    filter: Optional[dict[str, list[str]]] = None,
+    filter: Optional[Mapping[str, Sequence[str]]] = None,
     sort: str = "name.asc",
-) -> list[model.Parameter]:
+) -> list[Parameter]:
     """
     List the parameters in an environment
 
@@ -1114,6 +1318,7 @@ def get_parameters(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.PARAMETER_WRITE, read_only=False, environment_param="tid")
 @typedmethod(
     path="/parameters/<name>",
     operation="PUT",
@@ -1126,9 +1331,9 @@ def set_parameter(
     name: str,
     source: ParameterSource,
     value: str,
-    metadata: Optional[dict[str, str]] = None,
+    metadata: Optional[Mapping[str, str]] = None,
     recompile: bool = False,
-) -> ReturnValue[model.Parameter]:
+) -> ReturnValue[Parameter]:
     """
     Set a parameter on the server. If the parameter is an tracked unknown, it will trigger a recompile on the server.
     Otherwise, if the value is changed and recompile is true, a recompile is also triggered.
@@ -1142,6 +1347,7 @@ def set_parameter(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.FACT_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/facts",
     operation="GET",
@@ -1156,9 +1362,9 @@ def get_all_facts(
     last_id: Optional[uuid.UUID] = None,
     start: Optional[str] = None,
     end: Optional[str] = None,
-    filter: Optional[dict[str, list[str]]] = None,
+    filter: Optional[Mapping[str, Sequence[str]]] = None,
     sort: str = "name.asc",
-) -> list[model.Fact]:
+) -> list[Fact]:
     """
     List the facts in an environment.
 
@@ -1186,6 +1392,7 @@ def get_all_facts(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.FACT_WRITE, read_only=False, environment_param="tid")
 @typedmethod(
     path="/facts/<name>",
     operation="PUT",
@@ -1199,10 +1406,10 @@ def set_fact(
     source: ParameterSource,
     value: str,
     resource_id: str,
-    metadata: Optional[dict[str, str]] = None,
+    metadata: Optional[Mapping[str, str]] = None,
     recompile: bool = False,
     expires: Optional[bool] = True,
-) -> ReturnValue[model.Fact]:
+) -> ReturnValue[Fact]:
     """
     Set a fact on the server. If the fact is a tracked unknown, it will trigger a recompile on the server.
     Otherwise, if the value is changed and recompile is true, a recompile is also triggered.
@@ -1218,9 +1425,43 @@ def set_fact(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.DEPLOY, read_only=False, environment_param="tid")
+@typedmethod(
+    path="/deploy_filtered",
+    operation="POST",
+    arg_options=methods.ENV_OPTS,
+    client_types=[ClientType.api],
+    api_version=2,
+    # The filter body is an arbitrary JSON object, validated against the GraphQL filter input by ResourceFilterArg,
+    # so it can only be annotated as Mapping[str, object] -- which requires opting out of strict typing.
+    strict_typing=False,
+)
+def deploy_filtered(
+    tid: uuid.UUID,
+    filter: Optional[ResourceFilterArg] = None,
+    agent_trigger_method: const.AgentTriggerMethod = const.AgentTriggerMethod.push_full_deploy,
+) -> ReturnValue[list[ResourceIdStr]]:
+    """
+    Trigger a deploy or repair on the resources matching the filter, on the current desired state (the scheduler's
+    last processed version). The filter is the GraphQL `resources` query's `ResourceFilter` (minus `environment`, taken
+    from the tid), so it selects exactly the resources the `resources` view returns. Target one resource with a
+    specific enough filter (e.g. resourceType + agent + resourceIdValue).
+
+    :param tid: The id of the environment.
+    :param filter: The resource filter, a JSON object matching the GraphQL `ResourceFilter` (camelCase fields, enum
+        values as their GraphQL names). Omitted selects all resources; a malformed filter is rejected with a 400.
+    :param agent_trigger_method: Incremental deploy (only non-compliant matches) or full deploy/repair (all matches).
+    :return: The resource ids that matched and were scheduled for deploy.
+    :raise BadRequest: The filter sets `modelVersion` or `isOrphan: true` (a deploy acts on the current desired state).
+    :raise Conflict: The environment is halted.
+    :raise ServiceUnavailable: The scheduler for this environment could not be reached.
+    """
+
+
 # Dryrun related methods
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.DRYRUN_WRITE, read_only=False, environment_param="tid")
 @typedmethod(
     path="/dryrun/<version>", operation="POST", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2
 )
@@ -1235,10 +1476,11 @@ def dryrun_trigger(tid: uuid.UUID, version: int) -> uuid.UUID:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.DRYRUN_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/dryrun/<version>", operation="GET", arg_options=methods.ENV_OPTS, client_types=[ClientType.api], api_version=2
 )
-def list_dryruns(tid: uuid.UUID, version: int) -> list[model.DryRun]:
+def list_dryruns(tid: uuid.UUID, version: int) -> list[DryRun]:
     """
     Query a list of dry runs for a specific version
 
@@ -1249,6 +1491,7 @@ def list_dryruns(tid: uuid.UUID, version: int) -> list[model.DryRun]:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.DRYRUN_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/dryrun/<version>/<report_id>",
     operation="GET",
@@ -1256,7 +1499,7 @@ def list_dryruns(tid: uuid.UUID, version: int) -> list[model.DryRun]:
     client_types=[ClientType.api],
     api_version=2,
 )
-def get_dryrun_diff(tid: uuid.UUID, version: int, report_id: uuid.UUID) -> model.DryRunReport:
+def get_dryrun_diff(tid: uuid.UUID, version: int, report_id: uuid.UUID) -> DryRunReport:
     """
     Get the report of a dryrun, describing the changes a deployment would make,
     with the difference between the current and target states provided in a form similar to the desired state diff endpoint.
@@ -1269,6 +1512,41 @@ def get_dryrun_diff(tid: uuid.UUID, version: int, report_id: uuid.UUID) -> model
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.DRYRUN_WRITE, read_only=False, environment_param="tid")
+@typedmethod(
+    path="/dryrun_filtered",
+    operation="POST",
+    arg_options=methods.ENV_OPTS,
+    client_types=[ClientType.api],
+    api_version=2,
+    # The filter body is an arbitrary JSON object, validated against the GraphQL filter input by ResourceFilterArg,
+    # so it can only be annotated as Mapping[str, object] -- which requires opting out of strict typing.
+    strict_typing=False,
+)
+def dryrun_filtered(
+    tid: uuid.UUID,
+    filter: Optional[ResourceFilterArg] = None,
+    context: Optional[Mapping[str, object]] = None,
+) -> DryRunIdentity:
+    """
+    Trigger a dryrun on the resources matching the filter. The filter is the GraphQL `resources` query's `ResourceFilter`
+    (minus `environment`, taken from the tid), so it selects exactly the resources the `resources` view returns.
+    A dryrun runs on a single model version, so the matching resources must all belong to one.
+    Target one resource with a specific enough filter (e.g. resourceType + agent + resourceIdValue).
+
+    :param tid: The id of the environment.
+    :param filter: The resource filter, a JSON object matching the GraphQL `ResourceFilter` (camelCase fields, enum
+        values as their GraphQL names). Omitted selects all resources.
+    :param context: Free-form data the caller attaches to the dryrun, as a JSON object. It is stored with the dryrun
+        and returned as is. Put your data under a key of your own, so that other clients don't misread it.
+    :return: The id of the new dryrun and the model version it runs on.
+    :raise BadRequest: The filter is malformed, or the resources it matches belong to more than one model version.
+    :raise NotFound: No resource matches the filter.
+    :raise Conflict: The environment is halted, or the scheduler for this environment could not be started.
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.NOTIFICATION_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/notification",
     operation="GET",
@@ -1283,9 +1561,9 @@ def list_notifications(
     last_id: Optional[uuid.UUID] = None,
     start: Optional[datetime.datetime] = None,
     end: Optional[datetime.datetime] = None,
-    filter: Optional[dict[str, list[str]]] = None,
+    filter: Optional[Mapping[str, Sequence[str]]] = None,
     sort: str = "created.desc",
-) -> list[model.Notification]:
+) -> list[Notification]:
     """
     List the notifications in an environment.
 
@@ -1318,6 +1596,7 @@ def list_notifications(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.NOTIFICATION_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/notification/<notification_id>",
     operation="GET",
@@ -1328,7 +1607,7 @@ def list_notifications(
 def get_notification(
     tid: uuid.UUID,
     notification_id: uuid.UUID,
-) -> model.Notification:
+) -> Notification:
     """
     Get a single notification
 
@@ -1339,6 +1618,7 @@ def get_notification(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.NOTIFICATION_WRITE, read_only=False, environment_param="tid")
 @typedmethod(
     path="/notification/<notification_id>",
     operation="PATCH",
@@ -1351,7 +1631,7 @@ def update_notification(
     notification_id: uuid.UUID,
     read: Optional[bool] = None,
     cleared: Optional[bool] = None,
-) -> model.Notification:
+) -> Notification:
     """
     Update a notification by setting its flags
 
@@ -1364,24 +1644,7 @@ def update_notification(
     """
 
 
-@typedmethod(
-    path="/code/<version>",
-    operation="GET",
-    agent_server=True,
-    arg_options=methods.ENV_OPTS,
-    client_types=[ClientType.agent],
-    api_version=2,
-)
-def get_source_code(tid: uuid.UUID, version: int, resource_type: str) -> list[model.Source]:
-    """
-    Get the code for the given version and the given resource
-    :param tid: The id of the environment
-    :param version: The id of the model version
-    :param resource_type: The type name of the resource
-    :raises NotFound: Raised when the version or type is not found
-    """
-
-
+@auth(auth_label=const.CoreAuthorizationLabel.PIP_CONFIG_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/pip/config/<version>",
     operation="GET",
@@ -1391,7 +1654,7 @@ def get_source_code(tid: uuid.UUID, version: int, resource_type: str) -> list[mo
     client_types=[ClientType.agent, ClientType.api],
     api_version=2,
 )
-def get_pip_config(tid: uuid.UUID, version: int) -> Optional[model.PipConfig]:
+def get_pip_config(tid: uuid.UUID, version: int) -> Optional[PipConfig]:
     """
     Get the pip config for the given version
 
@@ -1401,6 +1664,7 @@ def get_pip_config(tid: uuid.UUID, version: int) -> Optional[model.PipConfig]:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.METRICS_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/metrics",
     operation="GET",
@@ -1410,12 +1674,13 @@ def get_pip_config(tid: uuid.UUID, version: int) -> Optional[model.PipConfig]:
 )
 def get_environment_metrics(
     tid: uuid.UUID,
-    metrics: list[str],
+    metrics: Sequence[str],
     start_interval: datetime.datetime,
     end_interval: datetime.datetime,
     nb_datapoints: int,
     round_timestamps: bool = False,
-) -> model.EnvironmentMetricsResult:
+    trim_end_interval_to_current_time: bool = False,
+) -> EnvironmentMetricsResult:
     """
     Obtain metrics about the given environment for the given time interval.
 
@@ -1425,12 +1690,20 @@ def get_environment_metrics(
     :param end_interval: The end of the time window for which the metrics should be returned.
     :param nb_datapoints: The amount of datapoint that will be returned within the given time interval for each metric.
     :param round_timestamps: If this parameter is set to True, the timestamps in the reply will be rounded to a full hour.
-        All time windows in the reply will have an equal size. To achieve this the start_interval, end_interval and
-        nb_datapoint in the reply may differ from the ones requested.
+        All time windows in the reply will have an equal size, unless trim_end_interval_to_current_time shortens the last
+        one. To achieve this the start_interval, end_interval and nb_datapoint in the reply may differ from the ones
+        requested.
 
-            * The start_interval may be smaller than requested
-            * The end_interval may be larger than requested
+            * The start_interval may be rounded down
+            * The end_interval may be rounded up
             * The nb_datapoints may be larger than requested
+
+    :param trim_end_interval_to_current_time: Can only be set to True together with round_timestamps. If set to True:
+
+            * An end_interval in the future is replaced by the current time before rounding.
+            * If the rounded end_interval is in the future, the last timestamp is set to the current time. The last
+              time window is then shorter than the others, and its orchestrator.compile_rate is divided by its actual
+              length (at least 60 seconds).
 
     :raises BadRequest: start_interval >= end_interval
     :raises BadRequest: nb_datapoints < 0
@@ -1439,11 +1712,13 @@ def get_environment_metrics(
                         separated from each other.
     :raises BadRequest: The round_timestamps parameter is set to True and the amount of hours between
                         start_interval and end_interval is less than the requested number of datapoints.
+    :raises BadRequest: The trim_end_interval_to_current_time parameter is set to True and the round_timestamps
+                        parameter is not.
     """
 
 
 @typedmethod(path="/login", operation="POST", client_types=[ClientType.api], enforce_auth=False, api_version=2)
-def login(username: str, password: str) -> ReturnValue[model.LoginReturn]:
+def login(username: str, password: SecretStr) -> ReturnValue[LoginReturn]:
     """Login a user.
 
      When the login succeeds an authentication header is returned with the Bearer token set.
@@ -1454,21 +1729,41 @@ def login(username: str, password: str) -> ReturnValue[model.LoginReturn]:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.USER_READ, read_only=True)
+@typedmethod(path="/login/renew", operation="POST", client_types=[ClientType.api], api_version=2)
+def login_renew() -> ReturnValue[LoginReturn]:
+    """Renew the current login session.
+
+    The caller authenticates with their current, still-valid session token; no password is required. A fresh
+    token is returned (with a new expiry) carrying the user's current roles and admin status. This lets an
+    interactive client, such as the web console, keep an active session alive instead of forcing the user to
+    log in again when the session expires. The user is taken from the token, so a caller can only ever renew
+    their own session.
+
+    :raises BadRequest: Raised when the token is not a login session (for example an API token), or if server
+                        authentication is not enabled
+    :raises UnauthorizedException: Raised when the user no longer exists
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.ROLE_ASSIGNMENT_READ, read_only=True)
 @typedmethod(path="/user", operation="GET", client_types=[ClientType.api], api_version=2)
-def list_users() -> list[model.User]:
+def list_users() -> list[UserWithRoles]:
     """List all users
 
     :return: A list of all users"""
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.USER_READ, read_only=True)
 @typedmethod(path="/current_user", operation="GET", client_types=[ClientType.api], api_version=2)
-def get_current_user() -> model.CurrentUser:
+def get_current_user() -> CurrentUser:
     """Get the current logged in user (based on the provided JWT) and server auth settings
 
     :raises NotFound: Raised when server authentication is not enabled
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.USER_WRITE, read_only=False)
 @typedmethod(path="/user/<username>", operation="DELETE", client_types=[ClientType.api], api_version=2)
 def delete_user(username: str) -> None:
     """Delete a user from the system with given username.
@@ -1479,24 +1774,110 @@ def delete_user(username: str) -> None:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.USER_WRITE, read_only=False)
 @typedmethod(path="/user", operation="POST", client_types=[ClientType.api], api_version=2)
-def add_user(username: str, password: str) -> model.User:
+def add_user(username: str, password: SecretStr) -> User:
     """Add a new user to the system
 
     :param username: The username of the new user. The username cannot be an empty string.
-    :param password: The password of this new user. The password should be at least 8 characters long.
+    :param password: The password of this new user. It should be between 12 and 128 characters long.
     :raises Conflict: Raised when there is already a user with this user_name
     :raises BadRequest: Raised when server authentication is not enabled
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.USER_CHANGE_PASSWORD, read_only=False)
 @typedmethod(path="/user/<username>/password", operation="PATCH", client_types=[ClientType.api], api_version=2)
-def set_password(username: str, password: str) -> None:
+def set_password(username: str, password: SecretStr, current_password: Optional[SecretStr] = None) -> None:
     """Change the password of a user
 
     :param username: The username of the user
-    :param password: The password of this new user. The password should be at least 8 characters long.
+    :param password: The new password. It should be between 12 and 128 characters long.
+    :param current_password: The user's current password. Required when a user changes their own password
+                             (so a hijacked session cannot take over the account); ignored when an
+                             administrator changes another user's password.
     :raises NotFound: Raised when the user does not exist
+    :raises BadRequest: Raised when server authentication is not enabled, or when a user changes their own
+                        password without providing the current one.
+    :raises UnauthorizedException: Raised when the provided current password is incorrect.
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.ROLE_IS_ADMIN, read_only=False)
+@typedmethod(path="/is_admin", operation="PATCH", client_types=[ClientType.api], api_version=2)
+def set_is_admin(username: str, is_admin: bool) -> None:
+    """
+    Set whether the given user is an admin or not.
+
+    :param username: The username of the user for which the admin status has to be updated.
+    :param is_admin: True iff the given user should be an admin user.
+    :raises BadRequest: Raised when server authentication is not enabled
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.ROLE_READ, read_only=True)
+@typedmethod(path="/role", operation="GET", client_types=[ClientType.api], api_version=2)
+def list_roles() -> list[str]:
+    """
+    Returns the names of the roles that exist.
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.ROLE_WRITE, read_only=False)
+@typedmethod(path="/role", operation="POST", client_types=[ClientType.api], api_version=2)
+def create_role(name: str) -> None:
+    """
+    Create a new role.
+
+    :param name: The name of the role to create.
+    :raises BadRequest: Raised when server authentication is not enabled
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.ROLE_WRITE, read_only=False)
+@typedmethod(path="/role", operation="DELETE", client_types=[ClientType.api], api_version=2)
+def delete_role(name: str) -> None:
+    """
+    Delete a role.
+
+    :param name: The name of the role to delete.
+    :raises BadRequest: Raised when server authentication is not enabled
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.ROLE_ASSIGNMENT_READ, read_only=True)
+@typedmethod(path="/role_assignment/<username>", operation="GET", client_types=[ClientType.api], api_version=2)
+def list_roles_for_user(username: str) -> RoleAssignmentsPerEnvironment:
+    """
+    Returns the roles assigned to the given user.
+
+    :param username: The name of the user for which the roles are returned.
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.ROLE_ASSIGNMENT_WRITE, read_only=False)
+@typedmethod(path="/role_assignment/<username>", operation="POST", client_types=[ClientType.api], api_version=2)
+def assign_role(username: str, environment: uuid.UUID, role: str) -> None:
+    """
+    Assign a role to a certain user.
+
+    :param username: The name of the user the role will be assigned to.
+    :param environment: The environment scope of the role.
+    :param role: The name of the role that should be assigned to the user.
+    :raises BadRequest: Raised when server authentication is not enabled
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.ROLE_ASSIGNMENT_WRITE, read_only=False)
+@typedmethod(path="/role_assignment/<username>", operation="DELETE", client_types=[ClientType.api], api_version=2)
+def unassign_role(username: str, environment: uuid.UUID, role: str) -> None:
+    """
+    Remove a role from a certain user.
+
+    :param username: The name of the user from which to unassign the role.
+    :param environment: The environment scope of the role.
+    :param role: The name of the role that should be unassigned from the user.
+    :raise BadRequest: If the user with the given username doesn't have the given role assigned.
     :raises BadRequest: Raised when server authentication is not enabled
     """
 
@@ -1535,22 +1916,23 @@ def discovered_resource_create(
     client_types=[ClientType.agent],
     api_version=2,
 )
-def discovered_resource_create_batch(tid: uuid.UUID, discovered_resources: list[LinkedDiscoveredResource]) -> None:
+def discovered_resource_create_batch(tid: uuid.UUID, discovered_resources: Sequence[DiscoveredResourceInput]) -> None:
     """
-    create multiple discovered resource in the DB
+    create multiple discovered resources.
     :param tid: The id of the environment this resource belongs to
     :param discovered_resources: List of discovered_resources containing the discovered_resource_id and values for each resource
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.DISCOVERED_RESOURCES_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/discovered/<discovered_resource_id>",
     operation="GET",
     arg_options=methods.ENV_OPTS,
-    client_types=[ClientType.api],
+    client_types=[ClientType.api, ClientType.agent],
     api_version=2,
 )
-def discovered_resources_get(tid: uuid.UUID, discovered_resource_id: ResourceIdStr) -> model.DiscoveredResource:
+def discovered_resources_get(tid: uuid.UUID, discovered_resource_id: ResourceIdStr) -> DiscoveredResourceOutput:
     """
     Get a single discovered resource.
 
@@ -1559,11 +1941,12 @@ def discovered_resources_get(tid: uuid.UUID, discovered_resource_id: ResourceIdS
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.DISCOVERED_RESOURCES_READ, read_only=True, environment_param="tid")
 @typedmethod(
     path="/discovered",
     operation="GET",
     arg_options=methods.ENV_OPTS,
-    client_types=[ClientType.api],
+    client_types=[ClientType.api, ClientType.agent],
     api_version=2,
 )
 def discovered_resources_get_batch(
@@ -1572,8 +1955,8 @@ def discovered_resources_get_batch(
     start: Optional[str] = None,
     end: Optional[str] = None,
     sort: str = "discovered_resource_id.asc",
-    filter: Optional[dict[str, list[str]]] = None,
-) -> list[model.DiscoveredResource]:
+    filter: Optional[Mapping[str, Sequence[str]]] = None,
+) -> list[DiscoveredResourceOutput]:
     """
     Get a list of discovered resources.
 
@@ -1589,7 +1972,8 @@ def discovered_resources_get_batch(
     :param end: The upper limit for the order by column (exclusive).
                 Only one of 'start' and 'end' should be specified at the same time.
     :param sort: Return the results sorted according to the parameter value.
-            The following sorting attributes are supported: 'discovered_resource_id'.
+            The following sorting attributes are supported: 'discovered_resource_id', 'resource_type', 'agent',
+            'resource_id_value'.
             The following orders are supported: 'asc', 'desc'
     :param filter: Filter the list of returned resources.
         Default behavior: return all discovered resources.
@@ -1599,8 +1983,147 @@ def discovered_resources_get_batch(
               resources that are present in any released configuration model of environment tid.
             - filter.managed=false: only return discovered resources that the orchestrator is unaware of i.e. resources
               that are not part of any released configuration model of environment tid.
+            - filter.resource_type: filter by resource type.
+            - filter.agent: filter by agent.
+            - filter.resource_id_value: filter by resource id value.
 
     :return: A list of all matching released resources
     :raise NotFound: This exception is raised when the referenced environment is not found
     :raise BadRequest: When the parameters used for filtering, sorting or paging are not valid
     """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.DISCOVERED_RESOURCES_DELETE, read_only=False, environment_param="tid")
+@typedmethod(
+    path="/discovered/<discovered_resource_id>",
+    operation="DELETE",
+    arg_options=methods.ENV_OPTS,
+    client_types=[ClientType.api, ClientType.agent],
+    api_version=2,
+)
+def discovered_resource_delete(
+    tid: uuid.UUID,
+    discovered_resource_id: str,
+) -> None:
+    """
+    Delete a discovered resource.
+
+    :param tid: The id of the environment this resource belongs to
+    :param discovered_resource_id: The id of the discovered_resource
+
+    :raise NotFound: When the referenced discovered resource is not found on the environment
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.DISCOVERED_RESOURCES_DELETE, read_only=False, environment_param="tid")
+@typedmethod(
+    path="/discovered/",
+    operation="DELETE",
+    arg_options=methods.ENV_OPTS,
+    client_types=[ClientType.api, ClientType.agent],
+    api_version=2,
+)
+def discovered_resource_delete_batch(tid: uuid.UUID, discovered_resource_ids: Sequence[str]) -> None:
+    """
+    Delete multiple discovered resources.
+    If one or more discovered resources are not found on the environment,
+    they will be ignored and the other discovered resources will be deleted.
+    A 200 will be returned even if any/all provided discovered resources are ignored.
+
+    :param tid: The id of the environment this resource belongs to
+    :param discovered_resource_ids: List of discovered resource ids to delete
+    """
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.GRAPHQL_READ, read_only=True)
+@typedmethod(
+    path="/graphql",
+    operation="POST",
+    client_types=[ClientType.api],
+    api_version=2,
+    strict_typing=False,
+)
+def graphql(
+    query: str, variables: dict[str, Any] | None = None, operationName: str | None = None
+) -> ReturnValue[GraphQLResult]:
+    # We break the convention and use camelCase here because this nomenclature is the standard in GraphQL
+    # and it is what the FE team needs for their test suite.
+    """
+    GraphQL endpoint for Inmanta.
+    Supports paging, filtering and sorting on certain attributes.
+
+    To check which queries are enabled, use the 'GET /api/v2/graphql/schema' endpoint.
+
+    :param query: The GraphQL query to perform
+    :param variables: The GraphQL variables to apply to the query
+    :param operationName: The name of the operation to perform.
+    """
+    pass
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.GRAPHQL_READ, read_only=True)
+@typedmethod(
+    path="/graphql/schema",
+    operation="GET",
+    client_types=[ClientType.api],
+    api_version=2,
+    strict_typing=False,
+)
+def graphql_schema() -> dict[str, Any]:
+    """
+    Endpoint to retrieve schema details for the GraphQL endpoint.
+    To actually execute a query, use 'POST /api/v2/graphql'
+    """
+    pass
+
+
+@typedmethod(path="/health", operation="GET", client_types=[ClientType.api], enforce_auth=False, api_version=2)
+def health() -> ReturnValue[None]:
+    """
+    Returns a 200 response code if the server is healthy
+    or a 500 if the server is not healthy.
+
+    In contrast to the 'GET /api/v1/serverstatus' endpoint, this endpoint does not require authentication.
+    """
+    pass
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.REPORT_READ, read_only=True, environment_param="tid")
+@typedmethod(
+    path="/compliance_report",
+    operation="POST",
+    arg_options=methods.ENV_OPTS,
+    client_types=[ClientType.api],
+    api_version=2,
+)
+def get_compliance_report(tid: uuid.UUID, resource_ids: Sequence[ResourceIdStr]) -> dict[ResourceIdStr, ResourceComplianceDiff]:
+    """
+    Get the compliance report for the following resource_ids
+
+    :param tid: The id of the environment these resources belong to.
+    :param resource_ids: A list of resource ids to retrieve the compliance status for.
+
+    :return: A dict of ResourceComplianceDiff objects representing the current state of each requested resource.
+    :raises NotFound: When one or more resource_ids do not exist in the latest scheduled version for the environment.
+    :raises Forbidden: When the compliance_reporting feature is not enabled on the server.
+    """
+    pass
+
+
+@auth(auth_label=const.CoreAuthorizationLabel.FEATURE_READ, read_only=True)
+@typedmethod(
+    path="/feature/bool",
+    operation="GET",
+    client_types=[ClientType.agent],
+    agent_server=True,
+    api_version=2,
+    allow_env_scoped_tokens=True,
+)
+def is_bool_feature_enabled(slice_name: str, feature_name: str) -> bool:
+    """
+    Return True iff the given boolean feature is enabled.
+
+    :param slice_name: The name of the slice the feature belongs to.
+    :param feature_name: The name of the feature.
+    """
+    pass

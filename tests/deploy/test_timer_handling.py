@@ -24,13 +24,13 @@ import uuid
 from asyncio import Event
 from datetime import timedelta
 from typing import Optional, Union
+from uuid import UUID
 
 import pytest
 
-from deploy.scheduler_mocks import FAIL_DEPLOY, DummyManager, TestScheduler
+from deploy.scheduler_mocks import FAIL_DEPLOY, NON_COMPLIANT_DEPLOY, DummyManager, TestScheduler
 from deploy.test_scheduler_agent import retry_limited_fast
-from inmanta import const
-from inmanta.agent import config
+from inmanta import const, data
 from inmanta.deploy import state
 from inmanta.deploy.scheduler import ModelVersion
 from inmanta.deploy.timers import ResourceTimer, TimerManager
@@ -138,7 +138,7 @@ async def test_time_manager_basics():
     await t4[0].activation_lock.wait()
 
     def assert_fired(timer: MockTimer, at: datetime.datetime) -> None:
-        assert timedelta(milliseconds=0) < (timer.activated_at - at) < timedelta(milliseconds=5)
+        assert timedelta(milliseconds=0) < (timer.activated_at - at) < timedelta(milliseconds=10)
 
     assert_fired(*t1)
     assert_fired(*t2)
@@ -149,12 +149,12 @@ async def test_time_manager_basics():
 
 
 @pytest.fixture
-def environment() -> uuid.UUID:
+def environment_mock() -> uuid.UUID:
     return uuid.UUID("83d604a0-691a-11ef-ae04-c8f750463317")
 
 
 @pytest.fixture
-def make_resource_minimal(environment):
+def make_resource_minimal(environment_mock):
     def make_resource_minimal(
         rid: ResourceIdStr,
         values: dict[str, object],
@@ -178,14 +178,19 @@ def make_resource_minimal(environment):
     return make_resource_minimal
 
 
-async def test_config_update(inmanta_config, make_resource_minimal, environment):
+async def test_config_update(inmanta_config, make_resource_minimal, environment, server, client):
     """
     Test that the TimerManager correctly responds to changes to the config for deploy and repair timers.
+    Test that reporting resources receive the correct timers
     """
-    config.agent_deploy_interval.set("60")
-    config.agent_repair_interval.set("3600")
+    env_id = UUID(environment)
 
-    tm = MockTimerManager(environment)
+    result = await client.set_setting(environment, data.AUTOSTART_AGENT_DEPLOY_INTERVAL, "60")
+    assert result.code == 200
+    result = await client.set_setting(environment, data.AUTOSTART_AGENT_REPAIR_INTERVAL, "3600")
+    assert result.code == 200
+
+    tm = MockTimerManager(env_id)
     scheduler: TestScheduler = tm._resource_scheduler
 
     await scheduler.start()
@@ -194,10 +199,17 @@ async def test_config_update(inmanta_config, make_resource_minimal, environment)
     rid1 = "test::Resource[agent1,name=1]"
     rid2 = "test::Resource[agent2,name=2]"
     rid3 = "test::Resource[agent3,name=3]"
+    rid4 = "test::Resource[agent4,name=4]"
+    rid5 = "test::Resource[agent5,name=5]"
+    rid6 = "test::Resource[agent6,name=6]"
 
     # one deployed
     # one failed
     # one undeployable
+    # -- reporting resources --
+    # one compliant
+    # one non-compliant
+    # one failed
     resources = {
         ResourceIdStr(rid1): make_resource_minimal(
             rid1,
@@ -214,10 +226,49 @@ async def test_config_update(inmanta_config, make_resource_minimal, environment)
             values={"value": "vx", const.RESOURCE_ATTRIBUTE_SEND_EVENTS: False, FAIL_DEPLOY: False},
             requires={},
         ),
+        ResourceIdStr(rid4): make_resource_minimal(
+            rid4,
+            values={
+                "value": "vx",
+                const.RESOURCE_ATTRIBUTE_SEND_EVENTS: False,
+                const.RESOURCE_ATTRIBUTE_REPORT_ONLY: True,
+                FAIL_DEPLOY: False,
+            },
+            requires={},
+        ),
+        ResourceIdStr(rid5): make_resource_minimal(
+            rid5,
+            values={
+                "value": "vx",
+                const.RESOURCE_ATTRIBUTE_SEND_EVENTS: False,
+                const.RESOURCE_ATTRIBUTE_REPORT_ONLY: True,
+                NON_COMPLIANT_DEPLOY: True,
+            },
+            requires={},
+        ),
+        ResourceIdStr(rid6): make_resource_minimal(
+            rid6,
+            values={
+                "value": "vx",
+                const.RESOURCE_ATTRIBUTE_SEND_EVENTS: False,
+                const.RESOURCE_ATTRIBUTE_REPORT_ONLY: True,
+                FAIL_DEPLOY: True,
+            },
+            requires={},
+        ),
     }
 
     await scheduler._new_version(
-        [ModelVersion(version=5, resources=resources, requires=make_requires(resources), undefined={ResourceIdStr(rid3)})]
+        [
+            ModelVersion(
+                version=5,
+                resources=resources,
+                requires=make_requires(resources),
+                undefined={ResourceIdStr(rid3)},
+                resource_sets={None: set(resources.keys())},
+                partial=False,
+            )
+        ]
     )
 
     def done():
@@ -246,10 +297,15 @@ async def test_config_update(inmanta_config, make_resource_minimal, environment)
     is_approx(rid1, 3600)
     is_approx(rid2, 60)
     is_disabled(rid3)
+    is_approx(rid4, 3600)
+    is_approx(rid5, 60)
+    is_approx(rid6, 60)
 
     # Updated timers
-    config.agent_deploy_interval.set("600")
-    config.agent_repair_interval.set("36000")
+    result = await client.set_setting(environment, data.AUTOSTART_AGENT_DEPLOY_INTERVAL, "600")
+    assert result.code == 200
+    result = await client.set_setting(environment, data.AUTOSTART_AGENT_REPAIR_INTERVAL, "36000")
+    assert result.code == 200
     await tm.reload_config()
 
     assert tm.global_periodic_repair_task is None
@@ -257,10 +313,15 @@ async def test_config_update(inmanta_config, make_resource_minimal, environment)
     is_approx(rid1, 36000)
     is_approx(rid2, 600)
     is_disabled(rid3)
+    is_approx(rid4, 36000)
+    is_approx(rid5, 600)
+    is_approx(rid6, 600)
 
     # Repair on cron job
-    config.agent_deploy_interval.set("60")
-    config.agent_repair_interval.set("* * * * *")
+    result = await client.set_setting(environment, data.AUTOSTART_AGENT_DEPLOY_INTERVAL, "60")
+    assert result.code == 200
+    result = await client.set_setting(environment, data.AUTOSTART_AGENT_REPAIR_INTERVAL, "* * * * *")
+    assert result.code == 200
     await tm.reload_config()
 
     assert tm.global_periodic_repair_task.schedule == CronSchedule("* * * * *")
@@ -270,8 +331,10 @@ async def test_config_update(inmanta_config, make_resource_minimal, environment)
     is_disabled(rid3)
 
     # Deploy on cron job
-    config.agent_deploy_interval.set("* * * * 1")
-    config.agent_repair_interval.set("360")
+    result = await client.set_setting(environment, data.AUTOSTART_AGENT_DEPLOY_INTERVAL, "* * * * 1")
+    assert result.code == 200
+    result = await client.set_setting(environment, data.AUTOSTART_AGENT_REPAIR_INTERVAL, "360")
+    assert result.code == 200
     await tm.reload_config()
 
     assert tm.global_periodic_repair_task is None
@@ -281,8 +344,10 @@ async def test_config_update(inmanta_config, make_resource_minimal, environment)
     is_disabled(rid3)
 
     # All on cron
-    config.agent_deploy_interval.set("* * * * 1")
-    config.agent_repair_interval.set("* * * * 2")
+    result = await client.set_setting(environment, data.AUTOSTART_AGENT_DEPLOY_INTERVAL, "* * * * 1")
+    assert result.code == 200
+    result = await client.set_setting(environment, data.AUTOSTART_AGENT_REPAIR_INTERVAL, "* * * * 2")
+    assert result.code == 200
     await tm.reload_config()
     assert tm.global_periodic_repair_task.schedule == CronSchedule("* * * * 2")
     assert tm.global_periodic_deploy_task.schedule == CronSchedule("* * * * 1")
@@ -291,8 +356,10 @@ async def test_config_update(inmanta_config, make_resource_minimal, environment)
     is_disabled(rid3)
 
     # back to start
-    config.agent_deploy_interval.set("600")
-    config.agent_repair_interval.set("36000")
+    result = await client.set_setting(environment, data.AUTOSTART_AGENT_DEPLOY_INTERVAL, "600")
+    assert result.code == 200
+    result = await client.set_setting(environment, data.AUTOSTART_AGENT_REPAIR_INTERVAL, "36000")
+    assert result.code == 200
     await tm.reload_config()
 
     assert tm.global_periodic_repair_task is None

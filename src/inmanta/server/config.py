@@ -16,11 +16,24 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import enum
 import logging
 import warnings
 from typing import Optional
 
-from inmanta.config import Config, Option, is_bool, is_float, is_int, is_list, is_map, is_str, is_str_opt, is_time
+from inmanta.config import (
+    Config,
+    Option,
+    is_bool,
+    is_float,
+    is_int,
+    is_list,
+    is_lower_bounded_int,
+    is_map,
+    is_str,
+    is_str_opt,
+    is_time,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -45,25 +58,54 @@ db_name = Option("database", "name", "inmanta", "The name of the database on the
 db_username = Option("database", "username", "postgres", "The username to access the database in the PostgreSQL server", is_str)
 db_password = Option("database", "password", None, "The password that belong to the database user", is_str)
 
+db_singleton_lock = Option(
+    "database",
+    "singleton_lock",
+    True,
+    "Guard against more than one Inmanta server being active on the same database at the same time. "
+    "When enabled (the default), the server acquires a PostgreSQL advisory lock on startup and holds it "
+    "for its entire lifetime. A second server pointed at the same database will wait for the lock (see "
+    ":inmanta.config:option:`database.singleton-lock-wait-time`) and refuse to start if it cannot get it. "
+    "Running two servers against one database corrupts it, so only disable this if you are certain no "
+    "other server is running. The lock uses one dedicated database connection, separate from and in "
+    "addition to the server's connection pool (see "
+    ":inmanta.config:option:`server.db-connection-pool-max-size`), so size the database's max_connections "
+    "accordingly. The lock requires a session-mode connection to the primary: it does not work through a "
+    "transaction-pooling proxy such as pgbouncer in transaction mode.",
+    is_bool,
+)
+
+db_singleton_lock_wait_time = Option(
+    "database",
+    "singleton_lock_wait_time",
+    30,
+    "How long, in seconds, the server waits for the singleton lock (see "
+    ":inmanta.config:option:`database.singleton-lock`) to be acquired before it gives "
+    "up and refuses to start. This absorbs restarts where the previous server has not fully released the "
+    "lock yet. If set to 0, the server tries only once. If set to a negative value, the server waits "
+    "forever.",
+    is_time,
+)
+
 db_connection_pool_min_size = Option(
     "database",
     "connection_pool_min_size",
     10,
-    "[DEPRECATED, USE :inmanta.config:option:`server.db_connection_pool_min_size` INSTEAD] Number of connections the database connection pool will be initialized with",
+    "[DEPRECATED, USE :inmanta.config:option:`server.db-connection-pool-min-size` INSTEAD] Number of connections the database connection pool will be initialized with",
     is_int,
 )
 db_connection_pool_max_size = Option(
     "database",
     "connection_pool_max_size",
     70,
-    "[DEPRECATED, USE :inmanta.config:option:`server.db_connection_pool_max_size` INSTEAD] Max number of connections in the database connection pool",
+    "[DEPRECATED, USE :inmanta.config:option:`server.db-connection-pool-max-size` INSTEAD] Max number of connections in the database connection pool",
     is_int,
 )
 db_connection_timeout = Option(
     "database",
     "connection_timeout",
     60.0,
-    "[DEPRECATED, USE :inmanta.config:option:`server.db_connection_timeout` INSTEAD] Connection timeout in seconds when the server communicates with the database",
+    "[DEPRECATED, USE :inmanta.config:option:`server.db-connection-timeout` INSTEAD] Connection timeout in seconds when the server communicates with the database",
     is_float,
 )
 
@@ -136,6 +178,14 @@ server_bind_port = Option(
     is_int,
 )
 
+server_max_request_body_size = Option(
+    "server",
+    "max-request-body-size",
+    100 * 1024 * 1024,
+    "The maximum size in bytes of the body of a request accepted by the server. Requests with a larger body are "
+    "rejected. This limit is applied to both compressed and decompressed bodies.",
+    is_lower_bounded_int(1),
+)
 
 server_tz_aware_timestamps = Option(
     "server",
@@ -152,6 +202,16 @@ server_auth_method = Option("server", "auth_method", "oidc", "The authentication
 server_additional_auth_header = Option(
     "server", "auth_additional_header", None, "An additional header to look for authentication tokens", is_str_opt
 )
+server_login_session_expire = Option(
+    "server",
+    "login_session_expire",
+    3600,
+    "Lifetime in seconds of the session token issued by the /login endpoint, used by the web console under "
+    "database or break-glass authentication. Defaults to 3600 (one hour) and is independent of the auth_jwt "
+    "`expire` option that governs agent and compiler service tokens. Set to 0 to instead follow the auth_jwt "
+    "`expire` behavior (which is eternal by default).",
+    is_time,
+)
 
 server_ssl_key = Option(
     "server", "ssl_key_file", None, "Server private key to use for this server Leave blank to disable SSL", is_str_opt
@@ -159,6 +219,68 @@ server_ssl_key = Option(
 
 server_ssl_cert = Option(
     "server", "ssl_cert_file", None, "SSL certificate file for the server key. Leave blank to disable SSL", is_str_opt
+)
+
+server_compatibility_file = Option(
+    "server",
+    "compatibility_file",
+    None,
+    """Path to the compatibility.json file. If set, the server will perform the following checks:
+       1) During startup, the server will perform a version compatibility check for the PostgreSQL version being used.
+          The Inmanta server will fail to start if it runs against a PostgreSQL version lower than the minimal
+          PostgreSQL version defined in the compatibility file.
+       2) The constraints defined in the `python_package_constraints` field of the compatibility file will be
+          enforced both during project install and during agent install.
+       The Inmanta Docker container comes with a compatibility file at /usr/share/inmanta/compatibility/compatibility.json.
+       The container sets the INMANTA_SERVER_COMPATIBILITY_FILE environment variable to this file by default.
+       For more information about this compatibility file, please refer to the compatibility page in the Inmanta documentation.
+       Leave blank to disable the version compatibility check and the enforcement of the constraints during installation.
+    """,
+    is_str_opt,
+)
+
+
+class AuthorizationProviderName(enum.Enum):
+    """
+    An enum that contains the possible values for the server.authorization_provider config option.
+    """
+
+    legacy = "legacy"
+    policy_engine = "policy-engine"
+
+    @classmethod
+    def get_valid_values_str(cls) -> str:
+        """
+        Returns a human readable string containing the valid values for
+        the server.authorization_provider config option.
+        """
+        valid_values = [e.value for e in cls]
+        assert len(valid_values) > 1
+        return ", ".join(valid_values[0:-1]) + " or " + valid_values[-1]
+
+
+def _is_authorization_provider(value: str) -> str:
+    f"""
+    str, valid values: {AuthorizationProviderName.get_valid_values_str()}
+    """
+    value = value.lower()
+    try:
+        AuthorizationProviderName(value)
+    except ValueError:
+        raise ValueError(
+            f"Invalid value for config option {authorization_provider.get_full_name()}: {value}."
+            f" Valid values: {AuthorizationProviderName.get_valid_values_str()}"
+        )
+    else:
+        return value
+
+
+authorization_provider = Option(
+    "server",
+    "authorization-provider",
+    AuthorizationProviderName.legacy.value,
+    f"The authorization provider that should be used if authentication is enabled: {AuthorizationProviderName.get_valid_values_str()}",
+    _is_authorization_provider,
 )
 
 
@@ -179,7 +301,7 @@ server_ssl_ca_cert = Option(
     is_str_opt,
 )
 
-server_fact_expire = Option(
+server_fact_expire: Option[int] = Option(
     "server", "fact-expire", 3600, "After how many seconds will discovered facts/parameters expire.", is_time
 )
 
@@ -189,19 +311,21 @@ def default_fact_renew() -> int:
     return int(server_fact_expire.get() / 3)
 
 
-def validate_fact_renew(value: object) -> int:
+def validate_fact_renew(value: str | int) -> int:
     """time; < :inmanta.config:option:`server.fact-expire`"""
     out = int(value)
     if not out < server_fact_expire.get():
         LOGGER.warn(
-            "can not set fact_renew to %d, must be smaller than fact-expire (%d), using %d instead"
-            % (out, server_fact_expire.get(), default_fact_renew())
+            "can not set fact_renew to %d, must be smaller than fact-expire (%d), using %d instead",
+            out,
+            server_fact_expire.get(),
+            default_fact_renew(),
         )
         out = default_fact_renew()
     return out
 
 
-server_fact_renew = Option(
+server_fact_renew: Option[int] = Option(
     "server",
     "fact-renew",
     default_fact_renew,
@@ -241,12 +365,34 @@ server_cleanup_compiler_reports_interval = Option(
     is_time,
 )
 
+server_token_retention = Option(
+    "server",
+    "token-retention",
+    2592000,
+    """The number of seconds an expired or revoked token is kept in the token registry for auditing before
+    it is permanently deleted. The default is thirty days.""",
+    is_time,
+)
+
 server_address: Option[str] = Option(
     "server",
     "server_address",
     "localhost",
-    """The public ip address of the server.
-                           This is required for example to inject the inmanta agent in virtual machines at boot time.""",
+    """The hostname or ip address used by end-users to connect to the Inmanta server.
+       For example, if the Inmanta server is behind a reverse-proxy this is the hostname or ip address
+       of the reverse proxy. If there is no proxy involved this is the hostname or ip address of the
+       Inmanta server itself.""",
+)
+
+internal_server_address: Option[str] = Option(
+    "server",
+    "internal_server_address",
+    "localhost",
+    """The hostname or ip address that is used by internal components (e.g. compiler and scheduler) to connect back
+       to the Inmanta server. The default value 'localhost' should work in most situations given that the internal
+       components run on the same machine as the orchestrator itself. However, if SSL/TLS is enabled on the
+       Inmanta server, this value should be updated to the hostname that is defined in the SSL certificate of
+       the server. Otherwise the SSL validation will fail.""",
 )
 
 server_wait_after_param = Option(
@@ -293,6 +439,16 @@ def default_hangtime() -> int:
 
 agent_hangtime = Option(
     "server", "agent-hold", default_hangtime, "Maximal time the server will hold an agent heartbeat call", is_time
+)
+
+server_ws_ping_interval = Option(
+    "server",
+    "ws-ping-interval",
+    10,
+    "Interval in seconds between WebSocket ping frames sent to agents. If no pong is received"
+    " :inmanta.config:option:`server.ws-ping-interval` seconds after the ping was sent,"
+    " the connection is closed.",
+    is_lower_bounded_int(1),
 )
 
 agent_process_purge_interval = Option(

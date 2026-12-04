@@ -75,7 +75,7 @@ import threading
 import typing
 import uuid
 from asyncio import Future, transports
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Awaitable
 
@@ -85,6 +85,8 @@ import inmanta.agent.executor
 import inmanta.agent.in_process_executor
 import inmanta.config
 import inmanta.const
+import inmanta.data
+import inmanta.dto.code
 import inmanta.env
 import inmanta.loader
 import inmanta.logging
@@ -95,9 +97,10 @@ import inmanta.types
 import inmanta.util
 from inmanta import const, tracing
 from inmanta.agent import executor, resourcepool
-from inmanta.agent.executor import DeployReport, GetFactReport
+from inmanta.agent.executor import DeployReport, GetFactReport, ModuleLoadingException, VirtualEnvironmentManager
 from inmanta.agent.resourcepool import PoolManager, PoolMember
 from inmanta.const import LOGGER_NAME_EXECUTOR
+from inmanta.dto.code import ModuleSource
 from inmanta.protocol.ipc_light import (
     FinalizingIPCClient,
     IPCMethod,
@@ -107,7 +110,8 @@ from inmanta.protocol.ipc_light import (
     LogShipper,
     ReturnType,
 )
-from inmanta.types import ResourceIdStr, ResourceType
+from inmanta.types import FailedInmantaModules, ResourceIdStr
+from inmanta.util import set_default_event_loop
 from setproctitle import setproctitle
 
 LOGGER = logging.getLogger(LOGGER_NAME_EXECUTOR)
@@ -116,7 +120,7 @@ LOGGER = logging.getLogger(LOGGER_NAME_EXECUTOR)
 class ExecutorContext:
     """The context object used by the executor to expose state to the incoming calls"""
 
-    client: typing.Optional[inmanta.protocol.SessionClient]
+    client: typing.Optional[inmanta.protocol.Client]
     venv: typing.Optional[inmanta.env.VirtualEnv]
     environment: uuid.UUID
     executors: dict[str, "inmanta.agent.in_process_executor.InProcessExecutor"] = {}
@@ -216,7 +220,7 @@ class ExecutorServer(IPCServer[ExecutorContext]):
         # sub executors
         self.ctx = ExecutorContext(self, environment)
 
-        # venc keep alive
+        # venv keep alive
         # This interval and this task will be initialized when the InitCommand is received, see usage of `venv_cleanup_task`.
         # We set this to `None` as this field will be used to ensure that the InitCommand is only called once
         self.timer_venv_scheduler_interval: typing.Optional[float] = None
@@ -310,7 +314,7 @@ class ExecutorServer(IPCServer[ExecutorContext]):
         """
         # makes mypy happy
         assert self.ctx.venv is not None
-        path = pathlib.Path(self.ctx.venv.env_path) / const.INMANTA_VENV_STATUS_FILENAME
+        path = pathlib.Path(self.ctx.venv.env_path) / ".inmanta" / const.INMANTA_VENV_STATUS_FILENAME
         path.touch()
         self.logger.log(
             const.LOG_LEVEL_TRACE, "Touching venv status %s, then sleeping %f", path, self.timer_venv_scheduler_interval
@@ -371,10 +375,10 @@ class StopCommandFor(inmanta.protocol.ipc_light.IPCMethod[ExecutorContext, None]
         await context.stop_for(self.name)
 
 
-class InitCommand(inmanta.protocol.ipc_light.IPCMethod[ExecutorContext, typing.Sequence[inmanta.loader.FailedModuleSource]]):
+class InitCommand(inmanta.protocol.ipc_light.IPCMethod[ExecutorContext, FailedInmantaModules]):
     """
     Initialize the executor process:
-    1. setup the client, using the session id of the agent
+    1. setup the REST client
     2. activate the venv created for this executor
     3. load additional source files
 
@@ -385,8 +389,8 @@ class InitCommand(inmanta.protocol.ipc_light.IPCMethod[ExecutorContext, typing.S
         self,
         venv_path: str,
         storage_folder: str,
-        session_gid: uuid.UUID,
-        sources: list[inmanta.loader.ModuleSource],
+        inmanta_modules_to_load: Sequence[str],
+        legacy_on_disk_module_sources: Sequence[ModuleSource],
         venv_touch_interval: float = 60.0,
     ):
         """
@@ -396,11 +400,11 @@ class InitCommand(inmanta.protocol.ipc_light.IPCMethod[ExecutorContext, typing.S
         """
         self.venv_path = venv_path
         self.storage_folder = storage_folder
-        self.gid = session_gid
-        self.sources = sources
+        self.inmanta_modules_to_load = inmanta_modules_to_load
+        self.legacy_on_disk_module_sources = legacy_on_disk_module_sources
         self._venv_touch_interval = venv_touch_interval
 
-    async def call(self, context: ExecutorContext) -> typing.Sequence[inmanta.loader.FailedModuleSource]:
+    async def call(self, context: ExecutorContext) -> FailedInmantaModules:
         assert context.server.timer_venv_scheduler_interval is None, "InitCommand should be only called once!"
 
         loop = asyncio.get_running_loop()
@@ -410,51 +414,24 @@ class InitCommand(inmanta.protocol.ipc_light.IPCMethod[ExecutorContext, typing.S
         context.server.post_init(self._venv_touch_interval)
 
         # setup client
-        context.client = inmanta.protocol.SessionClient("agent", self.gid)
+        context.client = inmanta.protocol.Client("agent")
 
         # activate venv
         context.venv = inmanta.env.VirtualEnv(self.venv_path)
         context.venv.use_virtual_env()
 
-        # Download and load code
+        # Install and load code. The install/load policy lives in the CodeLoader; run the whole batch in one shot on a worker
+        # thread since discovering, installing and importing python files performs blocking file IO.
         loader = inmanta.loader.CodeLoader(self.storage_folder)
-
-        sync_client = inmanta.protocol.SyncClient(client=context.client, ioloop=loop)
-        sources = [s.with_client(sync_client) for s in self.sources]
-
-        failed: list[inmanta.loader.FailedModuleSource] = []
-        in_place: list[inmanta.loader.ModuleSource] = []
-        # First put all files on disk
-        for module_source in sources:
-            try:
-                await loop.run_in_executor(context.threadpool, functools.partial(loader.install_source, module_source))
-                in_place.append(module_source)
-            except Exception as e:
-                logger.info("Failed to load sources: %s", module_source, exc_info=True)
-                failed.append(
-                    inmanta.loader.FailedModuleSource(
-                        module_source=module_source,
-                        exception=e,
-                    )
-                )
-
-        # then try to import them
-        for module_source in in_place:
-            try:
-                await loop.run_in_executor(
-                    context.threadpool,
-                    functools.partial(loader.load_module, module_source.name, module_source.hash_value),
-                )
-            except Exception as e:
-                logger.info("Failed to load sources: %s", module_source, exc_info=True)
-                failed.append(
-                    inmanta.loader.FailedModuleSource(
-                        module_source=module_source,
-                        exception=e,
-                    )
-                )
-
-        return failed
+        return await loop.run_in_executor(
+            context.threadpool,
+            functools.partial(
+                loader.deploy_and_load,
+                self.inmanta_modules_to_load,
+                logger,
+                legacy_on_disk_module_sources=self.legacy_on_disk_module_sources,
+            ),
+        )
 
 
 class InitCommandFor(inmanta.protocol.ipc_light.IPCMethod[ExecutorContext, None]):
@@ -556,14 +533,19 @@ def mp_worker_entrypoint(
 
     async def serve() -> None:
         loop = asyncio.get_running_loop()
-        # Start serving
-        # also performs setup of log shipper
-        # this is part of stage 2 logging setup
-        transport, protocol = await loop.connect_accepted_socket(
-            functools.partial(ExecutorServer, name, environment, logger, not cli_log), socket
-        )
-        inmanta.signals.setup_signal_handlers(protocol.stop)
-        await protocol.stopped.wait()
+        set_default_event_loop(loop)
+
+        try:
+            # Start serving
+            # also performs setup of log shipper
+            # this is part of stage 2 logging setup
+            transport, protocol = await loop.connect_accepted_socket(
+                functools.partial(ExecutorServer, name, environment, logger, not cli_log), socket
+            )
+            inmanta.signals.setup_signal_handlers(protocol.stop)
+            await protocol.stopped.wait()
+        finally:
+            set_default_event_loop(None)
 
     # Async init
     asyncio.run(serve())
@@ -573,19 +555,29 @@ def mp_worker_entrypoint(
 
 class MPProcess(PoolManager[executor.ExecutorId, executor.ExecutorId, "MPExecutor"], PoolMember[executor.ExecutorBlueprint]):
     """
+     Manager for a single child processes that can host multiple executors (for the same blueprint).
 
-    Physical process proxy, hands out child executors
+     It hands out MPExecutor instances as local Executor interfaces to a matching executor (InProcessExecutor) inside the
+     external process.
 
-    Termination scenarios:
-    - connection loss:
-       - all outstand calls fail, future calls fail as well
-       - signal parent to drop this instance and all its children from the cache
-       - clean up using _force_stop
-    - no more children
-       - send stop to remote end
-       - wait for connection loss
-    - termination request from parent
-       - send stop to children
+     It is responsible for:
+      1. cleaning up the process
+      2. holding the IPC connection to the process (ExecutorClient communicating with ExecutorServer inside the process)
+      3. Updating the process for requested state changes (e.g. shutdown)
+      4. Updating the cache state for external events (e.g. process is killed)
+
+    It is not responsible for setting up the process, this is done in the MPPool
+
+     Termination scenarios:
+     - connection loss:
+        - all outstand calls fail, future calls fail as well
+        - signal parent to drop this instance and all its children from the cache
+        - clean up using _force_stop
+     - no more children
+        - send stop to remote end
+        - wait for connection loss
+     - termination request from parent
+        - send stop to children
     """
 
     def __init__(
@@ -610,9 +602,6 @@ class MPProcess(PoolManager[executor.ExecutorId, executor.ExecutorId, "MPExecuto
 
         # Pure for debugging purpose
         self.executor_virtual_env = venv
-
-        # Set by init, keeps state for the underlying executors
-        self.failed_resource_results: typing.Sequence[inmanta.loader.FailedModuleSource] = list()
 
         # threadpool for cleanup jobs
         self.worker_threadpool = worker_threadpool
@@ -730,7 +719,13 @@ class MPProcess(PoolManager[executor.ExecutorId, executor.ExecutorId, "MPExecuto
 
 
 class MPExecutor(executor.Executor, resourcepool.PoolMember[executor.ExecutorId]):
-    """A Single Child Executor
+    """
+    A single Executor interface that delegates to a true executor managed by a MPProcess.
+
+    This is an executor for a given agent. Multiple MPExecutors can co-exist on a single MPProcess as long as they have the
+    same blueprint.
+
+    This MPExecutor represents/proxies to a separate executor instance (InProcessExecutor) inside a specific process (MPProcess)
 
     termination:
     - stop requested by parent:
@@ -758,10 +753,6 @@ class MPExecutor(executor.Executor, resourcepool.PoolMember[executor.ExecutorId]
         # close_task
         self.stop_task: Awaitable[None]
 
-        # Set by init and parent class
-        self.failed_resource_results: typing.Sequence[inmanta.loader.FailedModuleSource] = process.failed_resource_results
-        self.failed_resources: executor.FailedResources = {}
-
     async def call(self, method: IPCMethod[ExecutorContext, ReturnType]) -> ReturnType:
         try:
             # This inhbitis cleanup, so we keep the process alive as long as we are working
@@ -773,7 +764,7 @@ class MPExecutor(executor.Executor, resourcepool.PoolMember[executor.ExecutorId]
             # We do it after the call, because calls can take a long time
             # if we set the time before the call, we can get expiry of executors under high load,
             # simply because their task is longer than the expiry time
-            self.last_used_at = datetime.datetime.now().astimezone()
+            self.touch()
             # Re-enabled normal cleanup
             self.in_flight -= 1
 
@@ -830,11 +821,14 @@ class MPExecutor(executor.Executor, resourcepool.PoolMember[executor.ExecutorId]
 
 
 class MPPool(resourcepool.PoolManager[executor.ExecutorBlueprint, executor.ExecutorBlueprint, MPProcess]):
+    """
+    Pool that manages processes (MPProcess) in which we run executors. Hands out processes when requested, creating them if
+    required. Maintains one process per executor blueprint.
+    """
 
     def __init__(
         self,
         thread_pool: concurrent.futures.thread.ThreadPoolExecutor,
-        session_gid: uuid.UUID,
         environment: uuid.UUID,
         log_folder: str,
         storage_folder: str,
@@ -843,7 +837,6 @@ class MPPool(resourcepool.PoolManager[executor.ExecutorBlueprint, executor.Execu
     ) -> None:
         """
         :param thread_pool:  threadpool to perform work on
-        :param session_gid: agent session id, used to connect to the server, the agent should keep this alive
         :param environment: the inmanta environment we are deploying for
         :param log_folder: folder to place log files for the executors
         :param storage_folder: folder to place code files and venvs
@@ -854,13 +847,12 @@ class MPPool(resourcepool.PoolManager[executor.ExecutorBlueprint, executor.Execu
         super().__init__()
         self.init_once()
 
-        # Can be overriden in tests
+        # Can be overridden in tests
         self.venv_checkup_interval: float = 60.0
 
         self.thread_pool = thread_pool
 
         self.environment = environment
-        self.session_gid = session_gid
 
         # on disk
         self.log_folder = log_folder
@@ -890,6 +882,12 @@ class MPPool(resourcepool.PoolManager[executor.ExecutorBlueprint, executor.Execu
 
     def get_lock_name_for(self, member_id: executor.ExecutorBlueprint) -> str:
         return member_id.blueprint_hash()
+
+    def get_environment_manager(self) -> VirtualEnvironmentManager:
+        """
+        Returns the VirtualEnvironmentManager used to create Python environments for the executors.
+        """
+        return self.environment_manager
 
     @classmethod
     def init_once(cls) -> None:
@@ -924,33 +922,39 @@ class MPPool(resourcepool.PoolManager[executor.ExecutorBlueprint, executor.Execu
 
     async def create_member(self, blueprint: executor.ExecutorBlueprint) -> MPProcess:
         venv = await self.environment_manager.get_environment(blueprint.to_env_blueprint())
-        executor = await self.make_child_and_connect(blueprint, venv)
+        executor: MPProcess = await self.make_child_and_connect(blueprint, venv)
         try:
             LOGGER.debug(
                 "Child forked (pid: %s) for %s",
                 executor.process.pid,
                 self.render_id(blueprint),
             )
-            storage_for_blueprint = os.path.join(self.code_folder, blueprint.blueprint_hash())
-            os.makedirs(storage_for_blueprint, exist_ok=True)
-            failed_types = await executor.connection.call(
+            failed_modules = await executor.connection.call(
                 InitCommand(
-                    venv.env_path,
-                    storage_for_blueprint,
-                    self.session_gid,
-                    [x.for_transport() for x in blueprint.sources],
-                    self.venv_checkup_interval,
+                    venv_path=venv.env_path,
+                    # Only created if the executor installs code on disk, see CodeLoader
+                    storage_folder=os.path.join(self.code_folder, blueprint.blueprint_hash()),
+                    inmanta_modules_to_load=blueprint.inmanta_modules_to_load,
+                    legacy_on_disk_module_sources=blueprint.legacy_on_disk_module_sources,
+                    venv_touch_interval=self.venv_checkup_interval,
                 )
             )
+            if failed_modules:
+                raise ModuleLoadingException(
+                    failed_modules=failed_modules,
+                )
             LOGGER.debug(
                 "Child initialized (pid: %s) for %s",
                 executor.process.pid,
                 self.render_id(blueprint),
             )
-            executor.failed_resource_results = failed_types
             return executor
+        except ModuleLoadingException:
+            # Make sure to clean up the executor process if its initialization fails.
+            await executor.request_shutdown()
+            raise
         except Exception:
-            # Make sure to cleanup the executor process if its initialization fails.
+            # Make sure to clean up the executor process if its initialization fails.
             await executor.request_shutdown()
             raise Exception(
                 f"Failed to initialize scheduler process (pid: {executor.process.pid}) for {self.render_id(blueprint)}"
@@ -995,16 +999,13 @@ class MPManager(
     executor.ExecutorManager[MPExecutor],
 ):
     """
-    This is the executor that provides the new behavior (ISO8+),
-    where the agent forks executors in specific venvs to prevent code reloading.
-
-    Executors are co-hosted on processes if they share a blueprint
+    Executor manager for forking executors. Relies on MPPool to manage processes, one per executor blueprint. Each
+    process runs a single InProcessExecutor inside the process, and exposes a local MPExecutor as an interface to it.
     """
 
     def __init__(
         self,
         thread_pool: concurrent.futures.thread.ThreadPoolExecutor,
-        session_gid: uuid.UUID,
         environment: uuid.UUID,
         log_folder: str,
         storage_folder: str,
@@ -1013,7 +1014,6 @@ class MPManager(
     ) -> None:
         """
         :param thread_pool:  threadpool to perform work on
-        :param session_gid: agent session id, used to connect to the server, the agent should keep this alive
         :param environment: the inmanta environment we are deploying for
         :param log_folder: folder to place log files for the executors
         :param storage_folder: folder to place code files and venvs
@@ -1025,13 +1025,19 @@ class MPManager(
             retention_time=inmanta.agent.config.agent_executor_retention_time.get(),
         )
 
-        self.process_pool = MPPool(thread_pool, session_gid, environment, log_folder, storage_folder, log_level, cli_log)
+        self.process_pool = MPPool(thread_pool, environment, log_folder, storage_folder, log_level, cli_log)
 
         self.environment = environment
 
         # cleanup book keeping
         self.agent_map: collections.defaultdict[str, set[MPExecutor]] = collections.defaultdict(set)
         self.max_executors_per_agent = inmanta.agent.config.agent_executor_cap.get()
+
+    def get_environment_manager(self) -> VirtualEnvironmentManager:
+        """
+        Returns the VirtualEnvironmentManager used to create Python environments for the executors.
+        """
+        return self.process_pool.get_environment_manager()
 
     def get_lock_name_for(self, member_id: executor.ExecutorId) -> str:
         return member_id.identity()
@@ -1049,7 +1055,7 @@ class MPManager(
         self,
         agent_name: str,
         agent_uri: str,
-        code: typing.Collection[executor.ResourceInstallSpec],
+        code: typing.Collection[executor.InmantaModuleInstallSpec],
     ) -> MPExecutor:
         """
         Retrieves an Executor for a given agent with the relevant handler code loaded in its venv.
@@ -1057,10 +1063,11 @@ class MPManager(
 
         :param agent_name: The name of the agent for which an Executor is being retrieved or created.
         :param agent_uri: The name of the host on which the agent is running.
-        :param code: Collection of ResourceInstallSpec defining the configuration for the Executor i.e.
+        :param code: Collection of InmantaModuleInstallSpec defining the configuration for the Executor i.e.
             which resource types it can act on and all necessary information to install the relevant
             handler code in its venv. Must have at least one element.
         :return: An Executor instance
+        :raise ModuleLoadingException: If the executor couldn't successfully load all plugin code.
         """
         if not code:
             raise ValueError(f"{self.__class__.__name__}.get_executor() expects at least one resource install specification")
@@ -1069,31 +1076,14 @@ class MPManager(
         executor_id = executor.ExecutorId(agent_name, agent_uri, blueprint)
 
         # Use pool manager
-        my_executor = await self.get(executor_id)
-
-        # translation from code to type can only be done here
-        if my_executor.failed_resource_results and not my_executor.failed_resources:
-            # If some code loading failed, resolve here
-            # reverse index
-            type_for_spec: dict[inmanta.loader.ModuleSource, list[ResourceType]] = collections.defaultdict(list)
-            for spec in code:
-                for source in spec.blueprint.sources:
-                    type_for_spec[source].append(spec.resource_type)
-            # resolve
-            for failed_resource_result in my_executor.failed_resource_results:
-                for rtype in type_for_spec.get(failed_resource_result.module_source, []):
-                    if rtype not in my_executor.failed_resources:
-                        my_executor.failed_resources[rtype] = failed_resource_result.exception
-
-        # FIXME: recovery. If loading failed, we currently never rebuild https://github.com/inmanta/inmanta-core/issues/7695
-        return my_executor
+        return await self.get(executor_id)
 
     async def create_member(self, executor_id: executor.ExecutorId) -> MPExecutor:
         try:
-            process = await self.process_pool.get(executor_id.blueprint)
+            process: MPProcess = await self.process_pool.get(executor_id.blueprint)
             # FIXME: we have a race here: the process can become empty between these two calls
             # Current thinking is that this race is unlikely
-            result = await process.get(executor_id)
+            result: MPExecutor = await process.get(executor_id)
 
             executors = self.agent_map.get(executor_id.agent_name)
             assert executors is not None  # make mypy happy
@@ -1139,6 +1129,14 @@ class MPManager(
         # the last two parameters are there to glue the signatures of the join methods in the two super classes
         await super().join()
         await self.process_pool.join()
+
+    async def stop_all_executors(self) -> list[MPExecutor]:
+        """
+        Requests all executors to shutdown and returns these executors.
+        """
+        children = set().union(*(e for e in self.agent_map.values()))
+        await asyncio.gather(*(child.request_shutdown() for child in children))
+        return list(children)
 
     async def stop_for_agent(self, agent_name: str) -> list[MPExecutor]:
         children = list(self.agent_map[agent_name])

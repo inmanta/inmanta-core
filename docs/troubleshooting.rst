@@ -24,14 +24,14 @@ This page describes typical failure scenario's and provides a guideline on how t
     - ssh into the orchestrator and kill the agent process
 
 
-A resource is stuck in the state available
-==========================================
+A resource is not being deployed
+================================
 
-When a resource is stuck in the available state, it usually means that the agent, which should deploy the resource, is currently
-down or paused. Click on the ``Resources`` tab of the web-console, to get an
-overview of the different resources in the model. This overview shows the state of each resource and the name of its agent.
-Filter on resources in the available state and check which resource are ready to be deployed (i.e. a resource without
-dependencies or a resource for which all dependencies were deployed successfully). The agent of that resource, is the agent that
+When a resource has an update that is not being deployed, it usually means that the agent, which should deploy the resource,
+is currently down or paused. Click on the ``Resources`` tab of the web-console, to get an
+overview of the different resources in the model. This overview shows the status of each resource and the name of its agent.
+Filter on resources with the compliance state ``has_update`` that are not blocked and not deploying. These resources are ready
+to be deployed (their dependencies are not blocking them). The agent of such a resource is the agent that
 causes the problem. In the figure below, the ``global`` GnmiResource should be ready to deploy on the ``spine`` agent.
 
 .. figure:: ./_static/troubleshooting/resources_overview_stuck_in_available_state.png
@@ -89,7 +89,7 @@ When the agent receives the notification from the server, it writes the followin
 
 .. code-block:: text
 
-    INFO     inmanta.agent.agent Agent <agent-name> got a trigger to update in environment <environment ID>
+    INFO     inmanta.scheduler Agent <agent-name> got a trigger to run repair for all resources in environment <environment ID>
 
 If the notification from the server doesn't appear in the log file of the agent after clicking the ``Force repair`` button, the
 problem is situated on the server side. Check if the server log contains any error messages or warning that could explain
@@ -213,6 +213,34 @@ generated or the compile report doesn't show any errors, check the server logs a
    :align: center
 
 
+.. _debugging_project_authentication:
+
+Debugging project authentication issues
+---------------------------------------
+
+When the ``Cloning repository`` or ``Pulling updates`` step fails with ``Authentication failed``, the orchestrator
+could not authenticate against the git repository of the project. Git looks for credentials in several places (the
+repository URL, a ``.netrc`` file, and configured git credential helpers), so it is not always obvious which source
+was used or why it was rejected.
+
+To find out which credential source git consulted, set the ``GIT_TRACE_CURL`` (or ``GIT_CURL_VERBOSE``) environment
+variable to ``1`` as an :ref:`orchestrator environment variable<env_vars>` and trigger a new compile. The extra
+output is added to the git step of the compile report and shows, among other things, whether a ``.netrc`` file was
+read and which username was sent. The actual secret is redacted (``Authorization: Basic <redacted>``).
+
+.. note::
+    This tracing is verbose, so only enable it while investigating and remove it afterwards. Prefer ``GIT_TRACE_CURL``
+    over ``GIT_TRACE``: the latter prints the full repository URL on every line, which leaks any credentials embedded
+    in the URL into the compile report.
+
+``GIT_TRACE_CURL`` only traces the HTTP(S) transport, so it produces no useful output for SSH (``git@host:...`` or
+``ssh://``) repositories. To debug an SSH checkout, make git run ``ssh`` in verbose mode by setting the
+``GIT_SSH_COMMAND`` environment variable to ``ssh -vvv`` instead and trigger a new compile. The output shows which
+identity files ``ssh`` loaded, which keys it offered, and the outcome of host-key verification. A key that the
+``inmanta`` user cannot read is skipped silently (``no identity pubkey loaded``), which then surfaces as
+``Permission denied (publickey)``.
+
+
 Logs show "empty model" after export
 ====================================
 
@@ -316,14 +344,14 @@ For example, consider the following compiler output:
     ...
 
 In the above-mentioned example, the relationship ``maze::ServiceA.finds`` was incorrectly considered complete. To find
-the other relation in the ordering conflict, compile the model once more with the log level set to DEBUG by passing
-the ``-vvv`` option and grep for the log lines that contain the word ``freezing``. The output will contains a log line
+the other relation in the ordering conflict, compile the model once more with the log level set to TRACE (level 3) by passing
+the ``-vvvv`` option and grep for the log lines that contain the word ``freezing``. The output will contains a log line
 for each relationship that is considered complete. This way you get an overview regarding the order in which the
 compiler considers the different relations to be complete.
 
 .. code-block:: text
 
-    $ inmanta -vvv compile|grep -i freezing
+    $ inmanta -vvvv compile 2>&1 | grep -i freezing
     ...
     inmanta.execute.schedulerLevel 3 Freezing ListVariable maze::ServiceA (instantiated at /home/centos/maze_project/libs/maze/model/_init.cf:43) maze::ServiceA.finds = []
     inmanta.execute.schedulerLevel 3 Freezing ListVariable maze::ServiceA (instantiated at /home/centos/maze_project/libs/maze/model/_init.cf:43) maze::ServiceA.finds = []

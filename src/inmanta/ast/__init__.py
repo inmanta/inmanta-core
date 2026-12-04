@@ -18,10 +18,12 @@ Contact: code@inmanta.com
 
 import traceback
 from abc import abstractmethod
-from functools import lru_cache
 from typing import TYPE_CHECKING, Dict, List, Optional, Union
 
 from inmanta import warnings
+
+# The classes below define an export method, which shadows this name in their annotation scopes. Annotations that
+# refer to this module are quoted so that they resolve against the module scope instead.
 from inmanta.ast import export
 from inmanta.execute.util import Unknown
 from inmanta.stable_api import stable_api
@@ -29,6 +31,7 @@ from inmanta.types import DataclassProtocol
 from inmanta.warnings import InmantaWarning
 
 if TYPE_CHECKING:
+    from inmanta import references
     from inmanta.ast.attribute import Attribute  # noqa: F401
     from inmanta.ast.entity import Entity
     from inmanta.ast.statements import Statement  # noqa: F401
@@ -66,7 +69,7 @@ class Location(export.Exportable):
 
         return Location(self.file, min(self.lnr, other.lnr))
 
-    def export(self) -> export.Location:
+    def export(self) -> "export.Location":
         # Location is 1-based, export.Position spec is 0-based
         # whole line: range from line:0 to line+1:0
         range_start: export.Position = export.Position(line=self.lnr - 1, character=0)
@@ -122,7 +125,7 @@ class Range(Location):
                 end_char = self.end_char
             return Range(self.file, lnr, start_char, end_lnr, end_char)
 
-    def export(self) -> export.Location:
+    def export(self) -> "export.Location":
         range_start: export.Position = export.Position(line=self.lnr - 1, character=self.start_char - 1)
         range_end: export.Position = export.Position(line=self.end_lnr - 1, character=self.end_char - 1)
         result: export.Location = super().export()
@@ -325,7 +328,7 @@ class Namespace(Namespaced):
     This class models a namespace that contains defined types, modules, ...
     """
 
-    __slots__ = ("__name", "__parent", "__children", "defines_types", "visible_namespaces", "primitives", "scope")
+    __slots__ = ("__name", "__parent", "__children", "defines_types", "visible_namespaces", "primitives", "scope", "__path")
 
     def __init__(self, name: str, parent: "Optional[Namespace]" = None) -> None:
         Namespaced.__init__(self)
@@ -340,7 +343,13 @@ class Namespace(Namespaced):
         else:
             self.visible_namespaces = {name: MockImport(self)}
         self.primitives = None  # type: Optional[Dict[str,Type]]
-        self.scope = None  # type:  Optional[ExecutionContext]
+        self.scope = None  # type: Optional[ExecutionContext]
+        self.__path: list[str]
+
+        if self.__parent is None or self.__parent.get_name() == "__root__":
+            self.__path = [self.__name]
+        else:
+            self.__path = self.__parent.to_path() + [self.__name]
 
     def set_primitives(self, primitives: "Dict[str,Type]") -> None:
         self.primitives = primitives
@@ -537,15 +546,11 @@ class Namespace(Namespaced):
                 return None
             return child._get_ns(ns_parts[1:])
 
-    @lru_cache
     def to_path(self) -> list[str]:
         """
         Return a list with the namespace path elements in it.
         """
-        if self.__parent is None or self.__parent.get_name() == "__root__":
-            return [self.__name]
-        else:
-            return self.__parent.to_path() + [self.__name]
+        return self.__path
 
     def get_namespace(self) -> "Namespace":
         return self
@@ -609,7 +614,7 @@ class CompilerException(Exception, export.Exportable):
     def attach_compile_info(self, compiler: "Compiler") -> None:
         self.root_ns = compiler.get_ns()
 
-    def export(self) -> export.Error:
+    def export(self) -> "export.Error":
         location: Optional[Location] = self.get_location()
         module: Optional[str] = self.__class__.__module__
         name: str = self.__class__.__qualname__
@@ -640,7 +645,11 @@ class RuntimeException(CompilerException):
                 cause.set_statement(stmt, replace)
 
         if replace or self.stmt is None:
-            self.set_location(stmt.get_location())
+            # override location unless it was explicitly set to something other than statement's location
+            cur_location = self.get_location()
+            if cur_location is None or (self.stmt is not None and cur_location == self.stmt.get_location()):
+                self.location = stmt.get_location()
+            # override statement
             self.stmt = stmt
 
     def format(self) -> str:
@@ -776,7 +785,7 @@ class ExplicitPluginException(ExternalException):
         ExternalException.__init__(self, stmt, msg, cause)
         self.__cause__: PluginException
 
-    def export(self) -> export.Error:
+    def export(self) -> "export.Error":
         location: Optional[Location] = self.get_location()
         module: Optional[str] = self.__cause__.__class__.__module__
         name: str = self.__cause__.__class__.__qualname__
@@ -857,6 +866,52 @@ class TypingException(RuntimeException):
 
     def importantance(self) -> int:
         return 10
+
+
+class InvalidValueException(RuntimeException):
+    """
+    A value does not match the expected type. The message is only built when it is read, from the value at that time:
+    union types try several types and discard most of these exceptions, and formatting a large value is expensive.
+    Exported and represented as its first base class outside this hierarchy, as before the message was built lazily.
+    """
+
+    def __init__(self, value: object, expected: Optional[str]) -> None:
+        RuntimeException.__init__(self, None, "")
+        self.value = value
+        self.expected = expected
+        self._msg: Optional[str] = None
+
+    @property
+    def msg(self) -> str:
+        if self._msg is None:
+            self._msg = f"Invalid value '{self.value}', expected {self.expected}"
+        return self._msg
+
+    @msg.setter
+    def msg(self, msg: str) -> None:
+        self._msg = msg
+
+    def _reported_class(self) -> type[RuntimeException]:
+        return next(
+            cls
+            for cls in self.__class__.__mro__
+            if issubclass(cls, RuntimeException) and not issubclass(cls, InvalidValueException)
+        )
+
+    def export(self) -> "export.Error":
+        result: export.Error = super().export()
+        reported: type[RuntimeException] = self._reported_class()
+        result.type = f"{reported.__module__}.{reported.__qualname__}"
+        return result
+
+    def __repr__(self) -> str:
+        return f"{self._reported_class().__name__}({self.msg!r})"
+
+
+class InvalidValueTypingException(InvalidValueException, TypingException):
+    """
+    An InvalidValueException reported with the importance of a TypingException.
+    """
 
 
 class InvalidTypeAnnotation(TypingException):
@@ -1083,12 +1138,17 @@ class UnknownException(Exception):
         self.unknown = unknown
 
 
-class AttributeNotFound(NotFoundException, AttributeError):
+# custom class to enable clean wrapping on the plugin boundary
+class UnexpectedReference(RuntimeException):
     """
-    Exception used for backwards compatibility with try-except blocks around some_proxy.some_attr.
-    This previously raised `NotFoundException` which is currently deprecated in this context.
-    Its new behavior is to raise an AttributeError for compatibility with Python's builtin `hasattr`.
+    Unexpected (undeclared) reference encountered during compiler or plugin execution.
     """
+
+    def __init__(
+        self, *, stmt: Optional[Locatable] = None, reference: "references.Reference[references.RefValue]", message: str
+    ) -> None:
+        RuntimeException.__init__(self, stmt, message)
+        self.reference: references.Reference[references.RefValue] = reference
 
 
 @stable_api

@@ -17,16 +17,18 @@ Contact: code@inmanta.com
 """
 
 import asyncio
+import re
+import sys
 import uuid
 
 import pytest
 
 from inmanta import data
-from inmanta.server.server import Server
+from inmanta.data.model import ReportedStatus
 from inmanta.server.services.compilerservice import CompilerService
 
 
-async def test_server_status(server, client, agent, environment):
+async def test_server_status(server, client, agent, environment, postgresql_client):
     result = await client.get_server_status()
 
     assert result.code == 200
@@ -36,6 +38,11 @@ async def test_server_status(server, client, agent, environment):
     assert "edition" in status
 
     assert len([x for x in status["slices"] if x["name"] == "core.server"]) == 1
+
+    metrics_status = [x for x in status["slices"] if x["name"] == "core.metrics"]
+    assert len(metrics_status) == 1
+    assert isinstance(metrics_status[0]["status"]["cpu_benchmark_ns"], int)
+    assert metrics_status[0]["status"]["cpu_benchmark_ns"] > 0
 
     db_status = [x for x in status["slices"] if x["name"] == "core.database"]
     assert len([x for x in status["slices"] if x["name"] == "core.database"]) == 1
@@ -52,9 +59,18 @@ async def test_server_status(server, client, agent, environment):
     assert "features" in status
     assert len(status["features"]) > 0
 
+    assert status["python_version"] == ".".join(map(str, sys.version_info[:3]))
+    regex_major_minor_patch = r"(\d+\.\d+(?:\.\d+)?)"
+    # Assert that the output is `X.Y[.Z]`
+    assert re.match(regex_major_minor_patch, status["python_version"])
+    postgresql_version = await postgresql_client.fetchval("SHOW server_version;")
+    # Assert that the output is `X.Y[.Z]`
+    assert re.match(regex_major_minor_patch, postgresql_version)
+    assert status["postgresql_version"] == postgresql_version
+
 
 async def test_server_status_database_unreachable(server, client):
-    await data.Environment.close_connection_pool()
+    await data.disconnect_pool()
     result = await client.get_server_status()
     assert result.code == 200
     database_slice = None
@@ -63,10 +79,22 @@ async def test_server_status_database_unreachable(server, client):
             database_slice = slice
     assert database_slice
     assert not database_slice["status"]["connected"]
+    assert result.result["data"]["postgresql_version"] is None
 
 
 async def test_server_status_timeout(server, client, monkeypatch):
-    monkeypatch.setattr(Server, "GET_SERVER_STATUS_TIMEOUT", 0.1)
+    """
+    Test timeout of get status and how the overall status changes if a timeout happens.
+    """
+    # Everything is OK
+    result = await client.get_server_status()
+    assert result.code == 200
+    assert result.result["data"]["status"] == ReportedStatus.OK
+
+    result = await client.health()
+    assert result.code == 200
+
+    monkeypatch.setattr(CompilerService, "GET_SLICE_STATUS_TIMEOUT", 0.1)
 
     async def hang(self):
         await asyncio.sleep(0.2)
@@ -76,12 +104,17 @@ async def test_server_status_timeout(server, client, monkeypatch):
 
     result = await client.get_server_status()
     assert result.code == 200
+    # Error because CompilerService is in the Error state
+    assert result.result["data"]["status"] == ReportedStatus.Error
     compiler_slice = None
     for slice in result.result["data"]["slices"]:
         if slice["name"] == "core.compiler":
             compiler_slice = slice
     assert compiler_slice
     assert "error" in compiler_slice["status"]
+
+    result = await client.health()
+    assert result.code == 500
 
 
 @pytest.mark.parametrize("auto_start_agent", [True])
@@ -93,7 +126,7 @@ async def test_get_scheduler_status(server, client, environment) -> None:
     assert result.code == 200
 
     result = await client.get_scheduler_status(tid=environment)
-    assert result.code == 404
+    assert result.code == 409
     assert (
         f"No scheduler is running for environment {environment}, because the environment is halted." in result.result["message"]
     )

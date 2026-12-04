@@ -17,12 +17,13 @@ Contact: code@inmanta.com
 """
 
 import asyncio
-import base64
 import functools
 import json
 import logging
 import os
+import sys
 import uuid
+from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta, timezone
 from functools import partial
 
@@ -30,20 +31,23 @@ import pytest
 from dateutil import parser
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
-from inmanta import config, const, data, loader, resources, util
-from inmanta.agent import executor, handler
+from inmanta import config, const, data, util
+from inmanta.agent import executor
 from inmanta.const import ParameterSource
 from inmanta.data import AUTO_DEPLOY, ResourcePersistentState
 from inmanta.data.model import AttributeStateChange
+from inmanta.data.model import InmantaModule as InmantaModuleDTO
 from inmanta.deploy import persistence, state
-from inmanta.export import upload_code
 from inmanta.protocol import Client
+from inmanta.resources import Id
 from inmanta.server import SLICE_AGENT_MANAGER, SLICE_ORCHESTRATION, SLICE_SERVER
 from inmanta.server import config as opt
 from inmanta.server.bootloader import InmantaBootloader
+from inmanta.server.protocol import ServerStartFailure
+from inmanta.server.services.databaseservice import PostgreSQLVersion
 from inmanta.types import ResourceIdStr, ResourceVersionIdStr
-from inmanta.util import get_compiler_version
-from utils import log_contains, log_doesnt_contain, retry_limited
+from sqlalchemy import func, select
+from utils import insert_with_link_to_configuration_model, log_contains, log_doesnt_contain, make_inmanta_module, retry_limited
 
 LOGGER = logging.getLogger(__name__)
 
@@ -117,7 +121,7 @@ async def test_create_too_many_versions(client, server, no_agent, n_versions_to_
             resources=resources,
             unknowns=[],
             version_info={},
-            compiler_version=get_compiler_version(),
+            module_version_info={},
         )
         assert res.code == 200
 
@@ -147,7 +151,10 @@ async def test_create_too_many_versions(client, server, no_agent, n_versions_to_
     assert len(prvs) == min(n_versions_to_keep + 2, n_versions_to_create + 1)
 
 
-@pytest.mark.parametrize("has_released_versions", [True, False])
+@pytest.mark.parametrize(
+    "has_released_versions",
+    [True, False],
+)
 async def test_purge_versions(server, client, environment, has_released_versions: bool, agent_no_state_check) -> None:
     """
     Verify that the `OrchestrationService._purge_versions()` method works correctly and that it doesn't cleanup
@@ -175,7 +182,7 @@ async def test_purge_versions(server, client, environment, has_released_versions
             ],
             unknowns=[],
             version_info={},
-            compiler_version=get_compiler_version(),
+            module_version_info={},
         )
         assert res.code == 200
 
@@ -253,7 +260,7 @@ async def test_n_versions_env_setting_scope(client, server):
             resources=[],
             unknowns=[],
             version_info={},
-            compiler_version=get_compiler_version(),
+            module_version_info={},
         )
         assert res.code == 200
 
@@ -263,7 +270,7 @@ async def test_n_versions_env_setting_scope(client, server):
             resources=[],
             unknowns=[],
             version_info={},
-            compiler_version=get_compiler_version(),
+            module_version_info={},
         )
         assert res.code == 200
 
@@ -285,167 +292,10 @@ async def test_n_versions_env_setting_scope(client, server):
     assert versions.result["count"] == n_versions_to_keep_env2
 
 
-@pytest.mark.slowtest
-async def test_resource_action_update(server_multi, client_multi, environment_multi, null_agent_multi):
-    """
-    Test the server to manage the updates on a model during agent deploy
-    """
-    aclient = null_agent_multi._client
-    version = (await client_multi.reserve_version(environment_multi)).result["data"]
-
-    resources = [
-        {
-            "group": "root",
-            "hash": "89bf880a0dc5ffc1156c8d958b4960971370ee6a",
-            "id": "std::testing::NullResource[vm1.dev.inmanta.com,name=network],v=%d" % version,
-            "owner": "root",
-            "path": "/etc/sysconfig/network",
-            "permissions": 644,
-            "purged": False,
-            "reload": False,
-            "requires": [],
-            "version": version,
-        },
-        {
-            "group": "root",
-            "hash": "b4350bef50c3ec3ee532d4a3f9d6daedec3d2aba",
-            "id": "std::testing::NullResource[vm2.dev.inmanta.com,name=motd],v=%d" % version,
-            "owner": "root",
-            "path": "/etc/motd",
-            "permissions": 644,
-            "purged": False,
-            "reload": False,
-            "requires": [],
-            "version": version,
-        },
-        {
-            "group": "root",
-            "hash": "3bfcdad9ab7f9d916a954f1a96b28d31d95593e4",
-            "id": "std::testing::NullResource[vm1.dev.inmanta.com,name=hostname],v=%d" % version,
-            "owner": "root",
-            "path": "/etc/hostname",
-            "permissions": 644,
-            "purged": False,
-            "reload": False,
-            "requires": [],
-            "version": version,
-        },
-        {
-            "id": "std::Service[vm1.dev.inmanta.com,name=network],v=%d" % version,
-            "name": "network",
-            "onboot": True,
-            "requires": ["std::testing::NullResource[vm1.dev.inmanta.com,name=network],v=%d" % version],
-            "state": "running",
-            "version": version,
-        },
-    ]
-
-    res = await client_multi.put_version(
-        tid=environment_multi,
-        version=version,
-        resources=resources,
-        unknowns=[],
-        version_info={},
-        compiler_version=get_compiler_version(),
-    )
-    assert res.code == 200
-
-    result = await client_multi.list_versions(environment_multi)
-    assert result.code == 200
-    assert result.result["count"] == 1
-
-    result = await client_multi.release_version(environment_multi, version, False)
-    assert result.code == 200
-
-    result = await client_multi.get_version(environment_multi, version)
-    assert result.code == 200
-    assert result.result["model"]["version"] == version
-    assert result.result["model"]["total"] == len(resources)
-    assert result.result["model"]["released"]
-
-    action_id = uuid.uuid4()
-    now = datetime.now()
-    result = await aclient.resource_action_update(
-        environment_multi,
-        ["std::testing::NullResource[vm1.dev.inmanta.com,name=network],v=%d" % version],
-        action_id,
-        "deploy",
-        now,
-        now,
-        "deployed",
-        [],
-        {},
-    )
-
-    assert result.code == 200
-
-    result = await client_multi.resource_list(tid=environment_multi, deploy_summary=True)
-    assert result.code == 200
-    assert result.result["metadata"]["deploy_summary"]["by_state"]["deployed"] == 1
-
-    action_id = uuid.uuid4()
-    now = datetime.now()
-    result = await aclient.resource_action_update(
-        environment_multi,
-        ["std::testing::NullResource[vm1.dev.inmanta.com,name=hostname],v=%d" % version],
-        action_id,
-        "deploy",
-        now,
-        now,
-        "deployed",
-        [],
-        {},
-    )
-    assert result.code == 200
-
-    result = await client_multi.resource_list(tid=environment_multi, deploy_summary=True)
-    assert result.code == 200
-    assert result.result["metadata"]["deploy_summary"]["by_state"]["deployed"] == 2
-
-
-async def test_get_environment(client, clienthelper, server, environment):
-    for i in range(10):
-        version = await clienthelper.get_version()
-
-        resources = []
-        for j in range(i):
-            resources.append(
-                {
-                    "group": "root",
-                    "hash": "89bf880a0dc5ffc1156c8d958b4960971370ee6a",
-                    "id": "std::testing::NullResource[vm1.dev.inmanta.com,name=file%d],v=%d" % (j, version),
-                    "owner": "root",
-                    "path": "/tmp/file%d" % j,
-                    "permissions": 644,
-                    "purged": False,
-                    "reload": False,
-                    "requires": [],
-                    "version": version,
-                }
-            )
-
-        res = await client.put_version(
-            tid=environment,
-            version=version,
-            resources=resources,
-            unknowns=[],
-            version_info={},
-            compiler_version=get_compiler_version(),
-        )
-        assert res.code == 200
-
-    result = await client.get_environment(environment, versions=5, resources=1)
-    assert result.code == 200
-    assert len(result.result["environment"]["versions"]) == 5
-    assert len(result.result["environment"]["resources"]) == 9
-
-
 async def test_resource_update(postgresql_client, client, clienthelper, server, environment, async_finalizer, null_agent):
     """
     Test updating resources and logging
     """
-
-    aclient = null_agent._client
 
     version = await clienthelper.get_version()
 
@@ -462,7 +312,6 @@ async def test_resource_update(postgresql_client, client, clienthelper, server, 
                 "purged": False,
                 "reload": False,
                 "requires": [],
-                "version": version,
             }
         )
 
@@ -472,66 +321,59 @@ async def test_resource_update(postgresql_client, client, clienthelper, server, 
         resources=resources,
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert res.code == 200
 
     result = await client.release_version(environment, version, False)
     assert result.code == 200
 
-    resource_ids = [x["id"] for x in resources]
-
     # Start the deploy
-    action_id = uuid.uuid4()
-    now = datetime.now()
-    result = await aclient.resource_action_update(
-        environment, resource_ids, action_id, "deploy", now, status=const.ResourceState.deploying
-    )
-    assert result.code == 200
+    update_manager = persistence.ToDbUpdateManager(client, uuid.UUID(environment))
+    deploy_ids = []
+    for res in resources:
+        id = res["id"]
+        action_id = uuid.uuid4()
+        await update_manager.send_in_progress(action_id, Id.parse_id(id))
+        assert result.code == 200
+        deploy_ids.append((res, action_id))
 
     # Get the status from a resource
-    result = await client.get_resource(tid=environment, id=resource_ids[0], logs=True)
+    result = await client.get_resource(tid=environment, id=deploy_ids[0][0]["id"], logs=True)
     assert result.code == 200
     logs = {x["action"]: x for x in result.result["logs"]}
 
     assert "deploy" in logs
     assert logs["deploy"]["finished"] is None
-    assert logs["deploy"]["messages"] is None
-    assert logs["deploy"]["changes"] is None
-
-    # Send some logs
-    result = await aclient.resource_action_update(
-        environment,
-        resource_ids,
-        action_id,
-        "deploy",
-        status=const.ResourceState.deploying,
-        messages=[data.LogLine.log(const.LogLevel.INFO, "Test log %(a)s %(b)s", a="a", b="b")],
-    )
-    assert result.code == 200
-
-    # Get the status from a resource
-    result = await client.get_resource(tid=environment, id=resource_ids[0], logs=True)
-    assert result.code == 200
-    logs = {x["action"]: x for x in result.result["logs"]}
-
-    assert "deploy" in logs
     assert "messages" in logs["deploy"]
     assert len(logs["deploy"]["messages"]) == 1
-    assert logs["deploy"]["messages"][0]["msg"] == "Test log a b"
-    assert logs["deploy"]["finished"] is None
+    assert logs["deploy"]["messages"][0]["msg"] == "Resource deploy started on agent vm1, setting status to deploying"
     assert logs["deploy"]["changes"] is None
 
     # Finish the deploy
     now = datetime.now()
-    changes = {x: {"owner": {"old": "root", "current": "inmanta"}} for x in resource_ids}
-    result = await aclient.resource_action_update(environment, resource_ids, action_id, "deploy", finished=now, changes=changes)
-    assert result.code == 400
-
-    result = await aclient.resource_action_update(
-        environment, resource_ids, action_id, "deploy", status=const.ResourceState.deployed, finished=now, changes=changes
-    )
-    assert result.code == 200
+    for res, action_id in deploy_ids:
+        rid = Id.parse_id(res["id"])
+        await update_manager.send_deploy_done(
+            attribute_hash=util.make_attribute_hash(resource_id=rid.resource_str(), attributes=res),
+            result=executor.DeployReport(
+                rvid=rid.resource_version_str(),
+                action_id=action_id,
+                resource_state=const.HandlerResourceState.deployed,
+                messages=[],
+                changes={"attr1": AttributeStateChange(current=None, desired="test")},
+                change=const.Change.purged,
+            ),
+            state=state.ResourceState(
+                compliance=state.Compliance.COMPLIANT,
+                last_handler_run=state.HandlerResult.SUCCESSFUL,
+                blocked=state.Blocked.NOT_BLOCKED,
+                last_deployed=now,
+                last_handler_run_compliant=True,
+            ),
+            started=now,
+            finished=now,
+        )
     assert await clienthelper.done_count() == 10
 
 
@@ -546,20 +388,64 @@ async def test_get_resource_on_invalid_resource_id(server, client, environment) 
     assert f"{invalid_resource_version_id} is not a valid resource version id" in result.result["message"]
 
 
+async def get_module_code_row_counts(environment: str) -> dict[str, int]:
+    """
+    The number of rows that each of the tables holding the code of the inmanta modules has for the given environment.
+    """
+    async with data.get_session() as session:
+        return {
+            table.__tablename__: (
+                await session.execute(
+                    select(func.count()).select_from(table).where(table.environment == uuid.UUID(environment))
+                )
+            ).scalar_one()
+            for table in (data.AgentModules, data.ConfigurationModelModules, data.InmantaModule, data.ModuleFiles)
+        }
+
+
 @pytest.mark.parametrize("no_agent", [True])
 async def test_clear_environment(client, server, clienthelper, environment):
     """
     Test clearing out an environment
     """
+    module = await make_inmanta_module(
+        client,
+        name="test",
+        version="abc",
+        python_files={"inmanta_plugins/test/dummy_file.py": "file content"},
+        load_on_agents=["agent1"],
+    )
     version = await clienthelper.get_version()
     result = await client.put_version(
-        tid=environment, version=version, resources=[], unknowns=[], version_info={}, compiler_version=get_compiler_version()
+        tid=environment,
+        version=version,
+        # A resource for the agent the module is registered for: an agent only exists once a resource is assigned to it.
+        resources=[
+            {
+                "id": f"test::Test[agent1,name=test],v={version}",
+                "purged": False,
+                "requires": [],
+                "name": "test",
+            }
+        ],
+        unknowns=[],
+        version_info={},
+        module_version_info={module.name: module},
     )
     assert result.code == 200
 
-    result = await client.get_environment(id=environment, versions=10)
+    result = await client.environment_get(id=environment)
     assert result.code == 200
-    assert len(result.result["environment"]["versions"]) == 1
+    versions = await client.list_versions(tid=environment)
+    assert versions.code == 200
+    assert versions.result["count"] == 1
+
+    assert await get_module_code_row_counts(environment) == {
+        "agent_modules": 1,
+        "configurationmodel_modules": 1,
+        "inmanta_module": 1,
+        "module_files": 3,  # The dummy file, the setup.cfg and the pyproject.toml of the module
+    }
 
     # trigger multiple compiles and wait for them to complete in order to test cascade deletion of collapsed compiles (#2350)
     result = await client.notify_change_get(id=environment)
@@ -586,9 +472,195 @@ async def test_clear_environment(client, server, clienthelper, environment):
 
     assert not os.path.exists(env_dir)
 
-    result = await client.get_environment(id=environment, versions=10)
+    result = await client.list_desired_state_versions(tid=environment)
     assert result.code == 200
-    assert len(result.result["environment"]["versions"]) == 0
+    assert len(result.result["data"]) == 0
+    versions = await client.list_versions(tid=environment)
+    assert versions.code == 200
+    assert versions.result["count"] == 0
+
+    assert await get_module_code_row_counts(environment) == {
+        "agent_modules": 0,
+        "configurationmodel_modules": 0,
+        "inmanta_module": 0,
+        "module_files": 0,
+    }
+
+
+@pytest.mark.parametrize("no_agent", [True])
+async def test_delete_version_cleans_up_module_code(client, server, environment, project_default) -> None:
+    """
+    Deleting a model version cleans up the code of the inmanta modules it used, except for the modules that are still
+    used by another model version. A module version is shared by every model version that uses it, so it can only be
+    deleted along with the last one. The cleanup stays within the environment of the deleted version: the same module
+    version in another environment is a module of its own, with its own rows. A module that no agent loads is pinned by
+    the model version like any other, and is cleaned up along with it.
+    """
+    # A second environment registering the very same module versions: its rows differ from the ones of the first
+    # environment in nothing but their environment column.
+    result = await client.create_environment(project_id=project_default, name="other")
+    assert result.code == 200
+    other_environment = result.result["environment"]["id"]
+
+    # Keep every version unreleased: delete_version refuses to delete the active version.
+    for env in (environment, other_environment):
+        result = await client.set_setting(tid=env, id=AUTO_DEPLOY, value="false")
+        assert result.code == 200
+
+    shared_module = await make_inmanta_module(
+        client,
+        name="shared",
+        version="abc",
+        python_files={"inmanta_plugins/shared/dummy_file.py": "shared file content"},
+        load_on_agents=["agent1"],
+    )
+    dropped_module = await make_inmanta_module(
+        client,
+        name="dropped",
+        version="def",
+        python_files={"inmanta_plugins/dropped/dummy_file.py": "dropped file content"},
+        load_on_agents=["agent1"],
+    )
+    # An editable install module that no agent loads: it is installed on every agent of the versions that use it, so
+    # such a version pins it, but it gets no load registration.
+    unloaded_module = await make_inmanta_module(
+        client,
+        name="unloaded",
+        version="ghi",
+        python_files={"inmanta_plugins/unloaded/dummy_file.py": "unloaded file content"},
+        load_on_agents=[],
+    )
+
+    async def put_version(tid: str, modules: Sequence[InmantaModuleDTO]) -> int:
+        result = await client.reserve_version(tid=tid)
+        assert result.code == 200
+        version = result.result["data"]
+        result = await client.put_version(
+            tid=tid,
+            version=version,
+            resources=[
+                {
+                    "id": f"test::Test[agent1,name=test],v={version}",
+                    "purged": False,
+                    "requires": [],
+                    "name": "test",
+                }
+            ],
+            unknowns=[],
+            version_info={},
+            module_version_info={module.name: module for module in modules},
+            pip_config=data.PipConfig(),
+        )
+        assert result.code == 200, result.result
+        return version
+
+    version_1 = await put_version(environment, [shared_module])
+    version_2 = await put_version(environment, [shared_module, dropped_module, unloaded_module])
+    other_version = await put_version(other_environment, [shared_module, dropped_module])
+
+    # A module registered for no model version at all: the shape of the rows that leaked before this cleanup existed.
+    leaked_module = await make_inmanta_module(
+        client,
+        name="leaked",
+        version="jkl",
+        python_files={"inmanta_plugins/leaked/dummy_file.py": "leaked file content"},
+        load_on_agents=[],
+    )
+    async with data.Environment.get_connection() as connection:
+        for env in (environment, other_environment):
+            await data.InmantaModule.register_modules(
+                environment=uuid.UUID(env), modules={leaked_module.name: leaked_module}, connection=connection
+            )
+
+    assert await get_module_code_row_counts(environment) == {
+        # 1 row per (cm, module_name, agent), for the modules that agent loads: the "unloaded" module has none
+        "agent_modules": 3,  # [(v1, shared, agent1), (v2, shared, agent1), (v2, dropped, agent1)]
+        "configurationmodel_modules": 4,  # 1 row per (cm, module_name): [(v1, shared), (v2, shared), (v2, dropped),
+        # (v2, unloaded)]
+        "inmanta_module": 4,  # 1 row per (module_name, module_version): [(shared, abc), (dropped, def),
+        # (unloaded, ghi), (leaked, jkl)]
+        "module_files": 12,  # 1 dummy file, 1 setup.cfg and 1 pyproject.toml per (module_name, module_version):
+        # [(shared, abc), (dropped, def), (unloaded, ghi), (leaked, jkl)]
+    }
+    assert await get_module_code_row_counts(other_environment) == {
+        "agent_modules": 2,  # 1 row per (cm, module_name, agent):
+        # [(other_version, shared, agent1), (other_version, dropped, agent1)]
+        "configurationmodel_modules": 2,  # 1 row per (cm, module_name): [(other_version, shared), (other_version, dropped)]
+        "inmanta_module": 3,  # 1 row per (module_name, module_version): [(shared, abc), (dropped, def), (leaked, jkl)]
+        "module_files": 9,  # 1 dummy file, 1 setup.cfg and 1 pyproject.toml per (module_name, module_version):
+        # [(shared, abc), (dropped, def), (leaked, jkl)]
+    }
+
+    # Version 1 still uses the "shared" module, so only the code of the "dropped", "unloaded" and "leaked" modules are
+    # cleaned up.
+    result = await client.delete_version(tid=environment, id=version_2)
+    assert result.code == 200
+    assert await get_module_code_row_counts(environment) == {
+        "agent_modules": 1,  # 1 row per (cm, module_name, agent): [(v1, shared, agent1)]
+        "configurationmodel_modules": 1,  # 1 row per (cm, module_name): [(v1, shared)]
+        "inmanta_module": 1,  # 1 row per (module_name, module_version): [(shared, abc)]
+        "module_files": 3,  # 1 dummy file, 1 setup.cfg and 1 pyproject.toml per (module_name, module_version):
+        # [(shared, abc)]
+    }
+    # The other environment is left alone, "leaked" module included.
+    assert await get_module_code_row_counts(other_environment) == {
+        "agent_modules": 2,
+        "configurationmodel_modules": 2,
+        "inmanta_module": 3,  # All unchanged, as expected
+        "module_files": 9,
+    }
+
+    # The last version of the other environment: all of its code goes, and none of the code of the first environment.
+    result = await client.delete_version(tid=other_environment, id=other_version)
+    assert result.code == 200
+    assert await get_module_code_row_counts(environment) == {
+        "agent_modules": 1,
+        "configurationmodel_modules": 1,
+        "inmanta_module": 1,  # All unchanged, as expected
+        "module_files": 3,
+    }
+    assert await get_module_code_row_counts(other_environment) == {
+        "agent_modules": 0,
+        "configurationmodel_modules": 0,
+        "inmanta_module": 0,  # Nothing left, the modules used by other_version were cleaned up, as well as the "leaked" module
+        "module_files": 0,
+    }
+
+    # Add a second version for the shared module, to make sure deletion is scoped per module version:
+    shared_module_xyz = await make_inmanta_module(
+        client,
+        name="shared",
+        version="XYZ",
+        python_files={"inmanta_plugins/shared/dummy_file.py": "updated shared file content"},
+        load_on_agents=["agent1"],
+    )
+    version_3 = await put_version(environment, [shared_module_xyz])
+
+    assert await get_module_code_row_counts(environment) == {
+        "agent_modules": 2,  # 1 row per (cm, module_name, agent): [(v1, shared, agent1), (v3, shared, agent1)]
+        "configurationmodel_modules": 2,  # 1 row per (cm, module_name): [(v1, shared), (v3, shared)]
+        "inmanta_module": 2,  # 1 row per (module_name, module_version): [(shared, abc), (shared, xyz)]
+        "module_files": 6,  # 1 dummy file, 1 setup.cfg and 1 pyproject.toml per (module_name, module_version):
+        # [(shared, abc), (shared, xyz)]
+    }
+    result = await client.delete_version(tid=environment, id=version_3)
+    assert result.code == 200
+    assert await get_module_code_row_counts(environment) == {
+        "agent_modules": 1,
+        "configurationmodel_modules": 1,
+        "inmanta_module": 1,  # Only v1, shared should remain
+        "module_files": 3,
+    }
+
+    # The last version using the "shared" module: its code goes as well.
+    result = await client.delete_version(tid=environment, id=version_1)
+    assert result.code == 200
+    assert await get_module_code_row_counts(environment) == {
+        "agent_modules": 0,
+        "configurationmodel_modules": 0,
+        "inmanta_module": 0,
+        "module_files": 0,
+    }
 
 
 async def test_tokens(server_multi, client_multi, environment_multi, request):
@@ -600,7 +672,7 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
         return
 
     test_token = client_multi._transport_instance.token
-    token = await client_multi.create_token(environment_multi, ["api"], idempotent=True)
+    token = await client_multi.create_token(environment_multi, ["compiler"], idempotent=True)
     jot = token.result["token"]
 
     assert jot != test_token
@@ -608,10 +680,10 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
     client_multi._transport_instance.token = jot
 
     # try to access a non environment call (global)
-    result = await client_multi.list_environments()
-    assert result.code == 403
+    result = await client_multi.stat_file(id="test")
+    assert result.code == 404
 
-    result = await client_multi.list_versions(environment_multi)
+    result = await client_multi.list_params(environment_multi)
     assert result.code == 200
 
     token = await client_multi.create_token(environment_multi, ["agent"], idempotent=True)
@@ -626,40 +698,6 @@ async def test_token_without_auth(server, client, environment):
     """Generating a token when auth is not enabled is not allowed"""
     token = await client.create_token(environment, ["api"], idempotent=True)
     assert token.code == 400
-
-
-async def test_batched_code_upload(
-    server_multi, client_multi, sync_client_multi, environment_multi, agent_multi, snippetcompiler
-):
-    """Test uploading all code definitions at once"""
-    snippetcompiler.setup_for_snippet(
-        """
-    import std::testing
-    f = std::testing::NullResource(name="test")
-    """
-    )
-    version, _ = await snippetcompiler.do_export_and_deploy(do_raise=False)
-
-    code_manager = loader.CodeManager()
-
-    for type_name, resource_definition in resources.resource.get_resources():
-        code_manager.register_code(type_name, resource_definition)
-
-    for type_name, handler_definition in handler.Commander.get_providers():
-        code_manager.register_code(type_name, handler_definition)
-
-    await asyncio.get_event_loop().run_in_executor(
-        None, lambda: upload_code(sync_client_multi, environment_multi, version, code_manager)
-    )
-
-    for name, source_info in code_manager.get_types():
-        assert len(source_info) >= 2
-        for info in source_info:
-            # fetch the code from the server
-            response = await agent_multi._client.get_file(info.hash)
-            assert response.code == 200
-            source_code = base64.b64decode(response.result["content"])
-            assert info.content == source_code
 
 
 @pytest.mark.parametrize("auto_start_agent", [True])
@@ -695,20 +733,6 @@ async def test_resource_action_log(server, client, environment, clienthelper, sn
         parts = contents.split(" ")
         # Date and time
         parser.parse(f"{parts[0]} {parts[1]}")
-
-
-async def test_invalid_sid(server, client, environment):
-    """
-    Verify that API endpoints, that should only be called by an agent, return an HTTP 400
-    if they are called without a session id.
-    """
-    res = await client.discovered_resource_create(
-        tid=environment,
-        discovered_resource_id="test::Test[agent1,attr=val]",
-        discovery_resource_id="test::Test[agent1,attr=other_val]",
-    )
-    assert res.code == 400
-    assert res.result["message"] == "Invalid request: this is an agent to server call, it should contain an agent session id"
 
 
 @pytest.mark.parametrize("tz_aware_timestamp", [True, False])
@@ -764,90 +788,200 @@ async def test_server_logs_address(server_config, caplog, async_finalizer):
         log_contains(caplog, "protocol.rest", logging.INFO, f"Server listening on {address}:")
 
 
-class MockConnection:
-    """
-    Mock connection class to simulate an asyncpg connection.
-    This class includes a close method to mimic closing a database connection.
-    """
-
-    async def close(self, timeout: int) -> None:
-        return
-
-
-@pytest.mark.parametrize("db_wait_time", ["20", "0"])
-async def test_bootloader_db_wait(monkeypatch, tmpdir, caplog, db_wait_time: str) -> None:
-    """
-    Tests the Inmanta server bootloader's behavior with respect to waiting for the database to be ready before proceeding
-    with the startup, based on the 'db_wait_time' configuration.
-    """
-    state_dir: str = tmpdir.mkdir("state_dir").strpath
-    config.Config.set("database", "wait_time", db_wait_time)
-    config.Config.set("config", "state-dir", state_dir)
-
-    state = {"first_connect": True}
-
-    async def mock_asyncpg_connect(*args, **kwargs) -> MockConnection:
-        """
-        Mock function to replace asyncpg.connect.
-        Will raise an Exception on the first invocation.
-        """
-        if state["first_connect"]:
-            state["first_connect"] = False
-            raise Exception("Connection failure")
-        else:
-            return MockConnection()
-
-    async def mock_start(self) -> None:
-        """Mocks the call to self.restserver.start()."""
-        return
-
-    monkeypatch.setattr("inmanta.server.protocol.Server.start", mock_start)
-    monkeypatch.setattr("asyncpg.connect", mock_asyncpg_connect)
-    ibl: InmantaBootloader = InmantaBootloader(configure_logging=True)
-    caplog.set_level(logging.INFO)
-    caplog.clear()
-    start_task: asyncio.Task = asyncio.create_task(ibl.start())
-    await start_task
-
-    if db_wait_time != "0":
-        log_contains(caplog, "inmanta.server.bootloader", logging.INFO, "Waiting for database to be up.")
-        log_contains(caplog, "inmanta.server.bootloader", logging.INFO, "Successfully connected to the database.")
-    else:
-        # If db_wait_time is "0", the wait_for_db method is not called,
-        # hence "Successfully connected to the database." log message will not appear.
-        log_doesnt_contain(caplog, "inmanta.server.bootloader", logging.INFO, "Successfully connected to the database.")
-
-    log_contains(caplog, "inmanta.server.server", logging.INFO, "Starting server endpoint")
-
-    await ibl.stop(timeout=20)
+@pytest.fixture
+async def postgresql_version_from_db(postgresql_client) -> AsyncIterator[PostgreSQLVersion]:
+    yield await PostgreSQLVersion.from_database(postgresql_client)
 
 
 @pytest.mark.parametrize("db_wait_time", ["2", "0"])
-async def test_bootloader_connect_running_db(server_config, postgres_db, caplog, db_wait_time: str):
+@pytest.mark.parametrize("minimal_pg_version", [0, sys.maxsize])
+async def test_bootloader_connect_running_db(
+    tmp_path,
+    server_config,
+    postgres_db,
+    caplog,
+    db_wait_time: str,
+    minimal_pg_version: int,
+    postgresql_version_from_db,
+    postgresql_client,
+    hard_clean_db,
+    hard_clean_db_post,
+    get_tables_in_db,
+):
     """
     Tests that the bootloader can connect to a database and can start for both wait_up values
     """
     config.Config.set("database", "wait_time", db_wait_time)
-    ibl: InmantaBootloader = InmantaBootloader(configure_logging=True)
-    caplog.clear()
-    caplog.set_level(logging.INFO)
-    await ibl.start()
-    await ibl.stop(timeout=20)
 
-    if db_wait_time != "0":
-        log_contains(caplog, "inmanta.server.bootloader", logging.INFO, "Successfully connected to the database.")
-    else:
-        # If db_wait_time is "0", the wait_for_db method is not called,
-        # hence "Successfully connected to the database." log message will not appear.
-        log_doesnt_contain(caplog, "inmanta.server.bootloader", logging.INFO, "Successfully connected to the database.")
-    log_contains(caplog, "inmanta.server.server", logging.INFO, "Starting server endpoint")
+    required_version = write_compatibility_json_file(dir=tmp_path, minimal_pg_version=minimal_pg_version)
+    ibl: InmantaBootloader = InmantaBootloader(configure_logging=True)
+
+    caplog.clear()
+    caplog.set_level(logging.DEBUG)
+
+    async def check_db_schema(check_empty: bool = False):
+        table_names = await get_tables_in_db()
+        if check_empty:
+            assert table_names == []
+        else:
+            # Arbitrary check on some "stable" tables in core schema
+            assert "compile" in table_names
+            assert "resource_persistent_state" in table_names
+
+    await check_db_schema(check_empty=True)
+
+    def _check_database_connectivity_logs():
+        if db_wait_time == "0":
+            # If db_wait_time is "0", the wait_for_db method is not called,
+            # hence "Successfully connected to the database." log message will not appear.
+            log_doesnt_contain(
+                caplog,
+                "inmanta.server.services.databaseservice",
+                logging.INFO,
+                "Successfully reached database '%s' at %s:%s."
+                % (
+                    config.Config.get("database", "name"),
+                    config.Config.get("database", "host"),
+                    config.Config.get("database", "port"),
+                ),
+            )
+            log_contains(
+                caplog,
+                "inmanta.server.services.databaseservice",
+                logging.DEBUG,
+                "Not waiting until the database server is up because database.wait_time option is set to 0.",
+            )
+        else:
+            log_contains(
+                caplog,
+                "inmanta.server.services.databaseservice",
+                logging.INFO,
+                "Successfully reached database '%s' at %s:%s."
+                % (
+                    config.Config.get("database", "name"),
+                    config.Config.get("database", "host"),
+                    config.Config.get("database", "port"),
+                ),
+            )
+        log_contains(
+            caplog,
+            "inmanta.server.services.databaseservice",
+            logging.INFO,
+            "Database replication is not active: couldn't find any standby server directly connected to the primary. "
+            "If you intend to use database replication, please check the status and the configuration "
+            "of the cluster before restarting the Inmanta server (More info in the 'HA setup' section of the "
+            "documentation).",
+        )
+
+    try:
+        if minimal_pg_version == sys.maxsize:
+            unsupported_pg_version_error = (
+                f"The database at {postgres_db.host} is using PostgreSQL version "
+                f"{postgresql_version_from_db}. This version is not supported by this "
+                "version of the Inmanta orchestrator. Please make sure to update to PostgreSQL "
+                f"{required_version}."
+            )
+
+            with pytest.raises(ServerStartFailure) as exc_info:
+                await ibl.start()
+                _check_database_connectivity_logs()
+                assert unsupported_pg_version_error in str(exc_info.value)
+
+            # Check schema was not updated:
+            await check_db_schema(check_empty=True)
+            return
+
+        else:
+            await ibl.start()
+            _check_database_connectivity_logs()
+            log_contains(
+                caplog,
+                "inmanta.server.services.databaseservice",
+                logging.INFO,
+                f"Database is running PostgreSQL server version {postgresql_version_from_db}.",
+            )
+
+        log_contains(
+            caplog,
+            "inmanta.server.services.databaseservice",
+            logging.INFO,
+            "Successfully checked database before server start.",
+        )
+        log_contains(caplog, "inmanta.server.server", logging.INFO, "Starting server endpoint")
+
+        # Check schema was populated:
+        await check_db_schema(check_empty=False)
+
+    finally:
+        await ibl.stop(timeout=20)
+
+
+async def test_bootloader_start_invalid_compatibility_file(tmp_path, server_config, postgres_db, caplog):
+    """
+    Make sure a proper exception is raised when an invalid compatibility file is
+    being used during server startup.
+    """
+
+    # Write an invalid compatibility file (i.e. no 'system_requirements->postgres_version' section)
+    json_data = {}
+    compatibility_file = os.path.join(tmp_path, "compatibility.json")
+    with open(compatibility_file, "w", encoding="utf-8") as fh:
+        json.dump(json_data, fh)
+    config.Config.set("server", "compatibility_file", compatibility_file)
+
+    ibl: InmantaBootloader = InmantaBootloader(configure_logging=True)
+
+    caplog.set_level(logging.INFO)
+
+    try:
+        invalid_compatibility_file_error = (
+            "Invalid compatibility file schema. Missing 'system_requirements.postgres_version' section in file: %s"
+            % compatibility_file
+        )
+
+        with pytest.raises(ServerStartFailure) as exc_info:
+            await ibl.start()
+            assert invalid_compatibility_file_error in str(exc_info.value)
+
+    finally:
+        await ibl.stop(timeout=20)
+
+
+async def test_bootloader_start_no_compatibility_file(tmp_path, server_config, postgres_db, caplog, postgresql_version_from_db):
+    """
+    Make sure the minimal postgres version compatibility check is disabled
+    when no compatibility file is set.
+    """
+
+    ibl: InmantaBootloader = InmantaBootloader(configure_logging=True)
+
+    caplog.set_level(logging.DEBUG)
+
+    try:
+        await ibl.start()
+        log_contains(
+            caplog,
+            "inmanta.server.services.databaseservice",
+            logging.DEBUG,
+            "Not waiting until the database server is up because database.wait_time option is set to 0.",
+        )
+        log_contains(
+            caplog,
+            "inmanta.server.services.databaseservice",
+            logging.INFO,
+            f"Database is running PostgreSQL server version {postgresql_version_from_db}",
+        )
+
+        log_contains(caplog, "inmanta.server.server", logging.INFO, "Starting server endpoint")
+
+    finally:
+        await ibl.stop(timeout=20)
 
 
 async def test_get_resource_actions(postgresql_client, client, clienthelper, server, environment, null_agent):
     """
     Test querying resource actions via the API
     """
-    aclient = null_agent._client
 
     agentmanager = server.get_slice(SLICE_AGENT_MANAGER)
     await retry_limited(lambda: len(agentmanager.sessions) == 1, 10)
@@ -867,7 +1001,6 @@ async def test_get_resource_actions(postgresql_client, client, clienthelper, ser
                 "purged": False,
                 "reload": False,
                 "requires": [],
-                "version": version,
             }
         )
 
@@ -886,7 +1019,6 @@ async def test_get_resource_actions(postgresql_client, client, clienthelper, ser
             "purged": False,
             "reload": False,
             "requires": [],
-            "version": version,
         }
     )
 
@@ -896,7 +1028,7 @@ async def test_get_resource_actions(postgresql_client, client, clienthelper, ser
         resources=resources,
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert res.code == 200
 
@@ -907,24 +1039,26 @@ async def test_get_resource_actions(postgresql_client, client, clienthelper, ser
     resource_ids_created = [resources[-1]["id"]]
 
     # Start the deploy
-    action_id = uuid.uuid4()
     now = datetime.now().astimezone()
-    result = await aclient.resource_action_update(
-        environment,
-        resource_ids_created,
-        action_id,
-        "deploy",
-        now,
-        status=const.ResourceState.deploying,
-        change=const.Change.created,
-    )
-    assert result.code == 200
+    env = uuid.UUID(environment)
+    update_manager = persistence.ToDbUpdateManager(client, env)
+    action_id = uuid.uuid4()
+    await update_manager.send_in_progress(action_id, Id.parse_id(resource_ids_created[0]))
+    # The change of the resource action generated by the `send_in_progress` is only
+    # populated when we call `send_deploy_done`, this is a shortcut for testing purposes
+    ra = await data.ResourceAction.get_one(environment=env, action_id=action_id)
+    await ra.update_fields(change=const.Change.created)
 
     action_id = uuid.uuid4()
-    result = await aclient.resource_action_update(
-        environment, resource_ids_nochange, action_id, "deploy", now, status=const.ResourceState.deploying
-    )
-    assert result.code == 200
+    await data.ResourceAction(
+        environment=env,
+        version=version,
+        resource_version_ids=resource_ids_nochange,
+        action_id=uuid.uuid4(),
+        action=const.ResourceAction.deploy,
+        change=const.Change.nochange,
+        started=now,
+    ).insert()
 
     # Get the status from a resource
     result = await client.get_resource_actions(tid=environment)
@@ -992,13 +1126,14 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
             date=datetime.now(),
             total=1,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
+        resource_set = data.ResourceSet(environment=env.id, id=uuid.uuid4())
+        await insert_with_link_to_configuration_model(resource_set, versions=[i])
         res1 = data.Resource.new(
             environment=env.id,
             resource_version_id="std::testing::NullResource[agent1,name=motd],v=%s" % str(i),
-            status=const.ResourceState.deployed,
+            resource_set=resource_set,
             attributes={"attr": [{"a": 1, "b": "c"}], "path": "/etc/motd"},
         )
         await res1.insert()
@@ -1104,11 +1239,9 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
 
 
 @pytest.mark.parametrize("no_agent", [True])
-@pytest.mark.parametrize("method_to_use", ["send_in_progress", "resource_action_update"])
-async def test_send_in_progress(server, client, environment, agent, method_to_use: str):
+async def test_send_in_progress(server, client, environment, agent):
     """
-    Ensure that the `ToDbUpdateManager.send_in_progress()` method and the `resource_action_update()` API endpoint do the same
-    when a new deployment is reported.
+    Ensure that the `ToDbUpdateManager.send_in_progress()` method outputs the expected ResourceActions
     """
     env_id = uuid.UUID(environment)
 
@@ -1119,7 +1252,6 @@ async def test_send_in_progress(server, client, environment, agent, method_to_us
         date=datetime.now().astimezone(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -1132,38 +1264,41 @@ async def test_send_in_progress(server, client, environment, agent, method_to_us
     rvid_r3_v1 = f"{rvid_r3},v={model_version}"
 
     async def make_resource_with_last_non_deploying_status(
-        status: const.ResourceState,
         last_non_deploying_status: const.NonDeployingResourceState,
         resource_version_id: str,
         attributes: dict[str, object],
         version: int,
     ) -> None:
+        resource_set = data.ResourceSet(environment=env_id, id=uuid.uuid4())
+        await insert_with_link_to_configuration_model(resource_set, versions=[version])
         r1 = data.Resource.new(
             environment=env_id,
-            status=status,
             resource_version_id=resource_version_id,
+            resource_set=resource_set,
             attributes=attributes,
         )
         await r1.insert()
         await data.ResourcePersistentState.populate_for_version(environment=uuid.UUID(environment), model_version=version)
-        await r1.update_persistent_state(last_deploy=datetime.now(tz=UTC), last_non_deploying_status=last_non_deploying_status)
+        await data.ResourcePersistentState.update_persistent_state(
+            environment=uuid.UUID(environment),
+            resource_id=r1.resource_id,
+            last_handler_run_at=datetime.now(tz=UTC),
+            last_non_deploying_status=last_non_deploying_status,
+        )
 
     await make_resource_with_last_non_deploying_status(
-        status=const.ResourceState.skipped,
         last_non_deploying_status=const.NonDeployingResourceState.skipped,
         resource_version_id=rvid_r1_v1,
         attributes={"purge_on_delete": False, "requires": [rvid_r2, rvid_r3]},
         version=model_version,
     )
     await make_resource_with_last_non_deploying_status(
-        status=const.ResourceState.deployed,
         last_non_deploying_status=const.NonDeployingResourceState.deployed,
         resource_version_id=rvid_r2_v1,
         attributes={"purge_on_delete": False, "requires": []},
         version=model_version,
     )
     await make_resource_with_last_non_deploying_status(
-        status=const.ResourceState.failed,
         last_non_deploying_status=const.NonDeployingResourceState.failed,
         resource_version_id=rvid_r3_v1,
         attributes={"purge_on_delete": False, "requires": []},
@@ -1172,18 +1307,8 @@ async def test_send_in_progress(server, client, environment, agent, method_to_us
 
     action_id = uuid.uuid4()
 
-    if method_to_use == "send_in_progress":
-        update_manager = persistence.ToDbUpdateManager(client, env_id)
-        await update_manager.send_in_progress(action_id, resources.Id.parse_id(rvid_r1_v1))
-    else:
-        await agent._client.resource_action_update(
-            tid=env_id,
-            resource_ids=[rvid_r1_v1],
-            action_id=action_id,
-            action=const.ResourceAction.deploy,
-            started=datetime.now().astimezone(),
-            status=const.ResourceState.deploying,
-        )
+    update_manager = persistence.ToDbUpdateManager(client, env_id)
+    await update_manager.send_in_progress(action_id, Id.parse_id(rvid_r1_v1))
 
     # Ensure that both API calls result in the same behavior
     result = await client.get_resource_actions(tid=env_id)
@@ -1215,26 +1340,29 @@ async def test_send_in_progress_action_id_conflict(server, client, environment, 
         date=datetime.now().astimezone(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
     model_version = 1
     rvid_r1_v1 = ResourceVersionIdStr(f"std::testing::NullResource[agent1,name=file1],v={model_version}")
 
+    resource_set = data.ResourceSet(environment=env_id, id=uuid.uuid4())
+    await insert_with_link_to_configuration_model(resource_set, versions=[model_version])
     await data.Resource.new(
         environment=env_id,
-        status=const.ResourceState.skipped,
         resource_version_id=rvid_r1_v1,
+        resource_set=resource_set,
         attributes={"purge_on_delete": False, "requires": []},
     ).insert()
+
+    await data.ResourcePersistentState.populate_for_version(environment=uuid.UUID(environment), model_version=model_version)
 
     action_id = uuid.uuid4()
     update_manager = persistence.ToDbUpdateManager(client, env_id)
 
     async def execute_send_in_progress(expect_exception: bool, resulting_nr_resource_actions: int) -> None:
         try:
-            await update_manager.send_in_progress(action_id, resources.Id.parse_id(rvid_r1_v1))
+            await update_manager.send_in_progress(action_id, Id.parse_id(rvid_r1_v1))
         except ValueError:
             assert expect_exception
         else:
@@ -1248,14 +1376,9 @@ async def test_send_in_progress_action_id_conflict(server, client, environment, 
     await execute_send_in_progress(expect_exception=True, resulting_nr_resource_actions=1)
 
 
-@pytest.mark.parametrize(
-    "method_to_use",
-    ["send_deploy_done", "resource_action_update"],
-)
-async def test_send_deploy_done(server, client, environment, null_agent, caplog, method_to_use, clienthelper):
+async def test_send_deploy_done(server, client, environment, null_agent, caplog, clienthelper):
     """
-    Ensure that the `send_deploy_done` method behaves in the same way as the `resource_action_update` endpoint
-    when the finished field is not None.
+    Ensure that the `send_deploy_done` method emits the expected ResourceActions
     """
     result = await client.set_setting(environment, "auto_deploy", True)
     assert result.code == 200
@@ -1267,7 +1390,6 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
     attributes_r1 = {
         "name": "file1",
         "id": f"std::testing::NullResource[agent1,name=file1],v={model_version}",
-        "version": model_version,
         "purge_on_delete": False,
         "purged": True,
         "requires": [],
@@ -1287,7 +1409,7 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
 
     update_manager = persistence.ToDbUpdateManager(client, env_id)
     action_id = uuid.uuid4()
-    await update_manager.send_in_progress(action_id, resources.Id.parse_id(rvid_r1_v1))
+    await update_manager.send_in_progress(action_id, Id.parse_id(rvid_r1_v1))
 
     # Assert initial state
     result = await client.get_resource_actions(tid=env_id)
@@ -1317,41 +1439,29 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
             data.LogLine.log(level=const.LogLevel.DEBUG, msg="message", timestamp=now, keyword=123, none=None),
             data.LogLine.log(level=const.LogLevel.INFO, msg="test", timestamp=now),
         ]
-        if method_to_use == "send_deploy_done":
-            await update_manager.send_deploy_done(
-                attribute_hash=util.make_attribute_hash(resource_id=rid_r1, attributes=attributes_r1),
-                result=executor.DeployReport(
-                    rvid=rvid_r1_v1,
-                    action_id=action_id,
-                    resource_state=const.HandlerResourceState.deployed,
-                    messages=messages,
-                    changes={"attr1": AttributeStateChange(current=None, desired="test")},
-                    change=const.Change.purged,
-                ),
-                state=state.ResourceState(
-                    compliance=state.Compliance.COMPLIANT,
-                    last_deploy_result=state.DeployResult.DEPLOYED,
-                    blocked=state.Blocked.NOT_BLOCKED,
-                    last_deployed=now,
-                ),
-                started=now,
-                finished=now,
-            )
-        else:
-            result = await null_agent._client.resource_action_update(
-                tid=env_id,
-                resource_ids=[rvid_r1_v1],
+        await update_manager.send_deploy_done(
+            attribute_hash=util.make_attribute_hash(resource_id=rid_r1, attributes=attributes_r1),
+            result=executor.DeployReport(
+                rvid=rvid_r1_v1,
                 action_id=action_id,
-                action=const.ResourceAction.deploy,
-                started=None,
-                finished=now,
-                status=const.ResourceState.deployed,
+                resource_state=const.HandlerResourceState.deployed,
                 messages=messages,
-                changes={rvid_r1_v1: {"attr1": AttributeStateChange(current=None, desired="test")}},
+                changes={
+                    "attr1": AttributeStateChange(current=None, desired="test"),
+                    "attr2": AttributeStateChange(current="old", desired="new"),
+                },
                 change=const.Change.purged,
-                send_events=True,
-            )
-            assert result.code == 200, result.result
+            ),
+            state=state.ResourceState(
+                compliance=state.Compliance.COMPLIANT,
+                last_handler_run=state.HandlerResult.SUCCESSFUL,
+                blocked=state.Blocked.NOT_BLOCKED,
+                last_deployed=now,
+                last_handler_run_compliant=True,
+            ),
+            started=now,
+            finished=now,
+        )
 
     result = await client.get_resource_actions(tid=env_id)
     assert result.code == 200, result.result
@@ -1390,7 +1500,12 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
     ]
     assert resource_action["messages"] == expected_resource_action_messages
     assert resource_action["status"] == const.ResourceState.deployed
-    assert resource_action["changes"] == {rvid_r1_v1: {"attr1": AttributeStateChange(current=None, desired="test").dict()}}
+    assert resource_action["changes"] == {
+        rvid_r1_v1: {
+            "attr1": AttributeStateChange(current=None, desired="test").dict(),
+            "attr2": AttributeStateChange(current="old", desired="new").dict(),
+        }
+    }
     assert resource_action["change"] == const.Change.purged.value
 
     result = await client.resource_details(tid=env_id, rid=rid_r1)
@@ -1419,9 +1534,10 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
             ),
             state=state.ResourceState(
                 compliance=state.Compliance.COMPLIANT,
-                last_deploy_result=state.DeployResult.DEPLOYED,
+                last_handler_run=state.HandlerResult.SUCCESSFUL,
                 blocked=state.Blocked.NOT_BLOCKED,
                 last_deployed=datetime.now().astimezone(),
+                last_handler_run_compliant=True,
             ),
             started=datetime.now().astimezone(),
             finished=datetime.now().astimezone(),
@@ -1439,40 +1555,18 @@ async def test_send_deploy_done_error_handling(server, client, environment, agen
         date=datetime.now().astimezone(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
     rvid_r1_v1 = ResourceVersionIdStr(f"std::testing::NullResource[agent1,name=file1],v={model_version}")
 
-    # Resource doesn't exist
-    with pytest.raises(ValueError) as exec_info:
-        await update_manager.send_deploy_done(
-            attribute_hash="",
-            result=executor.DeployReport(
-                rvid=rvid_r1_v1,
-                action_id=uuid.uuid4(),
-                resource_state=const.HandlerResourceState.deployed,
-                messages=[],
-                changes={},
-                change=const.Change.nochange,
-            ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_deploy_result=state.DeployResult.DEPLOYED,
-                blocked=state.Blocked.NOT_BLOCKED,
-                last_deployed=datetime.now().astimezone(),
-            ),
-            started=datetime.now().astimezone(),
-            finished=datetime.now().astimezone(),
-        )
-    assert "The resource with the given id does not exist in the given environment" in str(exec_info.value)
-
+    resource_set = data.ResourceSet(environment=env_id, id=uuid.uuid4())
+    await insert_with_link_to_configuration_model(resource_set, versions=[model_version])
     # Create resource
     await data.Resource.new(
         environment=env_id,
-        status=const.ResourceState.available,
         resource_version_id=rvid_r1_v1,
+        resource_set=resource_set,
         attributes={"purge_on_delete": False, "requires": []},
     ).insert()
 
@@ -1490,9 +1584,10 @@ async def test_send_deploy_done_error_handling(server, client, environment, agen
             ),
             state=state.ResourceState(
                 compliance=state.Compliance.COMPLIANT,
-                last_deploy_result=state.DeployResult.DEPLOYED,
+                last_handler_run=state.HandlerResult.SUCCESSFUL,
                 blocked=state.Blocked.NOT_BLOCKED,
                 last_deployed=datetime.now().astimezone(),
+                last_handler_run_compliant=True,
             ),
             started=datetime.now().astimezone(),
             finished=datetime.now().astimezone(),
@@ -1556,12 +1651,6 @@ async def test_cleanup_old_agents(server, client, env1_halted, env2_halted):
         result = await client.halt_environment(env2.id)
         assert result.code == 200
 
-    process_sid = uuid.uuid4()
-    await data.AgentProcess(hostname="localhost-dummy", environment=env1.id, sid=process_sid, last_seen=datetime.now()).insert()
-
-    id_primary = uuid.uuid4()
-    await data.AgentInstance(id=id_primary, process=process_sid, name="dummy-instance", tid=env1.id).insert()
-
     version = 1
     await data.ConfigurationModel(
         environment=env1.id,
@@ -1570,45 +1659,45 @@ async def test_cleanup_old_agents(server, client, env1_halted, env2_halted):
         total=1,
         released=True,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     ).insert()
 
     name = "file1"
     resource_id = f"std::testing::NullResource[agent4,name={name}]"
 
+    resource_set = data.ResourceSet(environment=env1.id, id=uuid.uuid4())
+    await insert_with_link_to_configuration_model(resource_set, versions=[version])
     await data.Resource.new(
-        environment=env1.id, resource_version_id=ResourceVersionIdStr(f"{resource_id},v={version}"), attributes={"name": name}
+        environment=env1.id,
+        resource_version_id=ResourceVersionIdStr(f"{resource_id},v={version}"),
+        resource_set=resource_set,
+        attributes={"name": name},
     ).insert()
 
-    # should get purged
+    # should get purged: not used by any resource
     await data.Agent(
         environment=env1.id,
         name="agent1",
         paused=False,
-        id_primary=None,
     ).insert()
-    # should not get purged as the id_primary is set -> not down
-    await data.Agent(environment=env1.id, name="agent2", paused=False, id_primary=id_primary).insert()
+    # should get purged: not used by any resource
+    await data.Agent(environment=env1.id, name="agent2", paused=False).insert()
     # should not get purged as it is used in a version of the ConfigurationModel
     await data.Agent(
         environment=env1.id,
         name="agent4",
         paused=False,
-        id_primary=None,
     ).insert()
     # agent with "agent2" as name but in another env will get purged:
     await data.Agent(
         environment=env2.id,
         name="agent2",
         paused=False,
-        id_primary=None,
     ).insert()
     # agent with "agent1" as name but in another env will get purged:
     await data.Agent(
         environment=env2.id,
         name="agent1",
         paused=False,
-        id_primary=None,
     ).insert()
 
     agents_before_purge = await data.Agent.get_list()
@@ -1617,74 +1706,16 @@ async def test_cleanup_old_agents(server, client, env1_halted, env2_halted):
     await server.get_slice(SLICE_ORCHESTRATION)._purge_versions()
 
     agents_after_purge = [(agent.environment, agent.name) for agent in await data.Agent.get_list()]
-    number_agents_env1_after_purge = 3 if env1_halted else 2
+    # In env1: agent1 and agent2 are not used by resources -> purged (unless halted)
+    # In env1: agent4 is used by resources -> kept
+    number_agents_env1_after_purge = 3 if env1_halted else 1
     number_agents_env2_after_purge = 2 if env2_halted else 0
     assert len(agents_after_purge) == number_agents_env1_after_purge + number_agents_env2_after_purge
     if not (env1_halted or env2_halted):
         expected_agents_after_purge = [
-            (env1.id, "agent2"),
             (env1.id, "agent4"),
         ]
         assert sorted(agents_after_purge) == sorted(expected_agents_after_purge)
-
-
-async def test_serialization_attributes_of_resource_to_api(client, server, environment, clienthelper, null_agent) -> None:
-    """
-    Due to a bug, the version of a resource was always included in the attribute dictionary.
-    This issue has been patched in the database, but at the API boundary we still serve the version
-    field in the attributes dictionary for backwards compatibility. This test verifies that behavior.
-    """
-    version = await clienthelper.get_version()
-    resource_id = "test::Resource[agent1,key=key1]"
-    resources = [
-        {
-            "id": f"{resource_id},v={version}",
-            "att": "val",
-            "version": version,
-            "send_event": False,
-            "purged": False,
-            "requires": [],
-        }
-    ]
-    attributes_on_api = {k: v for k, v in resources[0].items() if k != "id"}
-    result = await client.put_version(
-        tid=environment,
-        version=version,
-        resources=resources,
-        unknowns=[],
-        version_info={},
-        compiler_version=get_compiler_version(),
-    )
-    assert result.code == 200
-
-    result = await client.release_version(tid=environment, id=version)
-    assert result.code == 200
-
-    # Verify that the version field is not present in the attributes dictionary in the database.
-    result = await data.Resource.get_list()
-    assert len(result) == 1
-    resource_dao = result[0]
-    assert "version" not in resource_dao.attributes
-
-    # Ensure that the serialization of the resource DAO contains the version field in the attributes dictionary
-    resource_dto = resource_dao.to_dto()
-    assert resource_dto.attributes["version"] == version
-    resource_dct = resource_dao.to_dict()
-    assert resource_dct["attributes"]["version"] == version
-
-    # Retrieve the resource via the API and ensure that the version field is present in the attributes dictionary
-    result = await client.resource_history(environment, resource_id)
-    assert result.code == 200
-    assert len(result.result["data"]) == 1
-    assert result.result["data"][0]["attributes"] == attributes_on_api
-
-    result = await client.versioned_resource_details(tid=environment, version=version, rid=resource_id)
-    assert result.code == 200
-    assert result.result["data"]["attributes"] == attributes_on_api, result.result["data"]
-
-    result = await client.resource_details(tid=environment, rid=resource_id)
-    assert result.code == 200
-    assert result.result["data"]["attributes"] == attributes_on_api
 
 
 @pytest.mark.parametrize("v1_partial,v2_partial", [(False, False), (False, True)])
@@ -1709,7 +1740,6 @@ async def test_put_stale_version(client, server, environment, clienthelper, capl
             {
                 "id": f"{resource_id},v={version}",
                 "att": "val",
-                "version": version,
                 "send_event": False,
                 "purged": False,
                 "requires": [],
@@ -1722,6 +1752,7 @@ async def test_put_stale_version(client, server, environment, clienthelper, capl
                 resources=resources,
                 unknowns=[],
                 version_info={},
+                module_version_info={},
             )
             assert result.code == 200
             return result.result["data"]
@@ -1732,7 +1763,7 @@ async def test_put_stale_version(client, server, environment, clienthelper, capl
                 resources=resources,
                 unknowns=[],
                 version_info={},
-                compiler_version=get_compiler_version(),
+                module_version_info={},
             )
             assert result.code == 200
             return version
@@ -1778,7 +1809,7 @@ async def test_set_fact_v2(
         resources=resources,
         unknowns=[],
         version_info={},
-        compiler_version=util.get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
 
@@ -1901,3 +1932,45 @@ async def test_delete_active_version(client, clienthelper, server, environment, 
     result = await client.delete_version(tid=environment, id=version)
     assert result.code == 400
     assert result.result["message"] == "Invalid request: Cannot delete the active version"
+
+
+def write_compatibility_json_file(dir: str, minimal_pg_version: int) -> PostgreSQLVersion:
+    compatibility_file = os.path.join(dir, "compatibility.json")
+    json_data = {"system_requirements": {"postgres_version": minimal_pg_version}}
+    with open(compatibility_file, "w", encoding="utf-8") as fh:
+        json.dump(json_data, fh)
+
+    config.Config.set("server", "compatibility_file", compatibility_file)
+
+    required_version = PostgreSQLVersion.from_compatibility_file()
+
+    return required_version
+
+
+@pytest.mark.parametrize("minimal_pg_version", [0, sys.maxsize])
+async def test_postgresqlversion_comparison(tmp_path, minimal_pg_version, postgresql_version_from_db):
+    """
+    Unit test for the PostgreSQLVersion utility class. This test checks the 'from_database' and the
+    'from_compatibility_file' constructors as well as the class' comparison operator.
+    """
+    required_version = write_compatibility_json_file(dir=tmp_path, minimal_pg_version=minimal_pg_version)
+    installed_version = postgresql_version_from_db
+
+    if minimal_pg_version == 0:
+        assert installed_version > required_version
+    else:
+        assert installed_version < required_version
+
+
+async def test_postgresqlversion(tmp_path):
+    """
+    Unit test for the PostgreSQLVersion utility class. This test checks the correct parsing and conversion of
+    the human-readable version (set in the compatibility file) into a machine-readable version by the 'from_compatibility_file'
+    constructor.
+    """
+    human_readable_input = ["13", "16.10", "17.6"]
+    expected_machine_readable_output = [130_000, 160_010, 170_006]
+
+    for _input, _output in zip(human_readable_input, expected_machine_readable_output):
+        version = write_compatibility_json_file(dir=tmp_path, minimal_pg_version=_input)
+        assert version.version == _output

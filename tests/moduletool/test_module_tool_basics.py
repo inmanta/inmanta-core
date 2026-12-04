@@ -17,17 +17,14 @@ Contact: code@inmanta.com
 """
 
 import argparse
-import logging
 import os
 import shutil
 import subprocess
 import warnings
 from collections.abc import Iterator
-from typing import Optional
 
 import py
 import pytest
-import yaml
 
 from inmanta import module
 from inmanta.module import (
@@ -36,13 +33,10 @@ from inmanta.module import (
     InvalidModuleException,
     ModuleDeprecationWarning,
     ModuleV2Metadata,
-    Project,
 )
 from inmanta.moduletool import ModuleTool
-from inmanta.parser import ParserException
-from moduletool.common import add_file, commitmodule, install_project, make_module_simple, makeproject
+from moduletool.common import add_file, make_module_simple
 from packaging import version
-from test_app_cli import app
 
 
 @pytest.fixture
@@ -55,14 +49,12 @@ def tmp_working_dir(tmpdir: py.path.local) -> Iterator[py.path.local]:
 
 def test_get_module_v1(tmp_working_dir: py.path.local):
     metadata_file: str = tmp_working_dir.join("module.yml")
-    metadata_file.write(
-        """
+    metadata_file.write("""
 name: mod
 license: ASL
 version: 1.2.3
 compiler_version: 2017.2
-        """.strip()
-    )
+        """.strip())
 
     mt = ModuleTool()
     mod: module.Module = mt.get_module()
@@ -71,8 +63,7 @@ compiler_version: 2017.2
 
 def test_get_module_v2(tmp_working_dir: py.path.local):
     metadata_file: str = tmp_working_dir.join("setup.cfg")
-    metadata_file.write(
-        """
+    metadata_file.write("""
 [metadata]
 name = inmanta-module-mod
 version = 1.2.3
@@ -85,8 +76,7 @@ install_requires =
 
   cookiecutter~=1.7.0
   cryptography>1.0,<3.5
-        """.strip()
-    )
+        """.strip())
     model_dir: py.path.local = tmp_working_dir.join("model")
     os.makedirs(str(model_dir))
     open(str(model_dir.join("_init.cf")), "w").close()
@@ -231,79 +221,6 @@ ignore = H405,H404,H302,H306,H301,H101,H801,E402,W503,E252,E203
     assert result == expected_result
 
 
-def test_module_corruption(git_modules_dir: str, modules_repo: str, tmpdir):
-    mod9 = make_module_simple(modules_repo, "mod9", [("mod10", None)], version="3.2.0")
-    add_file(mod9, "signal", "present", "third commit", minor=True)
-    add_file(mod9, "model/b.cf", "import mod9", "fourth commit", major=True)
-
-    mod10 = make_module_simple(modules_repo, "mod10", [], version="3.2.0")
-    add_file(mod10, "signal", "present", "a commit", minor=True)  # 3.3.0 (Good version)
-    # syntax error
-    add_file(mod10, "model/_init.cf", "SomeInvalidThings", "a commit", minor=True)  # 3.4.0 (Bad version)
-    # fix it
-    add_file(mod10, "model/_init.cf", "", "a commit", minor=True)  # 3.5.0 (Good version)
-    add_file(mod10, "secondsignal", "import mod9", "b commit", major=True)  # 4.0.0
-    add_file(mod10, "badsignal", "import mod9", "c commit", major=True)  # 5.0.0
-
-    p9 = makeproject(modules_repo, "proj9", [("mod9", "==3.3.0"), ("mod10", "==3.3.0")], ["mod9"])
-    commitmodule(p9, "first commit")
-
-    # setup project
-    proj = install_project(git_modules_dir, "proj9", tmpdir)
-    app(["project", "install"])
-    print(os.listdir(proj))
-
-    # unfreeze deps to allow update
-    projectyml = os.path.join(proj, "project.yml")
-    assert os.path.exists(projectyml)
-
-    with open(projectyml, encoding="utf-8") as fh:
-        pyml = yaml.safe_load(fh)
-
-    pyml["requires"] = ["mod10 == 3.4.0"]
-
-    with open(projectyml, "w", encoding="utf-8") as fh:
-        yaml.dump(pyml, fh)
-
-    # clear cache
-    Project._project = None
-
-    with pytest.raises(ParserException):
-        # mod 10 is updated to version 3.4.0 that contains a syntax error
-        app(["project", "update"])
-
-    # unfreeze deps to allow update
-    pyml["requires"] = ["mod10 == 4.0.0"]
-
-    with open(projectyml, "w", encoding="utf-8") as fh:
-        yaml.dump(pyml, fh)
-
-    # overwrite main to import unknown sub module
-    main = os.path.join(proj, "main.cf")
-    assert os.path.exists(main)
-
-    with open(main, "w", encoding="utf-8") as fh:
-        fh.write("import mod9::b")
-
-    # clear cache
-    Project._project = None
-
-    # attempt to update
-    app(["project", "update"])
-
-    # Additional output
-    Project._project = None
-    app(["modules", "list"])
-
-    # Verify
-    m9dir = os.path.join(proj, "libs", "mod9")
-    assert os.path.exists(os.path.join(m9dir, "model", "b.cf"))
-    m10dir = os.path.join(proj, "libs", "mod10")
-    assert os.path.exists(os.path.join(m10dir, "secondsignal"))
-    # should not be latest version (i.e. doesn't contain changes added in 5.0.0)
-    assert not os.path.exists(os.path.join(m10dir, "badsignal"))
-
-
 @pytest.fixture(scope="function")
 def module_without_tags(modules_repo):
     mod_no_tag = make_module_simple(modules_repo, "mod-no-tag", version="4.0.0")
@@ -353,14 +270,12 @@ def inmanta_module_v2(tmpdir):
 
 
 def test_module_version_non_pep440_complient(inmanta_module_v1):
-    inmanta_module_v1.write_metadata_file(
-        """
+    inmanta_module_v1.write_metadata_file("""
 name: mod
 license: ASL
 version: non_pep440_value
 compiler_version: 2017.2
-    """
-    )
+    """)
     with pytest.raises(InvalidModuleException) as e:
         module.ModuleV1(None, inmanta_module_v1.get_root_dir_of_module())
 
@@ -370,13 +285,11 @@ compiler_version: 2017.2
 
 
 def test_invalid_yaml_syntax_in_module_yml(inmanta_module_v1):
-    inmanta_module_v1.write_metadata_file(
-        """
+    inmanta_module_v1.write_metadata_file("""
 test:
  - first
  second
-"""
-    )
+""")
     with pytest.raises(InvalidModuleException) as e:
         module.ModuleV1(None, inmanta_module_v1.get_root_dir_of_module())
 
@@ -386,30 +299,26 @@ test:
 
 
 def test_module_requires(inmanta_module_v1):
-    inmanta_module_v1.write_metadata_file(
-        """
+    inmanta_module_v1.write_metadata_file("""
 name: mod
 license: ASL
 version: 1.0.0
 requires:
     - std
     - ip > 1.0.0
-        """
-    )
+        """)
     mod: module.Module = module.ModuleV1(None, inmanta_module_v1.get_root_dir_of_module())
     assert mod.requires() == [InmantaModuleRequirement.parse("std"), InmantaModuleRequirement.parse("ip > 1.0.0")]
 
 
 @pytest.mark.parametrize("deprecated", ["", "deprecated: true", "deprecated: false"])
 def test_module_v1_deprecation(inmanta_module_v1, deprecated):
-    inmanta_module_v1.write_metadata_file(
-        f"""
+    inmanta_module_v1.write_metadata_file(f"""
 name: mod
 license: ASL
 version: 1.0.0
 {deprecated}
-        """
-    )
+        """)
     with warnings.catch_warnings(record=True) as w:
         module.ModuleV1(None, inmanta_module_v1.get_root_dir_of_module())
         assert len(w) == 1 if deprecated == "deprecated: true" else len(w) == 0
@@ -420,14 +329,12 @@ version: 1.0.0
 
 
 def test_module_requires_single(inmanta_module_v1):
-    inmanta_module_v1.write_metadata_file(
-        """
+    inmanta_module_v1.write_metadata_file("""
 name: mod
 license: ASL
 version: 1.0.0
 requires: std > 1.0.0
-        """
-    )
+        """)
     mod: module.Module = module.ModuleV1(None, inmanta_module_v1.get_root_dir_of_module())
     assert mod.requires() == [InmantaModuleRequirement.parse("std > 1.0.0")]
 
@@ -437,15 +344,13 @@ def test_module_requires_contains_dictionary(inmanta_module_v1):
     Verify that providing a dictionary to the 'requires' field of a V1 module results in an error.
     This is a legacy format that is no longer supported.
     """
-    inmanta_module_v1.write_metadata_file(
-        """
+    inmanta_module_v1.write_metadata_file("""
 name: mod
 license: ASL
 version: 1.0.0
 requires:
     std: std > 1.0.0
-        """
-    )
+        """)
     with pytest.raises(InvalidModuleException) as e:
         module.ModuleV1(None, inmanta_module_v1.get_root_dir_of_module())
 
@@ -461,8 +366,7 @@ requires:
 
 
 def test_module_v2_metadata(inmanta_module_v2: InmantaModule) -> None:
-    inmanta_module_v2.write_metadata_file(
-        """
+    inmanta_module_v2.write_metadata_file("""
 [metadata]
 name = inmanta-module-mod1
 version = 1.2.3
@@ -475,8 +379,7 @@ install_requires =
 
   cookiecutter~=1.7.0
   cryptography>1.0,<3.5
-        """
-    )
+        """)
     mod: module.ModuleV2 = module.ModuleV2(None, inmanta_module_v2.get_root_dir_of_module())
     assert mod.metadata.name == "inmanta-module-mod1"
     assert mod.metadata.version == "1.2.3"
@@ -485,15 +388,13 @@ install_requires =
 
 @pytest.mark.parametrize("deprecated", ["", "deprecated: true", "deprecated: false"])
 def test_module_v2_deprecation(inmanta_module_v2: InmantaModule, deprecated):
-    inmanta_module_v2.write_metadata_file(
-        f"""
+    inmanta_module_v2.write_metadata_file(f"""
 [metadata]
 name = inmanta-module-mod1
 version = 1.2.3
 license = Apache 2.0
 {deprecated}
-        """
-    )
+        """)
     with warnings.catch_warnings(record=True) as w:
         module.ModuleV2(None, inmanta_module_v2.get_root_dir_of_module())
         assert len(w) == 1 if deprecated == "deprecated: true" else len(w) == 0
@@ -509,8 +410,7 @@ def test_module_v2_name_underscore(inmanta_module_v2: InmantaModule, underscore:
     Test module v2 metadata parsing with respect to module naming rules about dashes and underscores.
     """
     separator: str = "_" if underscore else "-"
-    inmanta_module_v2.write_metadata_file(
-        f"""
+    inmanta_module_v2.write_metadata_file(f"""
 [metadata]
 name = inmanta-module-my{separator}mod
 version = 1.2.3
@@ -524,8 +424,7 @@ install_requires =
   cookiecutter~=1.7.0
   cryptography>1.0,<3.5
 packages = find_namespace:
-        """
-    )
+        """)
     if underscore:
         with pytest.raises(InvalidMetadata):
             module.ModuleV2(None, inmanta_module_v2.get_root_dir_of_module())
@@ -544,8 +443,7 @@ def test_module_v2_invalid_version(inmanta_module_v2: InmantaModule, version: st
     """
     Test module v2 metadata parsing with respect to module naming rules about dashes and underscores.
     """
-    inmanta_module_v2.write_metadata_file(
-        f"""
+    inmanta_module_v2.write_metadata_file(f"""
 [metadata]
 name = inmanta-module-mymod
 version = {version}
@@ -559,8 +457,7 @@ install_requires =
   cookiecutter~=1.7.0
   cryptography>1.0,<3.5
 packages = find_namespace:
-        """
-    )
+        """)
     with pytest.raises(InvalidMetadata) as e:
         module.ModuleV2(None, inmanta_module_v2.get_root_dir_of_module())
     assert (
@@ -571,52 +468,10 @@ packages = find_namespace:
     )
 
 
-def test_module_v2_incompatible_commands(caplog, local_module_package_index: str, snippetcompiler, modules_v2_dir: str) -> None:
-    """
-    Verify that module v2 incompatible commands are reported as such.
-    """
-    # set up project with a v1 and a v2 module
-    snippetcompiler.setup_for_snippet(
-        """
-import minimalv1module
-import minimalv2module
-        """.strip(),
-        index_url=local_module_package_index,
-        python_requires=[module.InmantaModuleRequirement.parse("minimalv2module").get_python_package_requirement()],
-        autostd=False,
-    )
-
-    def verify_v2_message(command: str, args: Optional[argparse.Namespace] = None) -> None:
-        caplog.clear()
-        with caplog.at_level(logging.WARNING):
-            ModuleTool().execute(command, args if args is not None else argparse.Namespace())
-            assert "Skipping module minimalv2module: v2 modules do not support this operation." in caplog.messages
-
-    verify_v2_message("status")
-
-    verify_v2_message("push")
-
-
-def test_moduletool_create_v1(snippetcompiler_clean) -> None:
-    """
-    Verify that `inmanta module create --v1` creates a valid v1 module with expected parameters.
-    """
-    project: module.Project = snippetcompiler_clean.setup_for_snippet("", add_to_module_path=["libs"])
-    os.mkdir(os.path.join(project.path, "libs"))
-    cwd = os.getcwd()
-    try:
-        os.chdir(project.path)
-        ModuleTool().execute("create", argparse.Namespace(name="my_module", v1=True))
-        mod: module.ModuleV1 = module.ModuleV1(project=None, path=os.path.join(project.path, "libs", "my_module"))
-        assert mod.name == "my_module"
-    finally:
-        os.chdir(cwd)
-
-
 def test_moduletool_create_v2(tmp_working_dir: py.path.local) -> None:
     """
     Verify that `inmanta module create` creates a valid v2 module with expected parameters.
     """
-    ModuleTool().execute("create", argparse.Namespace(name="my_module", v1=False, no_input=True))
+    ModuleTool().execute("create", argparse.Namespace(name="my_module", no_input=True))
     mod: module.ModuleV2 = module.ModuleV2(project=None, path=str(tmp_working_dir.join("my-module")))
     assert mod.name == "my_module"

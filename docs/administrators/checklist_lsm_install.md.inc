@@ -17,7 +17,7 @@
 4. [ ] Send the new service definition to the server:
     Log onto the orchestrator and navigate to the folder for this environment.
     ```sh
-    cd /var/lib/inmanta/$envid/
+    inmanta-workon $envid
     inmanta -vvv -X export -j /tmp/dump.json -e $envid -f loader.cf --export-plugin service_entities_exporter
     ```
 5. [ ] Click `Recompile`
@@ -27,9 +27,7 @@
 8. [ ] Monitor progress
 9. [ ] Verify that automation setting are on
 
-    * `agent_trigger_method_on_auto_deploy = push_incremental_deploy`
     * `auto_deploy = true`
-    * `push_on_auto_deploy = true`
     * `server_compile = true`
 
 

@@ -26,10 +26,10 @@ import pytest
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
 from inmanta import data
-from inmanta.const import ResourceState
 from inmanta.data.model import VersionedResource
 from inmanta.server import config
 from inmanta.types import ResourceVersionIdStr
+from utils import insert_with_link_to_configuration_model
 
 
 @pytest.fixture
@@ -49,18 +49,19 @@ async def env_with_resources(server, client):
             total=1,
             released=i != 1,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 
     async def create_resource(agent: str, name: str, resource_type: str, versions: list[int], environment: UUID = env.id):
         for version in versions:
+            resource_set = data.ResourceSet(environment=environment, id=uuid.uuid4())
+            await insert_with_link_to_configuration_model(resource_set, versions=[version])
             key = f"{resource_type}[{agent},name={name}]"
             res = data.Resource.new(
                 environment=environment,
                 resource_version_id=ResourceVersionIdStr(f"{key},v={version}"),
-                attributes={"name": name, "v": version, "version": version},
-                status=ResourceState.deployed,
+                resource_set=resource_set,
+                attributes={"name": name, "v": version},
             )
             await res.insert()
 
@@ -82,7 +83,6 @@ async def env_with_resources(server, client):
         total=1,
         released=True,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
     await create_resource("agent1", "/tmp/file7", "test::File", [3], environment=env2.id)
@@ -284,10 +284,10 @@ async def test_versioned_resource_details(server, client, env_with_resources):
     resource_id = result.result["data"][0]["resource_id"]
     result = await client.versioned_resource_details(env_with_resources.id, version=2, rid=resource_id)
     assert result.code == 200
-    assert result.result["data"]["attributes"] == {"name": "/etc/file1", "v": 2, "version": 2}
+    assert result.result["data"]["attributes"] == {"name": "/etc/file1", "v": 2}
     result = await client.versioned_resource_details(env_with_resources.id, version=3, rid=resource_id)
     assert result.code == 200
-    assert result.result["data"]["attributes"] == {"name": "/etc/file1", "v": 3, "version": 3}
+    assert result.result["data"]["attributes"] == {"name": "/etc/file1", "v": 3}
     result = await client.versioned_resource_details(env_with_resources.id, version=4, rid=resource_id)
     assert result.code == 404
 

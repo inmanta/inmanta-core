@@ -24,14 +24,7 @@ from copy import deepcopy
 
 from inmanta import const
 from inmanta.agent import executor
-from inmanta.agent.executor import (
-    DeployReport,
-    DryrunReport,
-    FailedResources,
-    GetFactReport,
-    ResourceDetails,
-    ResourceInstallSpec,
-)
+from inmanta.agent.executor import DeployReport, DryrunReport, GetFactReport, InmantaModuleInstallSpec, ResourceDetails
 from inmanta.types import ResourceIdStr
 
 
@@ -70,14 +63,6 @@ class WriteBarierExecutor(executor.Executor):
     async def join(self) -> None:
         await self.delegate.join()
 
-    @property
-    def failed_resources(self) -> FailedResources:
-        return self.delegate.failed_resources
-
-    @failed_resources.setter
-    def failed_resources(self, value: FailedResources) -> None:
-        self.delegate.failed_resources = value
-
 
 class WriteBarierExecutorManager(executor.ExecutorManager[WriteBarierExecutor]):
     """Executor manager wrapping all executors in a write barier"""
@@ -86,11 +71,17 @@ class WriteBarierExecutorManager(executor.ExecutorManager[WriteBarierExecutor]):
         self.delegate = delegate
 
     async def get_executor(
-        self, agent_name: str, agent_uri: str, code: typing.Collection[ResourceInstallSpec]
+        self, agent_name: str, agent_uri: str, code: typing.Collection[InmantaModuleInstallSpec]
     ) -> WriteBarierExecutor:
         if not code:
             raise ValueError(f"{self.__class__.__name__}.get_executor() expects at least one resource install specification")
         return WriteBarierExecutor(await self.delegate.get_executor(agent_name, agent_uri, code))
+
+    def get_environment_manager(self) -> executor.VirtualEnvironmentManager | None:
+        return self.delegate.get_environment_manager()
+
+    async def stop_all_executors(self) -> list[WriteBarierExecutor]:
+        return [WriteBarierExecutor(e) for e in await self.delegate.stop_all_executors()]
 
     async def stop_for_agent(self, agent_name: str) -> list[WriteBarierExecutor]:
         return [WriteBarierExecutor(e) for e in await self.delegate.stop_for_agent(agent_name)]

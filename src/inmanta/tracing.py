@@ -25,20 +25,20 @@ LOGGER = logging.getLogger("inmanta")
 
 # We need this early to make @instrument work
 enabled = os.getenv("LOGFIRE_TOKEN", None) is not None
-try:
-    import logfire._internal.config
-    import logfire.integrations
-    import logfire.integrations.pydantic
-    import logfire.propagate
-    from opentelemetry.instrumentation.asyncpg import AsyncPGInstrumentor
+if enabled:
+    # Importing logfire costs ~200ms and pulls in opentelemetry and rich, so only do it when it is actually going to be used.
+    try:
+        import logfire._internal.config
+        import logfire.integrations
+        import logfire.integrations.pydantic
+        import logfire.propagate
+        from opentelemetry.instrumentation.asyncpg import AsyncPGInstrumentor
 
-    # Make sure we don't get warnings when it is off
-    logfire._internal.config.GLOBAL_CONFIG.ignore_no_config = True
-    enabled = os.getenv("LOGFIRE_TOKEN", None) is not None
+        # No warning when a span is created before configure() ran. Without a token nothing calls logfire, so nothing warns.
+        logfire._internal.config.GLOBAL_CONFIG.ignore_no_config = True
 
-
-except (ModuleNotFoundError, Exception):
-    enabled = False
+    except (ModuleNotFoundError, Exception):
+        enabled = False
 
 # Retaken from Logfire 1.0.1 to make sure tests pass even if logfire is not installed
 LevelName = Literal["trace", "debug", "info", "notice", "warn", "warning", "error", "fatal"]
@@ -98,15 +98,15 @@ ContextCarrier = Mapping[str, Any]
 
 def configure_logfire(service: str) -> None:
     """Configure logfire to collect telemetry from the spans and instrument libraries such as asyncpg. By default, no traces
-    will be processed and sent, this requires configuration in environemnt variables:
+    will be processed and sent, this requires configuration in environment variables:
 
     - LOGFIRE_TOKEN: This variable needs to be set to enable the exporter. When set to a https://logfire.pydantic.dev token
       the traces will be sent to logfire. Be aware that by enabling capture parameters for asyncpg and pydantic, quite some
       data will be sent to logfire. See the other options for using another trace endpoint.
-    - OTEL_RESOURCE_ATTRIBUTES: A comma separated list of attributes that are added to each trace. These can used to disinguish
-      traces from different instances, developers, ci runs, ...
+    - OTEL_RESOURCE_ATTRIBUTES: A comma separated list of attributes that are added to each trace. These can be used to
+      distinguish traces from different instances, developers, ci runs, ...
     - OTEL_EXPORTER_OTLP_PROTOCOL and OTEL_EXPORTER_OTLP_ENDPOINT: These variables can be used to send the traces to different
-      collectors. Either to aggregate before shipping them to logfire or to sent them to entirely different systems.
+      collectors. Either to aggregate before shipping them to logfire or to send them to entirely different systems.
     - OTEL_DETAILED_REPORTING: When set detailed parameters are logged such as asyncpg parameters and pydantic objects
     """
 
@@ -184,4 +184,10 @@ def instrument(
 def enable() -> None:
     """Replace dummy instrumentation with the real deal"""
     global enabled
+    # The module level import is skipped when no token is set, so make sure logfire is loaded before anything uses it.
+    import logfire._internal.config
+    import logfire.integrations.pydantic  # noqa: F401
+    import logfire.propagate  # noqa: F401
+
+    logfire._internal.config.GLOBAL_CONFIG.ignore_no_config = True
     enabled = True

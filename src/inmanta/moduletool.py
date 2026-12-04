@@ -17,9 +17,9 @@ Contact: code@inmanta.com
 """
 
 import argparse
-import configparser
 import datetime
 import enum
+import gzip
 import inspect
 import itertools
 import logging
@@ -28,14 +28,13 @@ import pathlib
 import py_compile
 import re
 import shutil
-import subprocess
 import sys
 import tarfile
 import tempfile
 import zipfile
 from argparse import ArgumentParser, RawTextHelpFormatter
 from collections import abc
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from configparser import ConfigParser
 from functools import total_ordering
 from re import Pattern
@@ -45,7 +44,6 @@ import click
 import more_itertools
 import texttable
 import yaml
-from cookiecutter.main import cookiecutter
 
 import build
 import inmanta
@@ -53,15 +51,14 @@ import inmanta.warnings
 import packaging.requirements
 import toml
 from build.env import DefaultIsolatedEnv
-from inmanta import const, env
-from inmanta.ast import CompilerException
+from inmanta import const, env, util
 from inmanta.command import CLIException, ShowUsageException
-from inmanta.const import CF_CACHE_DIR, MAX_UPDATE_ATTEMPT
+from inmanta.const import CF_CACHE_DIR
+from inmanta.dto.install import PipConfig
 from inmanta.module import (
     DummyProject,
     FreezeOperator,
     InmantaModuleRequirement,
-    InstallMode,
     InvalidMetadata,
     InvalidModuleException,
     Module,
@@ -100,37 +97,15 @@ def add_deps_check_arguments(parser: argparse.ArgumentParser) -> None:
         dest="no_strict_deps_check",
         action="store_true",
         default=False,
-        help=(
-            "When this option is enabled, only version conflicts in the direct dependencies will result in an error. "
-            "All other version conflicts will result in a warning. This option is mutually exclusive with the "
-            r"\--strict-deps-check option."
-        ),
+        help="[Deprecated] This flag is ignored. It will be removed in a future version.",
     )
     parser.add_argument(
         "--strict-deps-check",
         dest="strict_deps_check",
         action="store_true",
         default=False,
-        help=(
-            "When this option is enabled, a version conflict in any (transitive) dependency will results in an error. "
-            r"This option is mutually exclusive with the \--no-strict-deps-check option."
-        ),
+        help="[Deprecated] This flag is ignored. It will be removed in a future version.",
     )
-
-
-def get_strict_deps_check(no_strict_deps_check: bool, strict_deps_check: bool) -> Optional[bool]:
-    """
-    Perform input validation on the --no-strict-deps-check and --strict-deps-check options and
-    return True iff strict dependency checking should be used.
-    """
-    if no_strict_deps_check and strict_deps_check:
-        raise Exception("Options --no-strict-deps-check and --strict-deps-check cannot be set together")
-    if not no_strict_deps_check and not strict_deps_check:
-        # If none of the *strict_deps_check options are provided, use the value set in the project.yml file
-        return None
-    if no_strict_deps_check:
-        return False
-    return strict_deps_check
 
 
 class ModuleLikeTool:
@@ -142,7 +117,8 @@ class ModuleLikeTool:
         """
         if cmd is not None and cmd != "" and hasattr(self, cmd):
             method = getattr(self, cmd)
-            margs = inspect.getfullargspec(method).args
+            argspec = inspect.getfullargspec(method)
+            margs = [*argspec.args, *argspec.kwonlyargs]
             margs.remove("self")
             outargs = {k: getattr(args, k) for k in margs if hasattr(args, k)}
             method(**outargs)
@@ -153,8 +129,8 @@ class ModuleLikeTool:
                 msg = f"{cmd} does not exist."
             raise ShowUsageException(msg)
 
-    def get_project(self, load: bool = False, strict_deps_check: Optional[bool] = None) -> Project:
-        project = Project.get(strict_deps_check=strict_deps_check)
+    def get_project(self, load: bool = False) -> Project:
+        project = Project.get()
         if load:
             project.load()
         return project
@@ -341,6 +317,45 @@ compatible with the dependencies specified by the updated modules.
         )
         add_deps_check_arguments(update)
 
+        download = subparser.add_parser(
+            "download",
+            help="Download all dependencies of the Inmanta project from the pip index, extract them and convert them into"
+            " their source format. The extracted modules will be stored in the directory indicated by the downloadpath"
+            " option in the project.yml file or into <project-dir>/libs if the downloadpath option was not defined.",
+            parents=parent_parsers,
+        )
+        download.add_argument(
+            "--install",
+            dest="install",
+            help="Install the downloaded module in editable mode into the active Python environment.",
+            action="store_true",
+        )
+
+    def download(self, install: bool) -> None:
+        project = self.get_project()
+        downloadpath = project.downloadpath if project.downloadpath else os.path.join(project.path, "libs")
+        os.makedirs(downloadpath, exist_ok=True)
+
+        dependencies, constraints = project.get_all_dependencies_and_constraints()
+        if not dependencies:
+            return
+        converter = PythonPackageToSourceConverter()
+        paths_python_packages: list[str] = converter.download_in_source_format(
+            output_dir=downloadpath,
+            dependencies=dependencies,
+            constraints=constraints,
+            ignore_transitive_dependencies=False,
+            pip_config=project.metadata.pip,
+            override_if_already_exists=True,
+        )
+        if paths_python_packages and install:
+            env.process_env.install_for_config(
+                requirements=[],
+                constraints=[*dependencies, *constraints],
+                config=project.metadata.pip,
+                paths=[env.LocalPackagePath(path=path, editable=True) for path in paths_python_packages],
+            )
+
     def freeze(self, outfile: Optional[str], recursive: Optional[bool], operator: Optional[str]) -> None:
         """
         !!! Big Side-effect !!! sets yaml parser to be order preserving
@@ -348,10 +363,10 @@ compatible with the dependencies specified by the updated modules.
         project = self.get_project(load=True)
 
         if recursive is None:
-            recursive = project.freeze_recursive
+            recursive = project.metadata.freeze_recursive
 
         if operator is None:
-            operator = project.freeze_operator
+            operator = project.metadata.freeze_operator
 
         freeze = project.get_freeze(mode=operator, recursive=recursive)
 
@@ -384,6 +399,10 @@ compatible with the dependencies specified by the updated modules.
         project_path = os.path.join(output_dir, name)
         if os.path.exists(project_path):
             raise Exception(f"Project directory {project_path} already exists")
+        # Imported here rather than at module scope: cookiecutter pulls in requests and rich, and this module is imported
+        # for every compile while the templates are only used by this scaffolding command.
+        from cookiecutter.main import cookiecutter
+
         cookiecutter(
             "https://github.com/inmanta/inmanta-project-template.git",
             output_dir=output_dir,
@@ -395,8 +414,7 @@ compatible with the dependencies specified by the updated modules.
         """
         Install all modules the project requires.
         """
-        strict = get_strict_deps_check(no_strict_deps_check, strict_deps_check)
-        project: Project = self.get_project(load=False, strict_deps_check=strict)
+        project: Project = self.get_project(load=False)
         project.install_modules()
 
     def update(
@@ -409,91 +427,13 @@ compatible with the dependencies specified by the updated modules.
         """
         Update all modules to the latest version compatible with the given module version constraints.
         """
-        strict = get_strict_deps_check(no_strict_deps_check, strict_deps_check)
         if project is None:
             # rename var to make mypy happy
-            my_project = self.get_project(load=False, strict_deps_check=strict)
+            my_project = self.get_project(load=False)
         else:
             my_project = project
 
-        def do_update(specs: Mapping[str, Sequence[InmantaModuleRequirement]], modules: list[str]) -> None:
-            v2_modules = {module for module in modules if my_project.module_source.path_for(module) is not None}
-
-            v2_python_specs: list[inmanta.util.CanonicalRequirement] = [
-                module_spec.get_python_package_requirement()
-                for module, module_specs in specs.items()
-                for module_spec in module_specs
-                if module in v2_modules
-            ]
-            if v2_python_specs:
-                # Get known requires and add them to prevent invalidating constraints through updates
-                # These could be constraints (-c) as well, but that requires additional sanitation
-                # Because for pip not every valid -r is a valid -c
-                current_requires = my_project.get_strict_python_requirements_as_list()
-                env.process_env.install_for_config(
-                    v2_python_specs + inmanta.util.parse_requirements(current_requires),
-                    my_project.metadata.pip,
-                    upgrade=True,
-                )
-                # Invalidate ast cache so that dependencies of installed modules can be updated as well
-                my_project.invalidate_state()
-
-            for v1_module in set(modules).difference(v2_modules):
-                spec = specs.get(v1_module, [])
-                try:
-                    ModuleV1.update(my_project, v1_module, spec, install_mode=my_project.install_mode)
-                    # Invalidate the state of the updated module
-                    my_project.invalidate_state(v1_module)
-                except Exception:
-                    LOGGER.exception("Failed to update module %s", v1_module)
-
-            # Load the newly installed modules into the modules cache
-            my_project.install_modules(bypass_module_cache=True, update_dependencies=True)
-
-        attempt = 0
-        done = False
-        last_failure: Optional[CompilerException] = None
-
-        while not done and attempt < MAX_UPDATE_ATTEMPT:
-            LOGGER.info("Performing update attempt %d of %d", attempt + 1, MAX_UPDATE_ATTEMPT)
-            try:
-                loaded_mods_pre_update = {module_name: mod.version for module_name, mod in my_project.modules.items()}
-
-                # get AST
-                my_project.load_module_recursive(install=True)
-                # get current full set of requirements
-                specs: dict[str, list[InmantaModuleRequirement]] = my_project.collect_imported_requirements()
-                if module is None:
-                    modules = list(specs.keys())
-                else:
-                    modules = [module]
-                do_update(specs, modules)
-
-                loaded_mods_post_update = {module_name: mod.version for module_name, mod in my_project.modules.items()}
-                if loaded_mods_pre_update == loaded_mods_post_update:
-                    # No changes => state has converged
-                    done = True
-                else:
-                    # New modules were downloaded or existing modules were updated to a new version. Perform another pass to
-                    # make sure that all dependencies, defined in these new modules, are taken into account.
-                    last_failure = CompilerException("Module update did not converge")
-            except CompilerException as e:
-                last_failure = e
-                # model is corrupt
-                LOGGER.info("The model is not currently in an executable state, performing intermediate updates")
-                # get all specs from all already loaded modules
-                specs = my_project.collect_requirements()
-
-                if module is None:
-                    # get all loaded/partly loaded modules
-                    modules = list(my_project.modules.keys())
-                else:
-                    modules = [module]
-                do_update(specs, modules)
-            attempt += 1
-
-        if last_failure is not None and not done:
-            raise last_failure
+        my_project.install_modules(update=True)
 
 
 @stable_api
@@ -511,16 +451,22 @@ class ModuleTool(ModuleLikeTool):
         add = subparser.add_parser(
             "add",
             help=add_help_msg,
-            description=f"{add_help_msg} When executed on a project, the module is installed as well. "
-            r"Either \--v1 or \--v2 has to be set.",
+            description=f"{add_help_msg} When executed on a project, the module is installed as well.",
             parents=parent_parsers,
         )
         add.add_argument(
             "module_req",
             help="The name of the module, optionally with a version constraint.",
         )
-        add.add_argument("--v1", dest="v1", help="Add the given module as a v1 module", action="store_true")
-        add.add_argument("--v2", dest="v2", help="Add the given module as a V2 module", action="store_true")
+        add.add_argument(
+            "--v2",
+            dest="v2",
+            help=(
+                "Add the given module as a V2 module. This is currently the only supported module version."
+                " This flag is kept for backwards compatibility."
+            ),
+            action="store_true",
+        )
         add.add_argument(
             "--override",
             dest="override",
@@ -548,18 +494,6 @@ class ModuleTool(ModuleLikeTool):
         install.add_argument("-e", "--editable", action="store_true", help="Install in editable mode.")
         install.add_argument("path", nargs="?", help="The path to the module.")
 
-        subparser.add_parser(
-            "status",
-            help="Run a git status on all modules and report",
-            parents=parent_parsers,
-        )
-
-        subparser.add_parser(
-            "push",
-            help="Run a git push on all modules and report",
-            parents=parent_parsers,
-        )
-
         # not currently working
         subparser.add_parser(
             "verify",
@@ -573,37 +507,6 @@ class ModuleTool(ModuleLikeTool):
             parents=parent_parsers,
         )
         create.add_argument("name", help="The name of the module")
-        create.add_argument(
-            "--v1", dest="v1", help="Create a v1 module. By default a v2 module is created.", action="store_true"
-        )
-
-        freeze = subparser.add_parser(
-            "freeze",
-            help="Freeze all version numbers in module.yml. This command is only supported on v1 modules. On v2 modules use"
-            " the pip freeze command instead.",
-            parents=parent_parsers,
-        )
-        freeze.add_argument(
-            "-o",
-            "--outfile",
-            help="File in which to put the new module.yml, default is the existing module.yml. Use - to write to stdout.",
-            default=None,
-        )
-        freeze.add_argument(
-            "-r",
-            "--recursive",
-            help="Freeze dependencies recursively. If not set, freeze_recursive option in module.yml is used,"
-            " which defaults to False",
-            action="store_true",
-            default=None,
-        )
-        freeze.add_argument(
-            "--operator",
-            help="Comparison operator used to freeze versions, If not set, the freeze_operator option in"
-            " module.yml is used which defaults to ~=",
-            choices=[o.value for o in FreezeOperator],
-            default=None,
-        )
 
         build = subparser.add_parser(
             "build",
@@ -655,29 +558,24 @@ class ModuleTool(ModuleLikeTool):
             dest="sdist",
         )
 
-        subparser.add_parser(
-            "v1tov2",
-            help="Convert a V1 module to a V2 module in place",
-            parents=parent_parsers,
-        )
-
         release = subparser.add_parser(
             "release",
             parents=parent_parsers,
             help="Release a new stable or dev release for this module.",
-            description=r"""
+            description="""
 When a stable release is done, this command:
 
 * Does a commit that changes the current version to a stable version.
-* Adds Git release tag.
+* Adds Git release tag. When a CHANGELOG.md file is present in the root of the module directory, the changelog entries
+  for the released version are used as the tag message.
 * Does a commit that changes the current version to a development version that is one patch increment ahead of the released
   version.
 
-When a development release is done using the \--dev option, this command:
+When a development release is done using the --dev option, this command:
 
 * Does a commit that updates the current version of the module to a development version that is a patch, minor or major version
-  ahead of the previous stable release. The size of the increment is determined by the \--revision, \--patch, \--minor or
-  \--major argument (\--patch is the default). When a CHANGELOG.md file is present in the root of the module
+  ahead of the previous stable release. The size of the increment is determined by the --revision, --patch, --minor or
+  --major argument (--patch is the default). When a CHANGELOG.md file is present in the root of the module
   directory then the version number in the changelog is also updated accordingly. The changelog file is always populated with
   the associated stable version and not a development version.
             """.strip(),
@@ -722,20 +620,52 @@ When a development release is done using the \--dev option, this command:
             "this message will also be used as the commit message.",
         )
         release.add_argument("-a", "--all", dest="commit_all", help="Use commit -a", action="store_true")
+        download = subparser.add_parser(
+            "download",
+            help="Download the source distribution of an Inmanta module from a Python package repository,"
+            " extract it and convert it to its source format.",
+            parents=parent_parsers,
+        )
+        download.add_argument(
+            "module_req",
+            help="The name of the module, optionally with a version constraint.",
+        )
+        download.add_argument(
+            "--install",
+            dest="install",
+            help="Install the downloaded module in editable mode into the active Python environment.",
+            action="store_true",
+        )
+        download.add_argument(
+            "-d",
+            "--directory",
+            dest="directory",
+            help="Download the module in this directory instead of the current working directory.",
+        )
 
-    def add(self, module_req: str, v1: bool = False, v2: bool = False, override: bool = False) -> None:
+    def download(self, module_req: str, install: bool, directory: str | None) -> None:
+        if directory is None:
+            directory = os.getcwd()
+        module_requirement = InmantaModuleRequirement.parse(module_req)
+        converter = PythonPackageToSourceConverter()
+        paths_module_sources = converter.download_in_source_format(
+            output_dir=directory,
+            dependencies=[module_requirement.get_python_package_requirement()],
+            ignore_transitive_dependencies=True,
+        )
+        assert len(paths_module_sources) == 1
+        # Install in editable mode if requested
+        if install:
+            env.process_env.install_from_source(paths=[env.LocalPackagePath(path=paths_module_sources[0], editable=True)])
+
+    def add(self, module_req: str, v2: bool = True, override: bool = False) -> None:
         """
         Add a module dependency to an Inmanta module or project.
 
         :param module_req: The module to add, optionally with a version constraint.
-        :param v1: Whether the given module should be added as a V1 module or not.
         :param override: If set to True, override the version constraint when the module dependency already exists.
                          If set to False, this method raises an exception when the module dependency already exists.
         """
-        if not v1 and not v2:
-            raise CLIException("Either --v1 or --v2 has to be set", exitcode=1)
-        if v1 and v2:
-            raise CLIException("--v1 and --v2 cannot be set together", exitcode=1)
         module_like: Optional[ModuleLike] = ModuleLike.from_path(path=os.getcwd())
         if module_like is None:
             raise CLIException("Current working directory doesn't contain an Inmanta module or project", exitcode=1)
@@ -743,33 +673,25 @@ When a development release is done using the \--dev option, this command:
             module_requirement = InmantaModuleRequirement.parse(module_req)
         except packaging.requirements.InvalidRequirement:
             raise CLIException(f"'{module_req}' is not a valid requirement", exitcode=1)
-        if not override and module_like.has_module_requirement(module_requirement.key):
+        if not override and module_like.has_module_requirement(module_requirement.name):
             raise CLIException(
                 "A dependency on the given module was already defined, use --override to override the version constraint",
                 exitcode=1,
             )
+        module_like.add_module_requirement_persistent(requirement=module_requirement)
         if isinstance(module_like, Project):
             try:
-                module_like.install_module(module_requirement, install_as_v1_module=v1)
+                module_like.install_modules()
             except ModuleNotFoundException:
                 raise CLIException(
-                    f"Failed to install {module_requirement} as a {'v1' if v1 else 'v2'} module.",
+                    f"Failed to install {module_requirement}.",
                     exitcode=1,
                 )
             else:
                 # cached project might have inconsistent state after modifying the environment through another instance
                 self.get_project(load=False).invalidate_state()
-        module_like.add_module_requirement_persistent(requirement=module_requirement, add_as_v1_module=v1)
 
-    def v1tov2(self, module: str) -> None:
-        """
-        Convert a V1 module to a V2 module in place
-        """
-        mod = self.get_module(module)
-        if not isinstance(mod, ModuleV1):
-            raise ModuleVersionException(f"Expected a v1 module, but found v{mod.GENERATION.value} module")
-        ModuleConverter(mod).convert_in_place()
-
+    # The return annotation is quoted because the list method below shadows builtins.list in this class' annotation scope.
     def build(
         self,
         path: Optional[str] = None,
@@ -778,7 +700,7 @@ When a development release is done using the \--dev option, this command:
         byte_code: bool = False,
         wheel: bool = False,
         sdist: bool = False,
-    ) -> list[str]:
+    ) -> "list[str]":
         """
         Build a v2 module and return the path to the build artifact(s).
 
@@ -791,7 +713,8 @@ When a development release is done using the \--dev option, this command:
         else:
             path = os.getcwd()
 
-        module = self.construct_module(DummyProject(), path)
+        # Fail early when the path doesn't hold a module
+        self.construct_module(DummyProject(), path)
 
         if output_dir is None:
             output_dir = os.path.join(path, "dist")
@@ -807,22 +730,12 @@ When a development release is done using the \--dev option, this command:
         elif sdist:
             distributions_to_build = ["sdist"]
 
-        def _build_distribution_packages(module_dir: str) -> list[str]:
-            return [
-                V2ModuleBuilder(module_dir).build(
-                    output_dir, dev_build=dev_build, byte_code=byte_code, distribution=current_distribution, timestamp=timestamp
-                )
-                for current_distribution in distributions_to_build
-            ]
-
-        if isinstance(module, ModuleV1):
-            with tempfile.TemporaryDirectory() as tmpdir:
-                ModuleConverter(module).convert(tmpdir)
-                artifacts = _build_distribution_packages(tmpdir)
-        else:
-            artifacts = _build_distribution_packages(path)
-
-        return artifacts
+        return [
+            V2ModuleBuilder(path).build(
+                output_dir, dev_build=dev_build, byte_code=byte_code, distribution=current_distribution, timestamp=timestamp
+            )
+            for current_distribution in distributions_to_build
+        ]
 
     def get_project_for_module(self, module: str) -> Project:
         try:
@@ -853,69 +766,32 @@ When a development release is done using the \--dev option, this command:
             project = self.get_project(load=True)
             return project.get_module(module, allow_v1=True)
 
-    def get_modules(self, module: Optional[str] = None) -> list[Module]:
+    # The return annotation is quoted because the list method below shadows builtins.list in this class' annotation scope.
+    def get_modules(self, module: Optional[str] = None) -> "list[Module]":
         if module is not None:
             return [self.get_module(module)]
         else:
             return self.get_project(load=True).sorted_modules()
 
-    def create(self, name: str, v1: bool, no_input: bool = False) -> None:
+    def create(self, name: str, *, no_input: bool = False) -> None:
         """
-        Create a new module with the given name. Defaults to a v2 module.
+        Create a new module with the given name.
 
         :param name: The name for the new module.
-        :param v1: Create a v1 module instead.
-        :param no_input: Create a module with the default settings, without interaction. Only relevant for v2 modules.
+        :param no_input: Create a module with the default settings, without interaction.
         """
-        if v1:
-            self._create_v1(name)
-        else:
-            module_dir: str = name
-            if os.path.exists(module_dir):
-                raise Exception(f"Directory {module_dir} already exists")
-            cookiecutter(
-                "https://github.com/inmanta/inmanta-module-template.git",
-                no_input=no_input,
-                extra_context={"module_name": name},
-            )
+        module_dir: str = name
+        if os.path.exists(module_dir):
+            raise Exception(f"Directory {module_dir} already exists")
+        # Imported here rather than at module scope: cookiecutter pulls in requests and rich, and this module is imported
+        # for every compile while the templates are only used by this scaffolding command.
+        from cookiecutter.main import cookiecutter
 
-    def _create_v1(self, name: str) -> None:
-        project = self.get_project()
-        mod_root = project.modulepath[-1]
-        LOGGER.info("Creating new module %s in %s", name, mod_root)
-
-        mod_path = os.path.join(mod_root, name)
-
-        if os.path.exists(mod_path):
-            LOGGER.error("%s already exists.", mod_path)
-            return
-
-        os.mkdir(mod_path)
-        with open(os.path.join(mod_path, "module.yml"), "w+", encoding="utf-8") as fd:
-            fd.write(
-                """name: %(name)s
-license: ASL 2.0
-version: 0.0.1dev0"""
-                % {"name": name}
-            )
-
-        os.mkdir(os.path.join(mod_path, "model"))
-        with open(os.path.join(mod_path, "model", "_init.cf"), "w+", encoding="utf-8") as fd:
-            fd.write("\n")
-
-        with open(os.path.join(mod_path, ".gitignore"), "w+", encoding="utf-8") as fd:
-            fd.write(
-                """*.swp
-*.pyc
-*~
-.cache
-            """
-            )
-
-        subprocess.check_output(["git", "init"], cwd=mod_path)
-        subprocess.check_output(["git", "add", ".gitignore", "module.yml", "model/_init.cf"], cwd=mod_path)
-
-        LOGGER.info("Module successfully created.")
+        cookiecutter(
+            "https://github.com/inmanta/inmanta-module-template.git",
+            no_input=no_input,
+            extra_context={"module_name": name},
+        )
 
     def list(self) -> None:
         """
@@ -940,29 +816,9 @@ version: 0.0.1dev0"""
 
             generation: str = str(mod.GENERATION.name).lower()
 
-            reqv: str
-            matches: bool
-            editable: bool
-            if isinstance(mod, ModuleV1):
-                try:
-                    if project.install_mode == InstallMode.master:
-                        reqv = "master"
-                    else:
-                        release_only = project.install_mode == InstallMode.release
-                        versions = ModuleV1.get_suitable_version_for(name, specs[name], mod._path, release_only=release_only)
-                        if versions is None:
-                            reqv = "None"
-                        else:
-                            reqv = str(versions)
-                except Exception:
-                    LOGGER.exception("Problem getting version for module %s" % name)
-                    reqv = "ERROR"
-                matches = version == reqv
-                editable = True
-            else:
-                reqv = ",".join(str(req.specifier) for req in specs[name] if len(req.specifier) > 0) or "*"
-                matches = all(version in req for req in specs[name])
-                editable = mod.is_editable()
+            reqv: str = ",".join(str(req.specifier) for req in specs[name] if len(req.specifier) > 0) or "*"
+            matches: bool = all(version in req for req in specs[name])
+            editable: bool = mod.is_editable() if isinstance(mod, ModuleV2) else True
 
             table.append((name, generation, editable, version, reqv, matches))
 
@@ -987,81 +843,11 @@ version: 0.0.1dev0"""
             exitcode=1,
         )
 
-    def status(self, module: Optional[str] = None) -> None:
-        """
-        a git status on all modules and report
-        """
-        for mod in self.get_modules(module):
-            if not isinstance(mod, ModuleV1):
-                LOGGER.warning("Skipping module %s: v2 modules do not support this operation.", mod.name)
-                continue
-            mod.status()
-
-    def push(self, module: Optional[str] = None) -> None:
-        """
-        Push all modules
-        """
-        for mod in self.get_modules(module):
-            if not isinstance(mod, ModuleV1):
-                LOGGER.warning("Skipping module %s: v2 modules do not support this operation.", mod.name)
-                continue
-            mod.push()
-
     def verify(self) -> None:
         """
         Verify dependencies and frozen module versions
         """
         self.get_project(load=True)
-
-    def freeze(self, outfile: Optional[str], recursive: Optional[bool], operator: str, module: Optional[str] = None) -> None:
-        """
-        !!! Big Side-effect !!! sets yaml parser to be order preserving
-        """
-        if (module and ModuleV2.from_path(module)) or ModuleV2.from_path(os.curdir):
-            raise CLIException(
-                "The `inmanta module freeze` command is not supported on V2 modules. Use the `pip freeze` command instead.",
-                exitcode=1,
-            )
-
-        # find module
-        module_obj = self.get_module(module)
-
-        if recursive is None:
-            recursive = module_obj.freeze_recursive
-
-        if operator is None:
-            operator = module_obj.freeze_operator
-
-        if operator not in ["==", "~=", ">="]:
-            LOGGER.warning("Operator %s is unknown, expecting one of ['==', '~=', '>=']", operator)
-
-        freeze = {}
-
-        for submodule in module_obj.get_all_submodules():
-            freeze.update(module_obj.get_freeze(submodule=submodule, mode=operator, recursive=recursive))
-
-        with open(module_obj.get_metadata_file_path(), encoding="utf-8") as fd:
-            newconfig = yaml.safe_load(fd)
-
-        requires = sorted([k + " " + v for k, v in freeze.items()])
-        newconfig["requires"] = requires
-
-        close = False
-        out_fd: IO[str]
-        if outfile is None:
-            out_fd = open(module_obj.get_metadata_file_path(), "w", encoding="UTF-8")
-            close = True
-        elif outfile == "-":
-            out_fd = sys.stdout
-        else:
-            out_fd = open(outfile, "w", encoding="UTF-8")
-            close = True
-
-        try:
-            out_fd.write(yaml.dump(newconfig, default_flow_style=False, sort_keys=False))
-        finally:
-            if close:
-                out_fd.close()
 
     def _get_dev_version_with_minimal_distance_to_previous_stable_release(
         self,
@@ -1251,7 +1037,11 @@ version: 0.0.1dev0"""
                 add=[module.get_metadata_file_path()] + ([changelog.get_path()] if changelog else []),
                 raise_exc_when_nothing_to_commit=False,
             )
-            gitprovider.tag(repo=module_dir, tag=str(release_tag))
+            gitprovider.tag(
+                repo=module_dir,
+                tag=str(release_tag),
+                message=changelog.get_changelog_section_for_version(release_tag) if changelog else None,
+            )
             print(f"Tag created successfully: {release_tag}")
             # bump to the next dev version
             if isinstance(module.metadata, ModuleV2Metadata) and module.metadata.four_digit_version:
@@ -1294,15 +1084,13 @@ class Changelog:
         if os.path.exists(path):
             raise Exception(f"File {path} already exists.")
         with open(path, "w", encoding="utf-8") as fh:
-            fh.write(
-                f"""
+            fh.write(f"""
 {cls._get_top_level_header()}
 
 {cls._get_header_for_version(version)}
 
 - {changelog_message}
-            """.strip()
-            )
+            """.strip())
         return cls(path)
 
     def get_path(self) -> str:
@@ -1363,6 +1151,21 @@ class Changelog:
             fh.seek(0, 0)
             fh.write(new_content_changelog)
             fh.truncate()
+
+    def get_changelog_section_for_version(self, version: Version) -> Optional[str]:
+        """
+        Return the content of the changelog section for the given version, without the section header.
+        Returns None if the changelog doesn't contain a section for the given version or if the section is empty.
+        """
+        with open(self.path_changelog_file, encoding="utf-8") as fh:
+            content_changelog = fh.read()
+        match: Optional[re.Match[str]] = self.regex_for_changelog_line(version).search(content_changelog)
+        if match is None:
+            return None
+        # The section ends at the next section header or at the end of the file
+        next_header: Optional[re.Match[str]] = re.compile(r"^#{1,2} ", re.MULTILINE).search(content_changelog, match.end())
+        section_content: str = content_changelog[match.end() : next_header.start() if next_header else None].strip()
+        return section_content if section_content else None
 
     def _has_section_for_version(self, version: Version) -> bool:
         """
@@ -1490,13 +1293,11 @@ class DefaultIsolatedEnvCached(DefaultIsolatedEnv):
             # So we can safely use the pyproject.toml file below.
             pyproject_toml_path = os.path.join(tmp_python_project_dir, "pyproject.toml")
             with open(pyproject_toml_path, "w", encoding="utf-8") as fh:
-                fh.write(
-                    """
+                fh.write("""
 [build-system]
 requires = ["setuptools", "wheel"]
 build-backend = "setuptools.build_meta"
-                """
-                )
+                """)
             builder = build.ProjectBuilder(
                 source_dir=tmp_python_project_dir,
                 python_executable=self._isolated_env.python_executable,
@@ -1614,21 +1415,64 @@ class V2ModuleBuilder:
             LOGGER.warning("This command will overwrite setup.py to make sure a correct wheel is generated.")
 
         with open(os.path.join(build_path, "setup.py"), "w") as fd:
-            fd.write(
-                f"""
+            fd.write(f"""
 from distutils.core import setup
 from Cython.Build import cythonize
 setup(name="{ModuleV2Source.get_package_name_for(self._module.name)}",
     version="{self._module.version}",
     ext_modules=cythonize("inmanta_plugins/{self._module.name}/_cdummy.c"),
 )
-            """
-            )
+            """)
 
         # make sure cython is in the pyproject.toml
-        pyproject = ModuleConverter.get_pyproject(build_path, build_requires=["wheel", "setuptools", "cython"])
+        pyproject = self._get_pyproject(build_path, build_requires=["wheel", "setuptools", "cython"])
         with open(os.path.join(build_path, "pyproject.toml"), "w") as fh:
             fh.write(pyproject)
+
+    @classmethod
+    def _get_pyproject(cls, in_folder: str, build_requires: Optional[list[str]] = None) -> str:
+        """
+        Return the content for the pyproject.toml file in the given folder: the existing file, if any, with the given build
+        requirements added and setuptools as build backend. Comments in an existing file are lost.
+
+        :param in_folder: The folder that holds the pyproject.toml file, if it exists.
+        :param build_requires: The build requirements to add. Defaults to setuptools and wheel.
+        """
+        if build_requires is None:
+            build_requires = ["setuptools", "wheel"]
+
+        config_in = {}
+        if os.path.exists(os.path.join(in_folder, "pyproject.toml")):
+            with open(os.path.join(in_folder, "pyproject.toml")) as fh:
+                LOGGER.info("pyproject.toml file already exists, merging. This will remove all comments from the file")
+                config_in = toml.load(fh)
+
+        # Simple schema validation on relevant part
+        build_system = config_in.setdefault("build-system", {})
+        if not isinstance(build_system, dict):
+            raise CLIException(
+                f"Invalid pyproject.toml: 'build-system' should be of type dict but is of type '{type(build_system)}'",
+                exitcode=1,
+            )
+
+        requires = build_system.setdefault("requires", [])
+        if not isinstance(requires, list):
+            if isinstance(requires, str):
+                # is it a single string, convert to list
+                build_system["requires"] = [requires]
+                requires = build_system["requires"]
+            else:
+                raise CLIException(
+                    f"Invalid pyproject.toml: 'build-system.requires' should be of type list but is of type '{type(requires)}'",
+                    exitcode=1,
+                )
+
+        for req in build_requires:
+            if req not in requires:
+                requires.append(req)
+        build_system["build-backend"] = "setuptools.build_meta"
+
+        return toml.dumps(config_in)
 
     def _verify(self, build_path: str, path_distribution_pkg: str, distribution: Literal["wheel", "sdist"]) -> None:
         """
@@ -1664,7 +1508,7 @@ setup(name="{ModuleV2Source.get_package_name_for(self._module.name)}",
         if unpackaged_files:
             LOGGER.warning(
                 f"The following files are present in the {rel_path_namespace_package} directory on disk, but were not "
-                f"packaged: {list(unpackaged_files)}. Update you MANIFEST.in file if they need to be packaged."
+                f"packaged: {list(unpackaged_files)}. Update your MANIFEST.in file if they need to be packaged."
             )
 
     def _ensure_plugins(self, build_path: str) -> None:
@@ -1758,167 +1602,151 @@ setup(name="{ModuleV2Source.get_package_name_for(self._module.name)}",
             raise ModuleBuildFailedError(msg="Module build failed")
 
 
-@stable_api
-class ModuleConverter:
-    def __init__(self, module: ModuleV1) -> None:
-        self._module = module
+class PythonPackageToSourceConverter:
+    """
+    A class that offers support to download Inmanta modules in source format
+    from a Python package repository.
+    """
 
-    def convert(self, output_directory: str) -> None:
-        # validate input
-        if os.path.exists(output_directory):
-            if not os.path.isdir(output_directory):
-                raise ModuleBuildFailedError(msg=f"Given output directory is not a directory: {output_directory}")
-            if os.listdir(output_directory):
-                raise ModuleBuildFailedError(msg=f"Non-empty output directory {output_directory}")
-            os.rmdir(output_directory)
-
-        output_directory = os.path.abspath(output_directory)
-
-        # convert meta-data (also performs validation, so we do it first to fail fast)
-        setup_cfg = self.get_setup_cfg(self._module.path, warn_on_merge=False)
-
-        # copy all files
-        shutil.copytree(self._module.path, output_directory)
-
-        self._do_update(output_directory, setup_cfg, warn_on_merge=False)
-
-    def convert_in_place(self) -> None:
-        output_directory = os.path.abspath(self._module.path)
-
-        if os.path.exists(os.path.join(output_directory, "MANIFEST.in")):
-            raise CLIException("MANIFEST.in already exists, aborting. Please remove/rename this file", exitcode=1)
-
-        if os.path.exists(os.path.join(output_directory, "inmanta_plugins")):
-            raise CLIException("inmanta_plugins folder already exists, aborting. Please remove/rename this file", exitcode=1)
-
-        if os.path.exists(os.path.join(output_directory, "setup.py")):
-            raise CLIException(
-                f"Cannot convert v1 module at {output_directory} to v2 because a setup.py file is present."
-                " Please remove/rename this file",
-                exitcode=1,
-            )
-
-        setup_cfg = self.get_setup_cfg(output_directory, warn_on_merge=True)
-        self._do_update(output_directory, setup_cfg, warn_on_merge=True)
-
-    def _do_update(self, output_directory: str, setup_cfg: ConfigParser, warn_on_merge: bool = False) -> None:
-        # remove module.yaml
-        os.remove(os.path.join(output_directory, self._module.MODULE_FILE))
-        # move plugins or create
-        old_plugins = os.path.join(output_directory, "plugins")
-        new_plugins = os.path.join(output_directory, "inmanta_plugins", self._module.name)
-        if os.path.exists(new_plugins) and os.listdir(new_plugins):
-            raise ModuleBuildFailedError(
-                msg=f"Could not build module: inmanta_plugins/{self._module.name} directory already exists and is not empty"
-            )
-        if os.path.exists(new_plugins):
-            os.rmdir(new_plugins)
-        if os.path.exists(old_plugins):
-            shutil.move(old_plugins, new_plugins)
-        else:
-            os.makedirs(new_plugins)
-            with open(os.path.join(new_plugins, "__init__.py"), "w"):
-                pass
-
-        # write out pyproject.toml
-        # read before erasing
-        pyproject = self.get_pyproject(output_directory, warn_on_merge=warn_on_merge)
-        with open(os.path.join(output_directory, "pyproject.toml"), "w") as fh:
-            fh.write(pyproject)
-        # write out setup.cfg
-        with open(os.path.join(output_directory, "setup.cfg"), "w") as fh:
-            setup_cfg.write(fh)
-        # write out MANIFEST.in
-        with open(os.path.join(output_directory, "MANIFEST.in"), "w", encoding="utf-8") as fh:
-            fh.write(
-                f"""
-include inmanta_plugins/{self._module.name}/setup.cfg
-include inmanta_plugins/{self._module.name}/py.typed
-recursive-include inmanta_plugins/{self._module.name}/model *.cf
-graft inmanta_plugins/{self._module.name}/files
-graft inmanta_plugins/{self._module.name}/templates
-                """.strip()
-                + "\n"
-            )
-
-    @classmethod
-    def get_pyproject(cls, in_folder: str, warn_on_merge: bool = False, build_requires: Optional[list[str]] = None) -> str:
+    def download_in_source_format(
+        self,
+        output_dir: str,
+        dependencies: Sequence[util.CanonicalRequirement],
+        ignore_transitive_dependencies: bool,
+        constraints: Sequence[util.CanonicalRequirement] | None = None,
+        pip_config: PipConfig | None = None,
+        override_if_already_exists: bool = False,
+    ) -> list[str]:
         """
-        Adds this to the existing config
+        This method:
+            * Downloads the source distribution packages for the given
+              dependencies from a Python package repository.
+            * Extracts them.
+            * Converts them into their source format.
 
-        [build-system]
-        requires = ["setuptools", "wheel"]
-        build-backend = "setuptools.build_meta"
+        :param ignore_transitive_dependencies: False iff also download and extract the Inmanta modules
+                                               that are transitive dependencies of the given dependencies.
+        :param override_if_already_exists: True iff any directory in the output directory that already exists
+                                           will be overriden. Otherwise an exception is raised.
         """
-        if build_requires is None:
-            build_requires = ["setuptools", "wheel"]
-
-        config_in = {}
-        if os.path.exists(os.path.join(in_folder, "pyproject.toml")):
-            with open(os.path.join(in_folder, "pyproject.toml")) as fh:
-                loglevel = logging.WARNING if warn_on_merge else logging.INFO
-                LOGGER.log(
-                    level=loglevel,
-                    msg="pyproject.toml file already exists, merging. This will remove all comments from the file",
-                )
-                config_in = toml.load(fh)
-
-        # Simple schema validation on relevant part
-        build_system = config_in.setdefault("build-system", {})
-        if not isinstance(build_system, dict):
-            raise CLIException(
-                f"Invalid pyproject.toml: 'build-system' should be of type dict but is of type '{type(build_system)}'",
-                exitcode=1,
+        if not dependencies:
+            return []
+        result = []
+        with tempfile.TemporaryDirectory() as path_tmp_dir:
+            # Download the python package
+            download_dir = os.path.join(path_tmp_dir, "download")
+            os.mkdir(download_dir)
+            paths_source_packages: list[str] = self._download_source_packages(
+                dependencies=dependencies,
+                constraints=constraints,
+                ignore_transitive_dependencies=ignore_transitive_dependencies,
+                download_dir=download_dir,
+                pip_config=pip_config,
             )
+            # Extract the packages and convert to source format
+            extract_dir = os.path.join(path_tmp_dir, "extract")
+            os.mkdir(extract_dir)
+            for path_current_package in paths_source_packages:
+                inmanta_module_name: str = util.get_module_name(path_distribution_pkg=path_current_package)
+                path_extracted_pkg = self._extract_source_package(path_current_package, extract_dir)
+                self._convert_to_source_format(path_extracted_pkg, inmanta_module_name)
+                # Move to desired output directory
+                path_pkg_in_output_dir = os.path.join(output_dir, inmanta_module_name)
+                if os.path.exists(path_pkg_in_output_dir):
+                    if override_if_already_exists:
+                        shutil.rmtree(path_pkg_in_output_dir)
+                    else:
+                        raise Exception(f"Directory {path_pkg_in_output_dir} already exists")
+                shutil.move(src=path_extracted_pkg, dst=path_pkg_in_output_dir)
+                result.append(path_pkg_in_output_dir)
+        return result
 
-        requires = build_system.setdefault("requires", [])
-        if not isinstance(requires, list):
-            if isinstance(requires, str):
-                # is it a single string, convert to list
-                build_system["requires"] = [requires]
-                requires = build_system["requires"]
+    def _download_source_packages(
+        self,
+        dependencies: Sequence[util.CanonicalRequirement],
+        constraints: Sequence[util.CanonicalRequirement] | None,
+        ignore_transitive_dependencies: bool,
+        download_dir: str,
+        pip_config: PipConfig | None,
+    ) -> list[str]:
+        """
+        Download the source distribution packages for the given requirements into the download_dir.
+
+        :return: A list of paths to the source distribution packages that were downloaded.
+        """
+        assert not os.listdir(download_dir)
+
+        with tempfile.TemporaryDirectory() as path_tmp_dir:
+            # Stage 1: Determine which versions to download
+            requirements: list[util.CanonicalRequirement]
+            if len(dependencies) == 1 and not constraints:
+                # We only have one dependency, so we cannot have any version conflicts between dependencies.
+                requirements = list(dependencies)
             else:
-                raise CLIException(
-                    f"Invalid pyproject.toml: 'build-system.requires' should be of type list but is of type '{type(requires)}'",
-                    exitcode=1,
+                # Perform download with all dependencies, so that we know the exact version we need.
+                env.process_env.download_distributions(
+                    output_directory=path_tmp_dir,
+                    pip_config=pip_config,
+                    dependencies=dependencies,
+                    constraints=constraints,
+                    no_deps=False,
                 )
+                # Fetch the packages and their exact versions
+                requirements = []
+                dependencies_pkg_names: set[str] = {d.name for d in dependencies}
+                for filename in os.listdir(path_tmp_dir):
+                    if not filename.startswith("inmanta_module_"):
+                        # Not an Inmanta module
+                        continue
+                    pkg_name, version = util.get_pkg_name_and_version(filename)
+                    if ignore_transitive_dependencies and pkg_name not in dependencies_pkg_names:
+                        # It's a transitive dependency we can ignore
+                        continue
+                    requirements.append(util.parse_requirement(f"{pkg_name}=={version}"))
 
-        for req in build_requires:
-            if req not in requires:
-                requires.append(req)
-        build_system["build-backend"] = "setuptools.build_meta"
+            # Stage 2: Download the correct versions of the requested packages as source distribution.
+            for req in requirements:
+                try:
+                    env.process_env.download_distributions(
+                        output_directory=download_dir,
+                        pip_config=pip_config,
+                        dependencies=[req],
+                        constraints=constraints,
+                        no_deps=True,
+                        # Setting no_binary to :all: would imply that `pip download` downloads dependencies
+                        # (e.g. setuptools) of these modules in source format as well. This would make the
+                        # command fail if these dependencies are not available in a source distribution package.
+                        no_binary=req.name,
+                    )
+                except env.PackageNotFound:
+                    LOGGER.warning("Package %s is not available as a source distribution package. Skipping it.", str(req))
 
-        return toml.dumps(config_in)
+        return [os.path.join(download_dir, filename) for filename in os.listdir(download_dir)]
 
-    def get_setup_cfg(self, in_folder: str, warn_on_merge: bool = False) -> configparser.ConfigParser:
-        config_in = ConfigParser()
-        if os.path.exists(os.path.join(in_folder, "setup.cfg")):
-            loglevel = logging.WARNING if warn_on_merge else logging.INFO
-            LOGGER.log(
-                level=loglevel, msg="setup.cfg file already exists, merging. This will remove all comments from the file"
-            )
-            config_in.read(os.path.join(in_folder, "setup.cfg"))
+    def _extract_source_package(self, path_source_package: str, extract_dir: str) -> str:
+        """
+        Extract the given source distribution package into the given extract_dir directory.
+        """
+        assert not os.listdir(extract_dir)
+        with gzip.open(filename=path_source_package, mode="rb") as tar_file_obj:
+            with tarfile.TarFile(mode="r", fileobj=tar_file_obj) as tar:
+                tar.extractall(path=extract_dir, filter="data")
 
-        # convert main config
-        config = self._module.metadata.to_v2().to_config(config_in)
+        files_extract_dir = os.listdir(extract_dir)
+        assert len(files_extract_dir) == 1
+        return os.path.join(extract_dir, files_extract_dir[0])
 
-        config.add_section("options")
-        config.add_section("options.packages.find")
-
-        # add requirements
-        module_requirements: list[InmantaModuleRequirement] = [
-            req for req in self._module.get_all_requires() if req.name != self._module.name
-        ]
-        python_requirements: list[str] = self._module.get_strict_python_requirements_as_list()
-        if module_requirements or python_requirements:
-            requires: list[str] = sorted([str(r.get_python_package_requirement()) for r in module_requirements])
-            requires += python_requirements
-            config.set("options", "install_requires", "\n".join(requires))
-
-        # Make setuptools work
-        config["options"]["zip_safe"] = "False"
-        config["options"]["include_package_data"] = "True"
-        config["options"]["packages"] = "find_namespace:"
-        config["options.packages.find"]["include"] = "inmanta_plugins*"
-
-        return config
+    def _convert_to_source_format(self, path_extracted_pkg: str, module_name: str) -> None:
+        """
+        Move the files from the extracted Python package into their location on the source code repository.
+        """
+        try:
+            # Remove this file as it will be replaced by the one present in the inmanta_plugins/<mod-name> directory.
+            os.remove(os.path.join(path_extracted_pkg, "setup.cfg"))
+        except FileNotFoundError:
+            pass
+        files_and_dirs_to_move = ["model", "templates", "files", "setup.cfg"]
+        for file_or_dir in files_and_dirs_to_move:
+            fq_path = os.path.join(path_extracted_pkg, "inmanta_plugins", module_name, file_or_dir)
+            if os.path.exists(fq_path):
+                shutil.move(src=fq_path, dst=path_extracted_pkg)

@@ -34,7 +34,7 @@ from inmanta.ast.statements import (
     StaticEagerPromise,
     VariableReferenceHook,
 )
-from inmanta.ast.type import Bool, create_function
+from inmanta.ast.type import Bool
 from inmanta.ast.variables import IsDefinedGradual, Reference
 from inmanta.execute.dataflow import DataflowGraph
 from inmanta.execute.runtime import ExecutionUnit, HangUnit, QueueScheduler, Resolver, ResultVariable, VariableABC
@@ -183,12 +183,6 @@ class Operator(ReferenceStatement, metaclass=OpMetaClass):
             arg_list.append(str(arg))
         return "{}({})".format(self.__class__.__name__, ", ".join(arg_list))
 
-    def to_function(self):
-        """
-        Returns a function that represents this expression
-        """
-        return create_function(self)
-
     def get_dataflow_node(self, graph: DataflowGraph) -> dataflow.NodeReference:
         return dataflow.NodeStub("Operator.get_node() placeholder for %s" % self).reference()
 
@@ -240,10 +234,10 @@ class LazyBooleanOperator(BinaryOperator, Resumer):
     def normalize(self, *, lhs_attribute: Optional[AttributeAssignmentLHS] = None) -> None:
         super().normalize()
         # lazy execution: we don't immediately emit the second operator so we need to hold its promises until we do
-        self._own_eager_promises = list(self.children[1].get_all_eager_promises())
+        self.own_eager_promises = list(self.children[1].get_all_eager_promises())
 
     def get_all_eager_promises(self) -> abc.Iterator["StaticEagerPromise"]:
-        return chain(self._own_eager_promises, self.children[0].get_all_eager_promises())
+        return chain(self.own_eager_promises, self.children[0].get_all_eager_promises())
 
     def requires_emit(self, resolver: Resolver, queue: QueueScheduler) -> dict[object, VariableABC]:
         requires: dict[object, VariableABC] = self._requires_emit_promises(resolver, queue)

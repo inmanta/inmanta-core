@@ -29,10 +29,10 @@ from inmanta.ast import (
     ExplicitPluginException,
     ExternalException,
     LocatableString,
-    Location,
     MultiUnsetException,
     Namespace,
     PluginTypeException,
+    Range,
     RuntimeException,
     TypeReferenceAnchor,
     UnknownException,
@@ -41,6 +41,7 @@ from inmanta.ast import (
 )
 from inmanta.ast.statements import AttributeAssignmentLHS, ExpressionStatement, ReferenceStatement
 from inmanta.ast.statements.generator import WrappedKwargs
+from inmanta.const import LOG_LEVEL_TRACE
 from inmanta.execute.dataflow import DataflowGraph
 from inmanta.execute.runtime import QueueScheduler, Resolver, ResultVariable, VariableABC, Waiter
 from inmanta.execute.util import NoneValue, Unknown
@@ -68,14 +69,13 @@ class FunctionCall(ReferenceStatement):
         arguments: list[ExpressionStatement],
         kwargs: list[tuple[LocatableString, ExpressionStatement]],
         wrapped_kwargs: list[WrappedKwargs],
-        location: Location,
         namespace: Namespace,
     ) -> None:
         ReferenceStatement.__init__(self, list(chain(arguments, (v for _, v in kwargs), wrapped_kwargs)))
         self.name: LocatableString = name
         self.arguments: list[ExpressionStatement] = arguments
         self.wrapped_kwargs: list[WrappedKwargs] = wrapped_kwargs
-        self.location: Location = location
+        self.location: Range = name.get_location()
         self.namespace: Namespace = namespace
         self.kwargs: dict[str, ExpressionStatement] = {}
         for loc_name, expr in kwargs:
@@ -279,8 +279,11 @@ class PluginFunction(Function):
             except (UnsetException, MultiUnsetException) as e:
                 call: str = str(self.plugin)
                 location: str = str(self.ast_node.location)
-                LOGGER.debug(
-                    "Unset value in python code in plugin at call: %s (%s) (Will be rescheduled by compiler)", call, location
+                LOGGER.log(
+                    LOG_LEVEL_TRACE,
+                    "Unset value in python code in plugin at call: %s (%s) (Will be rescheduled by compiler)",
+                    call,
+                    location,
                 )
                 # Don't handle it here!
                 # This exception is used by the scheduler to re-queue the unit
@@ -334,7 +337,8 @@ class FunctionUnit(Waiter):
             try:
                 self.args, self.kwargs = self.function.execute_args(requires, self.resolver, self.queue)
             except RuntimeException as e:
-                e.set_statement(self.function)
+                # for arg expression execution failures, report the sub-expression rather than the plugin call => replace=False
+                e.set_statement(self.function, replace=False)
                 raise e
 
         try:

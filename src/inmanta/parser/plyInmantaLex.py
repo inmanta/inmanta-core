@@ -99,7 +99,7 @@ def t_REGEX(t: lex.LexToken) -> lex.LexToken:  # noqa: N802
     except RegexError as error:
         t.value = regex_with_slashes_as_str
         end = t.lexer.lexpos - t.lexer.linestart + 1
-        (s, e) = t.lexer.lexmatch.span()
+        s, e = t.lexer.lexmatch.span()
         start = end - (e - s) + index_first_slash_char
 
         line_nr_regex = t.lexer.lineno + part_before_regex.count("\n")
@@ -113,7 +113,7 @@ def t_FSTRING(t: lex.LexToken) -> lex.LexToken:  # noqa: N802
     lexer = t.lexer
 
     end = lexer.lexpos - lexer.linestart + 1
-    (s, e) = lexer.lexmatch.span()
+    s, e = lexer.lexmatch.span()
     start = end - (e - s)
 
     t.value = LocatableString(
@@ -129,7 +129,7 @@ def t_RSTRING(t: lex.LexToken) -> lex.LexToken:  # noqa: N802
     lexer = t.lexer
 
     end = lexer.lexpos - lexer.linestart + 1
-    (s, e) = lexer.lexmatch.span()
+    s, e = lexer.lexmatch.span()
     start = end - (e - s)
 
     t.value = LocatableString(
@@ -147,7 +147,7 @@ def t_ID(t: lex.LexToken) -> lex.LexToken:  # noqa: N802
     lexer = t.lexer
 
     end = lexer.lexpos - lexer.linestart + 1
-    (s, e) = lexer.lexmatch.span()
+    s, e = lexer.lexmatch.span()
     start = end - (e - s)
 
     t.value = LocatableString(
@@ -193,7 +193,7 @@ def t_MLS(t: lex.LexToken) -> lex.LexToken:
     start_line = lexer.lineno
     end_line = lexer.lineno + len(lines) - 1
     t.lexer.lineno = end_line
-    (s, e) = lexer.lexmatch.span()
+    s, e = lexer.lexmatch.span()
     start = lexer.lexpos - lexer.linestart - (e - s) + 1
     end = len(lines[-1]) + 1
 
@@ -222,7 +222,7 @@ def t_STRING(t: lex.LexToken) -> lex.LexToken:  # noqa: N802
     lexer = t.lexer
 
     end = lexer.lexpos - lexer.linestart + 1
-    (s, e) = lexer.lexmatch.span()
+    s, e = lexer.lexmatch.span()
     start = end - (e - s)
 
     t.value = LocatableString(
@@ -282,10 +282,8 @@ def safe_decode(token: lex.LexToken, warning_message: str, start: int = 1, end: 
     Check for the presence of an invalid escape sequence (e.g. "\.") in the value attribute of a given token.
     This function assumes to be called from within a t_STRING or a t_MLS rule.
 
-    - Python < 3.12 raises a DeprecationWarning when encountering an invalid escape sequence
-    - Python 3.12 will raise a SyntaxWarning
-    - Future versions will eventually raise a SyntaxError
-    (see https://docs.python.org/3.12/whatsnew/3.12.html#other-language-changes )
+    Decoding an invalid escape sequence raises a DeprecationWarning. Future Python versions will eventually raise a
+    SyntaxError (see https://docs.python.org/3.12/whatsnew/3.12.html#other-language-changes ).
 
     :param token: The token whose value we want to decode.
     :param warning_message: The warning message to display.
@@ -298,7 +296,7 @@ def safe_decode(token: lex.LexToken, warning_message: str, start: int = 1, end: 
     try:
         # This first block will try to decode the value and turn any deprecation warning into an actual Exception.
         with warnings.catch_warnings():
-            warnings.filterwarnings("error", message="invalid escape sequence", category=DeprecationWarning)
+            warnings.filterwarnings("error", message=".*invalid escape sequence\\.", category=DeprecationWarning)
             value: str = bytes(typing.cast(str, token.value)[start:end], "utf_8").decode("unicode_escape")
     except DeprecationWarning:
         # If the first block did actually encounter an invalid escape sequence, we have to decode the value again, this time

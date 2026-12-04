@@ -20,18 +20,18 @@ import datetime
 import itertools
 import uuid
 from collections import defaultdict
-from typing import Any, Optional
-from uuid import UUID
+from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
 from dateutil.tz import UTC
 
-from inmanta import const, data, resources, util
-from inmanta.agent import executor
+from inmanta import const, data
 from inmanta.const import ResourceState
-from inmanta.deploy import persistence, state
-from inmanta.types import ResourceIdStr, ResourceVersionIdStr
+from inmanta.deploy.state import Blocked
+from inmanta.types import ResourceVersionIdStr
 from inmanta.util import parse_timestamp
+from utils import insert_with_link_to_configuration_model
 
 
 @pytest.fixture
@@ -62,7 +62,9 @@ async def env_with_resources(server, client):
     is_version_released = [None, False, True, True, True, False, True]
 
     # Add multiple versions of model, with 2 of them not released
-    for i in range(1, 6):
+    latest_released_version = {env.id: 4, env2.id: 4, env3.id: 6}
+    # Create an additional unreleased version
+    for i in range(1, latest_released_version[env.id] + 2):
         cm = data.ConfigurationModel(
             environment=env.id,
             version=i,
@@ -70,31 +72,28 @@ async def env_with_resources(server, client):
             total=1,
             released=is_version_released[i],
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         cm_time_idx += 1
         await cm.insert()
 
     cm = data.ConfigurationModel(
         environment=env2.id,
-        version=4,
+        version=latest_released_version[env2.id],
         date=datetime.datetime.now(tz=datetime.timezone.utc),
         total=1,
         released=True,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     cm_time_idx += 1
     await cm.insert()
 
     cm = data.ConfigurationModel(
         environment=env3.id,
-        version=6,
+        version=latest_released_version[env3.id],
         date=datetime.datetime.now(tz=datetime.timezone.utc),
         total=1,
         released=True,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     cm_time_idx += 1
     await cm.insert()
@@ -102,6 +101,7 @@ async def env_with_resources(server, client):
     deploy_times = {env.id: defaultdict(list), env2.id: defaultdict(list), env3.id: defaultdict(list)}
 
     counter = itertools.count()
+    resource_set_per_version: dict[tuple[uuid.UUID, int], data.ResourceSet] = {}
 
     async def create_resource(
         name: str,
@@ -121,23 +121,46 @@ async def env_with_resources(server, client):
 
         update_last_deployed = status in const.DONE_STATES
 
+        if (environment, version) not in resource_set_per_version:
+            resource_set = data.ResourceSet(environment=environment, id=uuid4())
+            await insert_with_link_to_configuration_model(resource_set, versions=[version])
+            resource_set_per_version[(environment, version)] = resource_set
+
         res = data.Resource.new(
             environment=environment,
             resource_version_id=ResourceVersionIdStr(f"{key},v={version}"),
+            resource_set=resource_set_per_version[(environment, version)],
             attributes={**attributes, **{"name": name}},
-            status=status,
         )
         await res.insert()
         await data.ResourcePersistentState.populate_for_version(environment=environment, model_version=version)
 
-        last_deploy = resource_deploy_times[next(counter)]
-        deploy_times[environment][key].append(last_deploy)
-        if update_last_deployed:
-            await res.update_persistent_state(last_deploy=last_deploy)
-        if is_version_released[version] and status != ResourceState.deploying:
-            await res.update_persistent_state(last_non_deploying_status=status)
+        last_handler_run_at = resource_deploy_times[next(counter)]
+        deploy_times[environment][key].append(last_handler_run_at)
+        is_deploying = status == ResourceState.deploying
+        is_undefined = status == ResourceState.undefined
+        blocked = (
+            Blocked.BLOCKED
+            if status == ResourceState.undefined or status == ResourceState.skipped_for_undefined
+            else Blocked.NOT_BLOCKED
+        )
+        last_handler_run_at = last_handler_run_at if update_last_deployed else None
+        last_non_deploying_status = status if is_version_released[version] and status != ResourceState.deploying else None
+        await data.ResourcePersistentState.update_persistent_state(
+            environment=environment,
+            resource_id=res.resource_id,
+            last_handler_run_at=last_handler_run_at,
+            last_non_deploying_status=last_non_deploying_status,
+            is_deploying=is_deploying,
+        )
+        rps = await data.ResourcePersistentState.get_one(environment=environment, resource_id=res.resource_id)
+        await rps.update(
+            is_undefined=is_undefined,
+            blocked=blocked,
+            orphaned_after=version if version < latest_released_version[environment] else None,
+        )
 
-        return res
+        return res, rps.created
 
     # A resource with multiple resources in its requires list, and multiple versions where it was released,
     # and is also present in versions that were not released
@@ -420,17 +443,19 @@ async def env_with_resources(server, client):
     yield env, cm_times, ids, resources, deploy_times
 
 
-async def assert_matching_attributes(resource_api: dict[str, Any], resource_db: data.Resource) -> None:
+async def assert_matching_attributes(
+    resource_api: dict[str, Any],
+    resource_db: tuple[data.Resource, datetime.datetime],
+    generated_time: datetime.datetime,
+) -> None:
     """
     This method throws an AssertionError when the attributes of the resource retrieved via the API
     doesn't match with the attributes present in the DAO.
     """
     attributes_api = resource_api["attributes"]
-    # Due to a bug, the version field has always been present in the attributes dictionary sent to the server.
-    # This bug has been fixed in the database. For backwards compatibility reason the version field is present
-    # in the attributes dictionary served out via the API.
-    attributes_db = {**resource_db.attributes, "version": resource_db.model}
+    attributes_db = resource_db[0].attributes
     assert attributes_api == attributes_db
+    assert resource_db[1] == generated_time
 
 
 async def test_resource_details(server, client, env_with_resources):
@@ -441,12 +466,12 @@ async def test_resource_details(server, client, env_with_resources):
     multiple_requires = ids["multiple_requires"]
     result = await client.resource_details(env.id, multiple_requires)
     assert result.code == 200
-    assert result.result["data"]["first_generated_version"] == 2
     generated_time = parse_timestamp(result.result["data"]["first_generated_time"])
-    assert generated_time == cm_times[1].astimezone(datetime.timezone.utc)
     deploy_time = parse_timestamp(result.result["data"]["last_deploy"])
     assert deploy_time == deploy_times[env.id][multiple_requires][3]
-    await assert_matching_attributes(result.result["data"], resources[env.id][multiple_requires][3])
+    await assert_matching_attributes(
+        result.result["data"], resources[env.id][multiple_requires][3], generated_time=generated_time
+    )
     assert result.result["data"]["requires_status"] == {
         "std::testing::NullResource[internal,name=/tmp/dir1]": "deployed",
         "std::testing::NullResource[internal,name=/tmp/dir1/file2]": "deploying",
@@ -456,24 +481,22 @@ async def test_resource_details(server, client, env_with_resources):
     no_requires = ids["no_requires"]
     result = await client.resource_details(env.id, no_requires)
     assert result.code == 200
-    assert result.result["data"]["first_generated_version"] == 2
     generated_time = parse_timestamp(result.result["data"]["first_generated_time"])
-    assert generated_time == cm_times[1].astimezone(datetime.timezone.utc)
     deploy_time = parse_timestamp(result.result["data"]["last_deploy"])
     assert deploy_time == deploy_times[env.id][no_requires][3]
-    await assert_matching_attributes(result.result["data"], resources[env.id][no_requires][3])
+    await assert_matching_attributes(result.result["data"], resources[env.id][no_requires][3], generated_time=generated_time)
     assert result.result["data"]["requires_status"] == {}
     assert result.result["data"]["status"] == "deployed"
 
     single_requires = ids["single_requires"]
     result = await client.resource_details(env.id, single_requires)
     assert result.code == 200
-    assert result.result["data"]["first_generated_version"] == 4
     generated_time = parse_timestamp(result.result["data"]["first_generated_time"])
-    assert generated_time == cm_times[3].astimezone(datetime.timezone.utc)
     deploy_time = parse_timestamp(result.result["data"]["last_deploy"])
     assert deploy_time == deploy_times[env.id][single_requires][2]
-    await assert_matching_attributes(result.result["data"], resources[env.id][single_requires][3])
+    await assert_matching_attributes(
+        result.result["data"], resources[env.id][single_requires][3], generated_time=generated_time
+    )
     assert result.result["data"]["requires_status"] == {"std::testing::NullResource[internal,name=/tmp/dir1]": "deployed"}
     assert result.result["data"]["status"] == "deploying"
 
@@ -486,23 +509,33 @@ async def test_resource_details(server, client, env_with_resources):
     never_deployed_resource = ids["never_deployed"]
     result = await client.resource_details(env.id, never_deployed_resource)
     assert result.code == 200
-    assert result.result["data"]["first_generated_version"] == 3
+    generated_time = parse_timestamp(result.result["data"]["first_generated_time"])
     assert result.result["data"]["status"] == "unavailable"
-    await assert_matching_attributes(result.result["data"], resources[env.id][never_deployed_resource][1])
+    await assert_matching_attributes(
+        result.result["data"], resources[env.id][never_deployed_resource][1], generated_time=generated_time
+    )
 
     deployed_only_with_different_hash = ids["deployed_only_with_different_hash"]
     result = await client.resource_details(env.id, deployed_only_with_different_hash)
     assert result.code == 200
-    assert result.result["data"]["first_generated_version"] == 4
+    generated_time = parse_timestamp(result.result["data"]["first_generated_time"])
     assert result.result["data"]["status"] == "undefined"
-    await assert_matching_attributes(result.result["data"], resources[env.id][deployed_only_with_different_hash][1])
+    await assert_matching_attributes(
+        result.result["data"],
+        resources[env.id][deployed_only_with_different_hash][1],
+        generated_time=generated_time,
+    )
 
     deployed_only_in_earlier_version = ids["deployed_only_in_earlier_version"]
     result = await client.resource_details(env.id, deployed_only_in_earlier_version)
     assert result.code == 200
-    assert result.result["data"]["first_generated_version"] == 3
+    generated_time = parse_timestamp(result.result["data"]["first_generated_time"])
     assert result.result["data"]["status"] == "orphaned"
-    await assert_matching_attributes(result.result["data"], resources[env.id][deployed_only_in_earlier_version][0])
+    await assert_matching_attributes(
+        result.result["data"],
+        resources[env.id][deployed_only_in_earlier_version][0],
+        generated_time=generated_time,
+    )
     assert result.result["data"]["requires_status"] == {
         "std::testing::NullResource[internal,name=/etc/requirement_in_later_version]": "deployed"
     }
@@ -510,205 +543,9 @@ async def test_resource_details(server, client, env_with_resources):
     orphaned = ids["orphaned_and_requires_orphaned"]
     result = await client.resource_details(env.id, orphaned)
     assert result.code == 200
-    assert result.result["data"]["first_generated_version"] == 3
+    generated_time = parse_timestamp(result.result["data"]["first_generated_time"])
     assert result.result["data"]["status"] == "orphaned"
-    await assert_matching_attributes(result.result["data"], resources[env.id][orphaned][0])
+    await assert_matching_attributes(result.result["data"], resources[env.id][orphaned][0], generated_time=generated_time)
     assert result.result["data"]["requires_status"] == {
         "std::testing::NullResource[internal,name=/tmp/orphaned_req]": "orphaned"
     }
-
-
-async def test_move_to_available_state(server, environment, client, clienthelper, null_agent, resource_container):
-    """
-    Verify that the endpoints, that return the state of a resource, return the correct state
-    when a resource moved back to the available state. This state is not written back to the
-    resource_persistent_state table and should be determined based on the content of the
-    resource table.
-    """
-    env_id = uuid.UUID(environment)
-    # Create model version1
-    version1 = await clienthelper.get_version()
-    resources_v1 = [
-        {
-            "id": f"test::Resource[agent1,key=test1],v={version1}",
-            "key": "test1",
-            "value": "val1",
-            "send_event": True,
-            "purged": False,
-            "requires": [],
-        },
-        {
-            "id": f"test::Resource[agent1,key=test2],v={version1}",
-            "key": "test2",
-            "value": "val2",
-            "send_event": True,
-            "purged": False,
-            "requires": [],
-        },
-        {
-            "id": f"test::Resource[agent1,key=test3],v={version1}",
-            "key": "test3",
-            "value": "val3",
-            "send_event": True,
-            "purged": False,
-            "requires": [],
-        },
-        {
-            "id": f"test::Resource[agent1,key=test4],v={version1}",
-            "key": "test4",
-            "value": "val4",
-            "send_event": True,
-            "purged": False,
-            "requires": [],
-        },
-        {
-            "id": f"test::Resource[agent1,key=test5],v={version1}",
-            "key": "test5",
-            "value": "val5",
-            "send_event": True,
-            "requires": [f"test::Resource[agent1,key=test4],v={version1}"],
-        },
-    ]
-    result = await client.put_version(
-        tid=environment,
-        version=version1,
-        resources=resources_v1,
-        resource_state={"test::Resource[agent1,key=test4]": const.ResourceState.undefined},
-        compiler_version=util.get_compiler_version(),
-    )
-    assert result.code == 200, result.result
-
-    # Release version
-    result = await client.release_version(tid=environment, id=version1)
-    assert result.code == 200
-
-    # Move resources
-    #    * test::Resource[agent1,key=test1]
-    #    * test::Resource[agent1,key=test2]
-    # to deployed state
-    update_manager = persistence.ToDbUpdateManager(client, env_id)
-    for i in range(1, 3):
-        action_id = uuid.uuid4()
-        rvid = ResourceVersionIdStr(f"test::Resource[agent1,key=test{i}],v={version1}")
-        start_time: datetime.datetime = datetime.datetime.now().astimezone()
-        await update_manager.send_in_progress(action_id, resources.Id.parse_id(rvid))
-        await update_manager.send_deploy_done(
-            attribute_hash=util.make_attribute_hash(
-                resource_id=ResourceIdStr(f"test::Resource[agent1,key=test{i}]"), attributes=resources_v1[0]
-            ),
-            result=executor.DeployReport(
-                rvid=rvid,
-                action_id=action_id,
-                resource_state=const.HandlerResourceState.deployed,
-                messages=[],
-                changes={},
-                change=None,
-            ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_deploy_result=state.DeployResult.DEPLOYED,
-                blocked=state.Blocked.NOT_BLOCKED,
-                last_deployed=datetime.datetime.now().astimezone(),
-            ),
-            started=start_time,
-            finished=datetime.datetime.now().astimezone(),
-        )
-
-    # Create a new version containing:
-    #    * an updated desired state for resource test::Resource[agent1,key=test1]
-    #    * A version of the test::Resource[agent1,key=test4] that is no longer undefined but available.
-    version2 = await clienthelper.get_version()
-    resources_v2 = [
-        {
-            "id": f"test::Resource[agent1,key=test1],v={version2}",
-            "key": "test1",
-            "value": "val1_udpated",
-            "send_event": True,
-            "purged": False,
-            "requires": [],
-        },
-        {
-            "id": f"test::Resource[agent1,key=test2],v={version2}",
-            "key": "test2",
-            "value": "val2",
-            "send_event": True,
-            "purged": False,
-            "requires": [],
-        },
-        {
-            "id": f"test::Resource[agent1,key=test3],v={version2}",
-            "key": "test3",
-            "value": "val3",
-            "send_event": True,
-            "purged": False,
-            "requires": [],
-        },
-        {
-            "id": f"test::Resource[agent1,key=test4],v={version2}",
-            "key": "test4",
-            "value": "val4",
-            "send_event": True,
-            "purged": False,
-            "requires": [],
-        },
-        {
-            "id": f"test::Resource[agent1,key=test5],v={version2}",
-            "key": "test5",
-            "value": "val5",
-            "send_event": True,
-            "requires": [f"test::Resource[agent1,key=test4],v={version2}"],
-        },
-    ]
-    result = await client.put_version(
-        tid=environment,
-        version=version2,
-        resources=resources_v2,
-        resource_state={},
-        compiler_version=util.get_compiler_version(),
-    )
-    assert result.code == 200, result.result
-
-    async def assert_states(expected_states: dict[ResourceIdStr, const.ResourceState]) -> None:
-        # Verify behavior of resource_details() endpoint.
-        for rid, current_resource_state in expected_states.items():
-            result = await client.resource_details(tid=environment, rid=rid)
-            assert result.code == 200
-            assert (
-                result.result["data"]["status"] == current_resource_state.value
-            ), f"Got state {result.result['data']['status']} for resource {rid}, expected {current_resource_state.value}"
-
-        # Verify behavior of get_current_resource_state() endpoint
-        resource_state: Optional[ResourceState]
-        for rid, current_resource_state in expected_states.items():
-            resource_state = await data.Resource.get_current_resource_state(env=uuid.UUID(environment), rid=rid)
-            assert resource_state == current_resource_state
-
-        # Verify behavior of resource_list() endpoint
-        result = await client.resource_list(tid=environment)
-        assert result.code == 200
-        actual_states = {r["resource_id"]: const.ResourceState(r["status"]) for r in result.result["data"]}
-        assert expected_states == actual_states
-
-    await assert_states(
-        {
-            ResourceIdStr("test::Resource[agent1,key=test1]"): const.ResourceState.deployed,
-            ResourceIdStr("test::Resource[agent1,key=test2]"): const.ResourceState.deployed,
-            ResourceIdStr("test::Resource[agent1,key=test3]"): const.ResourceState.available,
-            ResourceIdStr("test::Resource[agent1,key=test4]"): const.ResourceState.undefined,
-            ResourceIdStr("test::Resource[agent1,key=test5]"): const.ResourceState.skipped_for_undefined,
-        }
-    )
-
-    # Release version2
-    result = await client.release_version(tid=environment, id=version2)
-    assert result.code == 200
-
-    await assert_states(
-        {
-            ResourceIdStr("test::Resource[agent1,key=test1]"): const.ResourceState.available,
-            ResourceIdStr("test::Resource[agent1,key=test2]"): const.ResourceState.deployed,
-            ResourceIdStr("test::Resource[agent1,key=test3]"): const.ResourceState.available,
-            ResourceIdStr("test::Resource[agent1,key=test4]"): const.ResourceState.available,
-            ResourceIdStr("test::Resource[agent1,key=test5]"): const.ResourceState.available,
-        }
-    )

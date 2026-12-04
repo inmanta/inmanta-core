@@ -27,17 +27,18 @@ from json import JSONDecodeError
 from typing import Optional, Union
 
 import tornado
-from pyformance import timer
 from tornado import httpserver, iostream, routing, web
+from tornado import websocket as tornado_websocket
 
-import inmanta.protocol.endpoints
 from inmanta import config as inmanta_config
 from inmanta import const, tracing
-from inmanta.protocol import common, exceptions
-from inmanta.protocol.rest import RESTBase
+from inmanta.protocol import common, endpoints, exceptions, websocket
+from inmanta.protocol.auth import providers
+from inmanta.protocol.rest import AuthnzInterface, RESTBase, execute_call
 from inmanta.server import config as server_config
 from inmanta.server.config import server_access_control_allow_origin, server_enable_auth, server_tz_aware_timestamps
 from inmanta.types import ReturnTypes
+from inmanta.vendor.pyformance import timer
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -132,7 +133,14 @@ class RESTHandler(tornado.web.RequestHandler):
                             else:
                                 message[key] = [v.decode("latin-1") for v in value]
 
-                        result = await self._transport._execute_call(call_config, message, self.request.headers)
+                        result = await execute_call(
+                            self._transport,
+                            call_config,
+                            message,
+                            self.request.headers,
+                            remote_ip=self.request.remote_ip,
+                            query_string_arguments=self.request.query_arguments.keys(),
+                        )
                         self.respond(result.body, result.headers, result.status_code)
                     except JSONDecodeError as e:
                         error_message = f"The request body couldn't be decoded as a JSON: {e}"
@@ -150,6 +158,9 @@ class RESTHandler(tornado.web.RequestHandler):
                     except CancelledError:
                         self.respond({"message": "Request is cancelled on the server"}, {}, 500)
 
+                    except Exception as e:
+                        LOGGER.exception("An exception occurred during the request.")
+                        self.respond({"message": str(e)}, {}, 500)
                     finally:
                         try:
                             await self.finish()
@@ -219,30 +230,70 @@ class RESTHandler(tornado.web.RequestHandler):
 
 
 class StaticContentHandler(tornado.web.RequestHandler):
-    def initialize(self, transport: "RESTServer", content: str, content_type: str) -> None:
+    def initialize(
+        self,
+        transport: "RESTServer",
+        content: str,
+        content_type: str,
+        set_no_cache_header: bool = False,
+    ) -> None:
         self._transport = transport
         self._content = content
         self._content_type = content_type
+        self._set_no_cache_header = set_no_cache_header
 
     def get(self, *args: list[str], **kwargs: dict[str, str]) -> None:
         self.set_header("Content-Type", self._content_type)
+        if self._set_no_cache_header:
+            self.set_header("Cache-Control", "no-cache")
         self.write(self._content)
         self.set_status(200)
 
 
-class RESTServer(RESTBase):
-    """
-    A tornado based rest server
-    """
+class WebsocketHandler(tornado_websocket.WebSocketHandler, websocket.WebsocketFrameDecoder):
+    """A handler for websocket based 2-way communication"""
+
+    def initialize(self, transport: "RESTServer") -> None:
+        LOGGER.debug("Starting websocket handler")
+        self._server: "RESTServer" = transport
+
+        self.set_call_targets(self._server.endpoint.call_targets)
+        self.set_authnz_context(transport)
+
+    async def on_message(self, message: Union[str, bytes]) -> None:
+        """The tornado handler calls this method. Delegate it to the decoder"""
+        await websocket.WebsocketFrameDecoder.on_message(self, message)
+
+    # write_message is inherited from tornado.WebSocketHandler (returns Future[None]) and
+    # satisfies WebsocketFrameDecoder's abstract contract — no override needed here.
+
+    async def on_open_session(self, session: websocket.Session) -> None:
+        await self._server.register_session(session)
+
+    async def on_close_session(self, session: websocket.Session) -> None:
+        await self._server.notify_close_session(session)
+
+    def on_close(self) -> None:
+        """Called when the websocket closes. This must be synchronous because tornado calls it synchronously."""
+        asyncio.ensure_future(self.close_session())
+
+    async def close_connection(self) -> None:
+        """Close the connection that is linked to a session"""
+        await super().close_connection()
+        self.close()
+
+
+class RESTServer(RESTBase, AuthnzInterface):
+    """A tornado based rest server with websocket based two-way communication support"""
 
     _http_server: Optional[httpserver.HTTPServer]
 
-    def __init__(self, session_manager: common.SessionManagerInterface, id: str) -> None:
+    def __init__(self, endpoint: endpoints.Endpoint, id: str) -> None:
         super().__init__()
 
         self._id = id
         self.headers: dict[str, str] = {}
-        self.session_manager = session_manager
+        self.endpoint = endpoint
         # number of ongoing requests
         self.inflight_counter = 0
         # event indicating no more in flight requests
@@ -250,6 +301,11 @@ class RESTServer(RESTBase):
         self.idle_event.set()
         self.running = False
         self._http_server = None
+        self._authorization_provider = providers.AuthorizationProvider.create_from_config() if self.is_auth_enabled() else None
+
+        # Session handling
+        self._sessions: dict[tuple[uuid.UUID, str], websocket.Session] = {}
+        self.listeners: list[websocket.SessionListener] = []
 
     def start_request(self) -> None:
         self.idle_event.clear()
@@ -260,12 +316,10 @@ class RESTServer(RESTBase):
         if self.inflight_counter == 0:
             self.idle_event.set()
 
-    def validate_sid(self, sid: uuid.UUID) -> bool:
-        return self.session_manager.validate_sid(sid)
+    def is_auth_enabled(self) -> bool:
+        return server_config.server_enable_auth.get()
 
-    def get_global_url_map(
-        self, targets: list[inmanta.protocol.endpoints.CallTarget]
-    ) -> dict[str, dict[str, common.UrlMethod]]:
+    def get_global_url_map(self, targets: Sequence[common.CallTarget]) -> dict[str, dict[str, common.UrlMethod]]:
         global_url_map: dict[str, dict[str, common.UrlMethod]] = defaultdict(dict)
         for slice in targets:
             url_map = slice.get_op_mapping()
@@ -276,33 +330,55 @@ class RESTServer(RESTBase):
         return global_url_map
 
     async def start(
-        self, targets: Sequence[inmanta.protocol.endpoints.CallTarget], additional_rules: list[routing.Rule] = []
+        self, targets: Sequence[common.CallTarget], additional_rules: Optional[Sequence[routing.Rule]] = None
     ) -> None:
         """
         Start the server on the current ioloop
         """
+        if additional_rules is None:
+            additional_rules = []
+        if self._authorization_provider:
+            await self._authorization_provider.start()
+
         global_url_map: dict[str, dict[str, common.UrlMethod]] = self.get_global_url_map(targets)
 
-        rules: list[routing.Rule] = []
-        rules.extend(additional_rules)
+        rules: list[routing.Rule] = [
+            routing.Rule(routing.PathMatches(const.WS_URL_PATH), WebsocketHandler, {"transport": self})
+        ]
 
         for url, handler_config in global_url_map.items():
             rules.append(routing.Rule(routing.PathMatches(url), RESTHandler, {"transport": self, "config": handler_config}))
             LOGGER.debug("Registering handler(s) for url %s and methods %s", url, ", ".join(handler_config.keys()))
 
-        application = web.Application(rules, compress_response=True)
+        ws_ping_interval = server_config.server_ws_ping_interval.get()
+        application = web.Application(
+            handlers=[*additional_rules, *rules],
+            compress_response=True,
+            websocket_ping_interval=ws_ping_interval,
+        )
+
+        max_body_size = server_config.server_max_request_body_size.get()
 
         crt = inmanta_config.Config.get("server", "ssl_cert_file", None)
         key = inmanta_config.Config.get("server", "ssl_key_file", None)
 
         if crt is not None and key is not None:
             ssl_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-            ssl_ctx.load_cert_chain(crt, key)
+            try:
+                ssl_ctx.load_cert_chain(crt, key)
+            except Exception as e:
+                raise Exception(
+                    "Failed to load ssl certificate. Please check if you provided the correct certificate/key path"
+                    " and make sure that these files are not encrypted.",
+                    e,
+                )
 
-            self._http_server = httpserver.HTTPServer(application, decompress_request=True, ssl_options=ssl_ctx)
+            self._http_server = httpserver.HTTPServer(
+                application, decompress_request=True, ssl_options=ssl_ctx, max_body_size=max_body_size
+            )
             LOGGER.debug("Created REST transport with SSL")
         else:
-            self._http_server = httpserver.HTTPServer(application, decompress_request=True)
+            self._http_server = httpserver.HTTPServer(application, decompress_request=True, max_body_size=max_body_size)
 
         bind_port = server_config.server_bind_port.get()
         bind_addresses = server_config.server_bind_address.get()
@@ -320,6 +396,10 @@ class RESTServer(RESTBase):
         """
         self.running = False
         LOGGER.debug("Stopping Server Rest Endpoint")
+
+        for session in self._sessions.copy().values():
+            await session.close_connection()
+
         if self._http_server is not None:
             self._http_server.stop()
 
@@ -327,3 +407,60 @@ class RESTServer(RESTBase):
         await self.idle_event.wait()
         if self._http_server is not None:
             await self._http_server.close_all_connections()
+        if self._authorization_provider:
+            await self._authorization_provider.stop()
+
+    def get_authorization_provider(self) -> providers.AuthorizationProvider | None:
+        return self._authorization_provider
+
+    def add_session_listener(self, session_listener: websocket.SessionListener) -> None:
+        self.listeners.append(session_listener)
+
+    async def _notify_session_opened(self, session: websocket.Session) -> None:
+        for listener in self.listeners:
+            try:
+                await listener.session_opened(session)
+            except Exception:
+                LOGGER.exception("Session listener %s failed to handle session_opened for %s", listener, session)
+
+    async def _notify_session_closed(self, session: websocket.Session) -> None:
+        for listener in self.listeners:
+            try:
+                await listener.session_closed(session)
+            except Exception:
+                LOGGER.exception("Session listener %s failed to handle session_closed for %s", listener, session)
+
+    async def register_session(self, session: websocket.Session) -> None:
+        """Register a session with the server"""
+        if session.session_key in self._sessions:
+            old_session = self._sessions[session.session_key]
+            # Close the old session's connection before registering the new one. This sends
+            # CloseSession to the old client, marks the session as closed, and tears down the
+            # websocket. Because we remove from _sessions first, the close_session() ->
+            # on_close_session() -> notify_close_session() path returns early (identity check
+            # fails), so we notify listeners explicitly below.
+            self._sessions.pop(session.session_key, None)
+            await old_session.close_connection()
+            await self._notify_session_closed(old_session)
+
+        self._sessions[session.session_key] = session
+
+        await self._notify_session_opened(session)
+
+    async def notify_close_session(self, session: websocket.Session) -> None:
+        # Check identity, not just key existence: a new session with the same key
+        # may have been registered after this session was evicted.
+        if self._sessions.get(session.session_key) is not session:
+            return
+
+        self._sessions.pop(session.session_key, None)
+
+        await self._notify_session_closed(session)
+
+    def get_session(self, environment_id: uuid.UUID, session_name: str) -> websocket.Session:
+        """Get the requested session"""
+        key = (environment_id, session_name)
+        if key not in self._sessions:
+            raise KeyError(f"Session not found for ({environment_id}, {session_name})")
+
+        return self._sessions[key]

@@ -18,29 +18,32 @@ Contact: code@inmanta.com
 
 import argparse
 import base64
+import collections
+import itertools
 import logging
 import time
 import uuid
 from collections.abc import Sequence
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Literal, Optional, Union
 
 import pydantic
 
-from inmanta import const, loader, protocol
+import inmanta.loader
+import inmanta.module
+from inmanta import const, protocol, references
 from inmanta.agent.handler import Commander
 from inmanta.ast import CompilerException, Namespace, UnknownException
 from inmanta.ast.entity import Entity
+from inmanta.compiler import relaxed_gc_thresholds
 from inmanta.config import Option, is_list, is_uuid_opt
-from inmanta.const import ResourceState
-from inmanta.data.model import PipConfig
-from inmanta.execute.proxy import DynamicProxy
+from inmanta.dto.environment import ProtectedBy
+from inmanta.execute import proxy
+from inmanta.execute.proxy import DynamicProxy, ProxyContext
 from inmanta.execute.runtime import Instance
-from inmanta.module import Project
-from inmanta.protocol import Result
 from inmanta.resources import Id, IgnoreResourceException, Resource, resource, to_id
 from inmanta.stable_api import stable_api
-from inmanta.types import ResourceVersionIdStr
-from inmanta.util import get_compiler_version, hash_file
+from inmanta.types import ResourceIdStr, ResourceVersionIdStr
+from inmanta.util import hash_file
 
 LOGGER = logging.getLogger(__name__)
 
@@ -61,24 +64,20 @@ ResourceDict = dict[Id, Resource]
 ProxiedType = dict[str, Sequence[Union[str, tuple, int, float, bool, "DynamicProxy"]]]
 
 
-class DependencyCycleException(Exception):
-    def __init__(self, start: Resource) -> None:
-        super().__init__()
-        self.start = start
-        self.cycle = [start]
-        self.running = True
+class ExportFailedException(Exception):
+    """
+    Raised when the server rejects the resources exported by the exporter.
+    """
 
-    def add_to_cycle(self, node: Resource) -> None:
-        if node == self.start:
-            self.running = False
-        elif self.running:
-            self.cycle.append(node)
-
-    def __str__(self) -> str:
-        return "Cycle in dependencies: %s" % self.cycle
+    def __init__(self, server_message: str) -> None:
+        """
+        :param server_message: The error message returned by the server.
+        """
+        self.server_message = server_message
+        super().__init__(f"Failed to commit resource updates ({server_message})")
 
 
-def upload_code(conn: protocol.SyncClient, tid: uuid.UUID, version: int, code_manager: loader.CodeManager) -> None:
+def upload_code(conn: protocol.SyncClient, code_manager: "inmanta.loader.CodeManager") -> None:
     res = conn.stat_files(list(code_manager.get_file_hashes()))
     if res is None or res.code != 200:
         raise Exception("Unable to upload handler plugin code to the server (msg: %s)" % res.result)
@@ -88,28 +87,6 @@ def upload_code(conn: protocol.SyncClient, tid: uuid.UUID, version: int, code_ma
         res = conn.upload_file(id=file, content=base64.b64encode(content).decode("ascii"))
         if res is None or res.code != 200:
             raise Exception("Unable to upload handler plugin code to the server (msg: %s)" % res.result)
-
-    # Example of what a source_map may look like:
-    # Type Name: mymodule::Mytype"
-    # Source Files:
-    #   /path/to/__init__.py (hash: 'abc123', module: 'inmanta_plugins.mymodule.Mytype')
-    #   /path/to/utils.py (hash: 'def456', module: 'inmanta_plugins.mymodule.Mytype')
-    #
-    # source_map = {
-    #    "mymodule::Mytype": {
-    #      'abc123': ('/path/to/__init__.py', 'inmanta_plugins.mymodule.Mytype', <requirements if any>),
-    #      'def456': ('/path/to/utils.py', 'inmanta_plugins.mymodule.Mytype', <requirements if any>)
-    #    },
-    # ...other types would be included as well
-    # }
-    source_map = {
-        resource_name: {source.hash: (source.path, source.module_name, source.requires) for source in sources}
-        for resource_name, sources in code_manager.get_types()
-    }
-
-    res = conn.upload_code_batched(tid=tid, id=version, resources=source_map)
-    if res is None or res.code != 200:
-        raise Exception("Unable to upload handler plugin code to the server (msg: %s)" % res.result)
 
 
 class Exporter:
@@ -152,9 +129,9 @@ class Exporter:
         self.options = options
 
         self._resources: ResourceDict = {}
-        self._resource_sets: dict[str, Optional[str]] = {}
+        self._resource_sets: dict[ResourceIdStr, Optional[str]] = {}
         self._removed_resource_sets: set[str] = set()
-        self._resource_state: dict[str, ResourceState] = {}
+        self._resource_state: dict[ResourceIdStr, Literal[const.ResourceState.available, const.ResourceState.undefined]] = {}
         self._unknown_objects: set[str] = set()
         # Actual version (placeholder for partial export) is set as soon as export starts.
         self._version: Optional[int] = None
@@ -162,13 +139,16 @@ class Exporter:
         self.failed = False
 
         self._file_store: dict[str, bytes] = {}
+        self.client = protocol.SyncClient("compiler")
 
     def _get_instance_proxies_of_types(self, types: list[str]) -> dict[str, Sequence[ProxiedType]]:
         """Returns a dict of instances for the given types"""
         proxies: dict[str, Sequence[ProxiedType]] = {}
         for t in types:
             if self.types is not None and t in self.types:
-                proxies[t] = [DynamicProxy.return_value(i) for i in self.types[t].get_all_instances()]
+                proxies[t] = [
+                    DynamicProxy.return_value(i, context=ProxyContext(path=f"<{i}>")) for i in self.types[t].get_all_instances()
+                ]
             else:
                 proxies[t] = []
 
@@ -184,6 +164,7 @@ class Exporter:
         resource_types = resource.get_entity_resources()
         resource_mapping: dict[Instance, Resource] = {}
         ignored_set = set()
+        ignored_by_request: collections.Counter[str] = collections.Counter()
 
         for resource_type in resource_types:
             if resource_type not in types:
@@ -192,7 +173,11 @@ class Exporter:
             if len(instances) > 0:
                 for instance in instances:
                     try:
-                        res = Resource.create_from_model(self, resource_type, DynamicProxy.return_value(instance))
+                        res = Resource.create_from_model(
+                            self,
+                            resource_type,
+                            DynamicProxy.return_value(instance, context=ProxyContext(path=f"<{instance}>")),
+                        )
                         resource_mapping[instance] = res
                         self.add_resource(res)
                     except UnknownException:
@@ -207,11 +192,17 @@ class Exporter:
 
                     except IgnoreResourceException:
                         ignored_set.add(instance)
-                        LOGGER.info(
+                        ignored_by_request[resource_type] += 1
+                        # Large models ignore tens of thousands of resources, so these are only logged at trace level
+                        LOGGER.log(
+                            const.LOG_LEVEL_TRACE,
                             "Ignoring resource of type %s because it requested to ignore it. (location: %s)",
                             resource_type,
                             instance.location,
                         )
+
+        for resource_type, count in ignored_by_request.items():
+            LOGGER.info("Ignored %d resources of type %s because they requested to be ignored", count, resource_type)
 
         self._load_resource_sets(types, resource_mapping)
         Resource.convert_requires(resource_mapping, ignored_set)
@@ -225,7 +216,7 @@ class Exporter:
         :param types: All Inmanta types present in the model. Maps the name of the type to the corresponding entity.
         :param resource_mapping: Maps in-model instances of resources to their deserialized Resource representation.
         """
-        resource_sets: dict[str, Optional[str]] = {}
+        resource_sets: dict[ResourceIdStr, Optional[str]] = {}
         resource_set_instances: list["Instance"] = (
             types["std::ResourceSet"].get_all_instances() if "std::ResourceSet" in types else []
         )
@@ -235,7 +226,7 @@ class Exporter:
             resources_in_set: list[Instance] = resource_set_instance.get_attribute("resources").get_value()
             for resource_in_set in resources_in_set:
                 if resource_in_set in resource_mapping:
-                    resource_id: str = resource_mapping[resource_in_set].id.resource_str()
+                    resource_id: ResourceIdStr = resource_mapping[resource_in_set].id.resource_str()
                     if resource_id in resource_sets and resource_sets[resource_id] != name:
                         raise CompilerException(
                             f"resource '{resource_id}' can not be part of multiple ResourceSets: "
@@ -276,11 +267,12 @@ class Exporter:
         if name not in Exporter.__export_functions:
             raise Exception("Export function %s does not exist." % name)
 
-        types, function = Exporter.__export_functions[name]
-        if len(types) > 0:
-            function(self, types=self._get_instance_proxies_of_types(types))
-        else:
-            function(self)
+        with proxy.exportcontext:
+            types, function = Exporter.__export_functions[name]
+            if len(types) > 0:
+                function(self, types=self._get_instance_proxies_of_types(types))
+            else:
+                function(self)
 
     def _call_dep_manager(self, types: ModelDict) -> None:
         """
@@ -306,10 +298,6 @@ class Exporter:
 
             if isinstance(requires, str):
                 myid = Id.parse_id(requires)
-                if myid.version == 0:
-                    raise Exception(
-                        f"A dependency manager inserted a resource id without version this is not allowed {requires}"
-                    )
                 return myid
             if isinstance(requires, Resource):
                 return requires.id
@@ -325,44 +313,22 @@ class Exporter:
             res.requires = {cleanup(r) for r in res.requires}
             res.resource_requires = {self._resources[r] for r in res.requires}
 
-    def _validate_graph(self) -> None:
+    def _dump_dependency_graph(self) -> None:
         """
-        Validate the graph and if requested by the user, dump it
+        Dump the dependency graph to the dependencies.dot file, if requested by the user.
         """
-        done: set[Resource] = set()
-
-        def find_cycle(current: Resource, working: set[Resource]) -> None:
-            if current in done:
-                return
-            if current in working:
-                raise DependencyCycleException(current)
-            working.add(current)
-            for dep in current.resource_requires:
-                try:
-                    find_cycle(dep, working)
-                except DependencyCycleException as e:
-                    e.add_to_cycle(current)
-                    raise e
-            done.add(current)
-            working.remove(current)
-
+        dot = "digraph G {\n"
         for res in self._resources.values():
-            if res not in done:
-                find_cycle(res, set())
+            res_id = res.id.resource_version_str()
+            dot += '\t"%s";\n' % res_id
 
-        if self.options and self.options.depgraph:
-            dot = "digraph G {\n"
-            for res in self._resources.values():
-                res_id = res.id.resource_version_str()
-                dot += '\t"%s";\n' % res_id
+            for req in res.resource_requires:
+                dot += f'\t"{res_id}" -> "{req}";\n'
 
-                for req in res.resource_requires:
-                    dot += f'\t"{res_id}" -> "{req}";\n'
+        dot += "}\n"
 
-            dot += "}\n"
-
-            with open("dependencies.dot", "wb+") as fd:
-                fd.write(dot.encode())
+        with open("dependencies.dot", "wb+") as fd:
+            fd.write(dot.encode())
 
     def get_version(self, no_commit: bool = False, partial_compile: bool = False) -> int:
         if no_commit or partial_compile:
@@ -372,12 +338,13 @@ class Exporter:
             LOGGER.warning("The environment for this model should be set for export to server!")
             return 0
         else:
-            conn = protocol.SyncClient("compiler")
-            result = conn.reserve_version(tid)
+            result = self.client.reserve_version(tid)
             if result.code != 200:
                 raise Exception(f"Unable to reserve version number from server (msg: {result.result})")
             return result.result["data"]
 
+    # Resource generation walks the same large, live object graph as the compile
+    @relaxed_gc_thresholds()
     def run(
         self,
         types: Optional[dict[str, Entity]],
@@ -385,19 +352,29 @@ class Exporter:
         metadata: dict[str, str] = {},
         no_commit: bool = False,
         include_status: bool = False,
-        model_export: bool = False,
         export_plugin: Optional[str] = None,
         partial_compile: bool = False,
         resource_sets_to_remove: Optional[Sequence[str]] = None,
-    ) -> Union[tuple[int, ResourceDict], tuple[int, ResourceDict, dict[str, ResourceState]]]:
+        allow_handler_code_update: bool = False,
+        export_env_var_settings: bool = True,
+    ) -> (
+        tuple[int, ResourceDict]
+        | tuple[int, ResourceDict, dict[ResourceIdStr, Literal[const.ResourceState.available, const.ResourceState.undefined]]]
+    ):
         """
         Run the export functions. Return value for partial json export uses 0 as version placeholder.
+
+        :param export_env_var_settings: True iff the environment settings, defined in the project.yml file,
+                                        will be updated on the server. This argument is used by the test suite
+                                        to make sure we don't connect to the server if the test itself doesn't
+                                        need a server at all.
         """
         start = time.time()
         if not partial_compile and resource_sets_to_remove:
             raise Exception("Cannot remove resource sets when a full compile was done")
         self._removed_resource_sets = set(resource_sets_to_remove) if resource_sets_to_remove is not None else set()
 
+        project = inmanta.module.Project.get()
         self.types = types
         self.scopes = scopes
 
@@ -423,10 +400,22 @@ class Exporter:
             else:
                 self._run_export_plugins_specified_in_config_file()
 
-        # validate the dependency graph
-        self._validate_graph()
+        if self.options and self.options.depgraph:
+            self._dump_dependency_graph()
 
         resources = self.resources_to_list()
+
+        export_to_json = self.options and self.options.json
+
+        # Update the environment settings, mentioned in the project.yml file, on the server.
+        if not self.failed and not no_commit and export_env_var_settings and not export_to_json:
+            result = self.client.protected_environment_settings_set_batch(
+                tid=self._get_env_id(),
+                settings=project.metadata.environment_settings or {},
+                protected_by=ProtectedBy.project_yml,
+            )
+            if result.code != 200:
+                raise Exception("Failed to update the environment settings, defined in the project.yml file, on the server.")
 
         export_done = time.time()
         LOGGER.debug("Generating resources from the compiled model took %0.03f seconds", export_done - start)
@@ -434,9 +423,10 @@ class Exporter:
         if len(self._resources) == 0:
             LOGGER.warning("Empty deployment model.")
 
-        if self.options and self.options.json:
+        if export_to_json:
             with open(self.options.json, "wb+") as fd:
                 fd.write(protocol.json_encode(resources).encode("utf-8"))
+
         elif (not self.failed or len(self._resources) > 0) and not no_commit:
             self._version = self.commit_resources(
                 self._version,
@@ -444,9 +434,9 @@ class Exporter:
                 metadata,
                 partial_compile,
                 list(self._removed_resource_sets),
-                Project.get().metadata.pip,
+                allow_handler_code_update=allow_handler_code_update,
             )
-            LOGGER.info("Committed resources with version %d" % self._version)
+            LOGGER.info("Committed resources with version %d", self._version)
 
         exported_version: int = self._version
         if include_status:
@@ -465,10 +455,6 @@ class Exporter:
         A resource is a map of attributes. This method validates the id
         of the resource and will add a version (if it is not set already)
         """
-        if resource.version > 0:
-            raise Exception("Versions should not be added to resources during model compilation.")
-
-        resource.set_version(self._version)
 
         if resource.id in self._resources:
             raise CompilerException("Resource %s exists more than once in the configuration model" % resource.id)
@@ -487,6 +473,7 @@ class Exporter:
         else:
             self._resource_state[resource.id.resource_str()] = const.ResourceState.available
 
+        resource.is_undefined = is_undefined
         self._resources[resource.id] = resource
 
     def resources_to_list(self) -> list[dict[str, Any]]:
@@ -500,24 +487,44 @@ class Exporter:
 
         return resources
 
-    def deploy_code(self, conn: protocol.SyncClient, tid: uuid.UUID, version: Optional[int] = None) -> None:
+    def register_code(
+        self,
+        code_manager: "inmanta.loader.CodeManager",
+    ) -> None:
         """Deploy code to the server"""
-        if version is None:
-            version = int(time.time())
 
-        code_manager = loader.CodeManager()
         LOGGER.info("Sending resources and handler source to server")
 
+        resource_types = set()
+
         # Load both resource definition and handlers
-        for type_name, resource_definition in resource.get_resources():
-            code_manager.register_code(type_name, resource_definition)
+        for resource_type, resource_definition in resource.get_resources():
+            code_manager.register_code(resource_type, resource_definition)
+            resource_types.add(resource_type)
 
-        for type_name, handler_definition in Commander.get_providers():
-            code_manager.register_code(type_name, handler_definition)
+        for resource_type, handler_definition in Commander.get_providers():
+            code_manager.register_code(resource_type, handler_definition)
+            resource_types.add(resource_type)
 
-        LOGGER.info("Uploading source files")
+        # Register all reference and mutator code to all resources. This is very coarse grained and can be optimized once
+        # usage patterns have been established.
+        for resource_type in resource_types:
+            for type_name, reference_or_mutator_definition in itertools.chain(
+                references.reference.get_references(), references.mutator.get_mutators()
+            ):
+                if not type_name.startswith("core::"):
+                    code_manager.register_code(resource_type, reference_or_mutator_definition)
 
-        upload_code(conn, tid, version, code_manager)
+        code_manager.register_modules()
+
+        upload_code(self.client, code_manager)
+
+    def _get_env_id(self) -> uuid.UUID:
+        tid = cfg_env.get()
+        if tid is None:
+            LOGGER.error("The environment for this model should be set!")
+            raise Exception("The environment for this model should be set!")
+        return tid
 
     def commit_resources(
         self,
@@ -526,50 +533,45 @@ class Exporter:
         metadata: dict[str, str],
         partial_compile: bool,
         resource_sets_to_remove: list[str],
-        pip_config: PipConfig,
+        allow_handler_code_update: bool = False,
     ) -> int:
         """
         Commit the entire list of resources to the configuration server.
 
         :return: The version for which resources were committed.
         """
-        tid = cfg_env.get()
-        if tid is None:
-            LOGGER.error("The environment for this model should be set!")
-            raise Exception("The environment for this model should be set!")
+        tid = self._get_env_id()
 
         if version is None and not partial_compile:
             raise Exception("Full export requires version to be set")
 
-        conn = protocol.SyncClient("compiler")
+        code_manager = inmanta.loader.CodeManager(resources=self._resources.keys())
 
-        # partial exports use the same code as the version they're based on
-        if not partial_compile:
-            self.deploy_code(conn, tid, version)
+        self.register_code(code_manager)
 
-        LOGGER.info("Uploading %d files" % len(self._file_store))
+        LOGGER.info("Uploading %d files", len(self._file_store))
 
         # collect all hashes and send them at once to the server to check
         # if they are already uploaded
         hashes = list(self._file_store.keys())
 
-        result = conn.stat_files(files=hashes)
+        result = self.client.stat_files(files=hashes)
 
         if result.code != 200:
             raise Exception("Unable to check status of files at server")
 
         to_upload = result.result["files"]
 
-        LOGGER.info("Only %d files are new and need to be uploaded" % len(to_upload))
+        LOGGER.info("Only %d files are new and need to be uploaded", len(to_upload))
         for hash_id in to_upload:
             content = self._file_store[hash_id]
 
-            result = conn.upload_file(id=hash_id, content=base64.b64encode(content).decode("ascii"))
+            result = self.client.upload_file(id=hash_id, content=base64.b64encode(content).decode("ascii"))
 
             if result.code != 200:
-                LOGGER.error("Unable to upload file with hash %s" % hash_id)
+                LOGGER.error("Unable to upload file with hash %s", hash_id)
             else:
-                LOGGER.debug("Uploaded file with hash %s" % hash_id)
+                LOGGER.debug("Uploaded file with hash %s", hash_id)
 
         # Collecting version information
         version_info = {const.EXPORT_META_DATA: metadata}
@@ -584,9 +586,9 @@ class Exporter:
                 else:
                     LOGGER.debug("  %s not in any resource set", rid)
 
-        def do_put(**kwargs: object) -> Result:
+        def do_put(project_constraints: str | None = None, **kwargs: object) -> protocol.Result:
             if partial_compile:
-                result = conn.put_partial(
+                result = self.client.put_partial(
                     tid=tid,
                     resources=resources,
                     resource_sets=self._resource_sets,
@@ -594,10 +596,13 @@ class Exporter:
                     resource_state=self._resource_state,
                     version_info=version_info,
                     removed_resource_sets=resource_sets_to_remove,
+                    module_version_info=code_manager.get_module_version_info(),
+                    allow_handler_code_update=allow_handler_code_update,
                     **kwargs,
                 )
             else:
-                result = conn.put_version(
+                assert version is not None
+                result = self.client.put_version(
                     tid=tid,
                     version=version,
                     resources=resources,
@@ -605,13 +610,17 @@ class Exporter:
                     unknowns=unknown_parameters,
                     resource_state=self._resource_state,
                     version_info=version_info,
-                    compiler_version=get_compiler_version(),
+                    module_version_info=code_manager.get_module_version_info(),
+                    project_constraints=project_constraints,
                     **kwargs,
                 )
             return result
 
         # Backward compatibility with ISO6 servers
-        result = do_put(pip_config=pip_config)
+        project = inmanta.module.Project.get()
+        pip_config = project.metadata.pip
+        project_constraints = project.get_all_constraints()
+        result = do_put(project_constraints=project_constraints, pip_config=pip_config)
         if (
             result.code == 400
             and isinstance(result.result, dict)
@@ -625,7 +634,7 @@ class Exporter:
 
         if result.code != 200:
             LOGGER.error("Failed to commit resource updates (%s)", result.result["message"])
-            raise Exception("Failed to commit resource updates (%s)" % result.result["message"])
+            raise ExportFailedException(result.result["message"])
 
         if version == 0:
             assert result.result is not None

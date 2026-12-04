@@ -33,14 +33,12 @@ from inmanta.data import (
     ENVIRONMENT_METRICS_RETENTION,
     Agent,
     Compile,
-    ConfigurationModel,
     Environment,
     EnvironmentMetricsGauge,
     EnvironmentMetricsTimer,
-    Resource,
-    Setting,
+    SchedulerSession,
 )
-from inmanta.data.model import EnvironmentMetricsResult
+from inmanta.dto.environment import EnvironmentMetricsResult, EnvSettingType
 from inmanta.protocol import methods_v2
 from inmanta.protocol.decorators import handle
 from inmanta.protocol.exceptions import BadRequest
@@ -90,47 +88,6 @@ class MetricValueTimer(MetricValue):
     ) -> None:
         super().__init__(metric_name, count, environment, category)
         self.value = value
-
-
-LATEST_RELEASED_MODELS_SUBQUERY: str = textwrap.dedent(
-    f"""
-    latest_released_models AS (
-        SELECT cm.environment, MAX(cm.version) AS version
-        FROM {ConfigurationModel.table_name()} AS cm
-        WHERE cm.released = TRUE
-        GROUP BY cm.environment
-    )
-    """.strip(
-        "\n"
-    )
-).strip()
-"""
-Subquery to get the latest released version for each environment. Environments with no released versions are absent.
-To be used like f"WITH {LATEST_RELEASED_MODELS_SUBQUERY} <main_query>". The main query can use the name 'latest_released_models'
-to refer to this table.
-"""
-
-LATEST_RELEASED_RESOURCES_SUBQUERY: str = (
-    LATEST_RELEASED_MODELS_SUBQUERY
-    + textwrap.dedent(
-        f"""
-        , latest_released_resources AS (
-            SELECT r.*
-            FROM {Resource.table_name()} AS r
-            INNER JOIN latest_released_models as cm
-                ON r.environment = cm.environment AND r.model = cm.version
-        )
-        """.strip(
-            "\n"
-        )
-    ).strip()
-)
-"""
-Subquery to get the resources for latest released version for each environment. Environments with no released versions are
-absent. Includes LATEST_RELEASED_MODELS_SUBQUERY.
-To be used like f"WITH {LATEST_RELEASED_RESOURCES_SUBQUERY} <main_query>. The main query can use the name
-'latest_released_resources' to refer to this table.
-"""
 
 
 class MetricsCollector(abc.ABC):
@@ -208,7 +165,14 @@ class EnvironmentMetricsService(protocol.ServerSlice):
         async with Environment.get_connection() as con:
             query = f"""
             WITH env_and_retention_time_in_hours AS (
-                SELECT id, (CASE WHEN e.settings ? $1 THEN (e.settings->>$1)::integer ELSE $2 END) AS retention_time_in_hours
+                SELECT
+                    id,
+                    (
+                        CASE
+                            WHEN e.settings->'settings' ? $1 THEN (e.settings->'settings'->$1->>'value')::integer
+                            ELSE $2
+                        END
+                    ) AS retention_time_in_hours
                 FROM {Environment.table_name()} AS e
                 WHERE e.halted IS FALSE
             ), env_and_delete_before_timestamp AS (
@@ -224,10 +188,12 @@ class EnvironmentMetricsService(protocol.ServerSlice):
             USING env_and_delete_before_timestamp AS e_to_dt
             WHERE emt.environment=e_to_dt.id AND emt.timestamp < e_to_dt.delete_before_timestamp
             """
-            environment_metrics_retention_setting: Setting = Environment.get_setting_definition(ENVIRONMENT_METRICS_RETENTION)
+            default_metrics_retention_time: EnvSettingType | None = Environment.get_default_for_setting(
+                ENVIRONMENT_METRICS_RETENTION
+            )
             values = [
                 ENVIRONMENT_METRICS_RETENTION,
-                environment_metrics_retention_setting.default,
+                default_metrics_retention_time,
                 datetime.now().astimezone(),
             ]
             await con.execute(query, *values)
@@ -281,7 +247,7 @@ class EnvironmentMetricsService(protocol.ServerSlice):
         async with EnvironmentMetricsGauge.get_connection() as con:
             metrics_collector: MetricsCollector
             for metrics_collector in self.metrics_collectors.values():
-                metric_type: str = metrics_collector.get_metric_type()
+                metric_type: MetricType = metrics_collector.get_metric_type()
                 metric_values: Sequence[MetricValue] = await metrics_collector.get_metric_value(
                     old_previous_timestamp, now, connection=con
                 )
@@ -352,12 +318,24 @@ class EnvironmentMetricsService(protocol.ServerSlice):
         end_interval: datetime,
         nb_datapoints: int,
         round_timestamps: bool = False,
+        trim_end_interval_to_current_time: bool = False,
     ) -> EnvironmentMetricsResult:
+        now = datetime.now().astimezone(start_interval.tzinfo)
+        end_interval_name = "end_interval"
+        if trim_end_interval_to_current_time:
+            if not round_timestamps:
+                raise BadRequest(
+                    "trim_end_interval_to_current_time can only be set to True when round_timestamps is set to True."
+                )
+            if end_interval > now:
+                end_interval = now
+                end_interval_name = "the current time"
         if start_interval >= end_interval:
-            raise BadRequest("start_interval should be strictly smaller than end_interval.")
+            raise BadRequest(f"start_interval should be strictly smaller than {end_interval_name}.")
         if start_interval + timedelta(minutes=1) * nb_datapoints >= end_interval:
             raise BadRequest(
-                "start_interval and end_interval should be at least <nb_datapoints> minutes separated from each other."
+                f"start_interval and {end_interval_name} should be at least <nb_datapoints> minutes separated from each"
+                " other."
             )
         if nb_datapoints <= 0:
             raise BadRequest("nb_datapoints should be larger than 0")
@@ -366,12 +344,16 @@ class EnvironmentMetricsService(protocol.ServerSlice):
         if round_timestamps and (end_interval - start_interval).total_seconds() < 3600 * nb_datapoints:
             raise BadRequest(
                 "When round_timestamps is set to True, the number of hours between start_interval"
-                " and end_interval should be at least the amount of hours equal to nb_datapoints."
+                f" and {end_interval_name} should be at least the amount of hours equal to nb_datapoints."
             )
 
         start_interval, end_interval, nb_datapoints, timestamps = self._divide_time_interval_in_time_windows(
             start_interval, end_interval, nb_datapoints, round_timestamps
         )
+        if trim_end_interval_to_current_time and timestamps[-1] > now:
+            # The last time window ends at the current time. The query only reads the metrics until then, but width_bucket
+            # still uses the full time window, because it needs time windows of equal length.
+            timestamps[-1] = now
 
         unknown_metric_names = [
             m for m in metrics if m not in self.metrics_collectors.keys() and m != "orchestrator.compile_rate"
@@ -380,27 +362,31 @@ class EnvironmentMetricsService(protocol.ServerSlice):
             raise BadRequest(f"The following metrics given in the metrics parameter are unknown: {unknown_metric_names}")
 
         def _get_sub_query(metric: str, group_by: str, table_name: str, aggregation_function: str, metrics_list: str) -> str:
-            return textwrap.dedent(
-                f"""
+            # bucket_nr is computed in a sub-select, so that the aggregation_function can use it
+            return textwrap.dedent(f"""
                 SELECT
                     {metric},
                     {group_by},
-                    width_bucket(
-                        EXTRACT(EPOCH FROM timestamp),
-                        EXTRACT(EPOCH FROM $2::timestamp with time zone),
-                        EXTRACT(EPOCH FROM $3::timestamp with time zone),
-                        $4
-                    ) as bucket_nr,
+                    bucket_nr,
                     {aggregation_function} as value
-                FROM {table_name}
-                WHERE
-                    environment=$1
-                    AND timestamp >= $2::timestamp with time zone
-                    AND timestamp < $3::timestamp with time zone
-                    AND metric_name=ANY({metrics_list}::varchar[])
+                FROM (
+                    SELECT
+                        *,
+                        width_bucket(
+                            EXTRACT(EPOCH FROM timestamp),
+                            EXTRACT(EPOCH FROM $2::timestamp with time zone),
+                            EXTRACT(EPOCH FROM $3::timestamp with time zone),
+                            $4
+                        ) as bucket_nr
+                    FROM {table_name}
+                    WHERE
+                        environment=$1
+                        AND timestamp >= $2::timestamp with time zone
+                        AND timestamp < $6::timestamp with time zone
+                        AND metric_name=ANY({metrics_list}::varchar[])
+                ) AS metrics_in_time_windows
                 GROUP BY metric_name, category, bucket_nr
-            """
-            ).strip()
+            """).strip()
 
         query_on_gauge_table = _get_sub_query(
             metric="metric_name",
@@ -416,13 +402,28 @@ class EnvironmentMetricsService(protocol.ServerSlice):
             aggregation_function="(sum(value)::float)/NULLIF(sum(count)::float, 0)",
             metrics_list="$5",
         )
+        hours_per_time_window = (
+            "(EXTRACT(epoch FROM ($3::timestamp with time zone - $2::timestamp with time zone)))::float / 3600 / $4"
+        )
         query_for_compiler_rate = _get_sub_query(
             metric="'orchestrator.compile_rate'",
             group_by=f"'{DEFAULT_CATEGORY}'",
             table_name=EnvironmentMetricsTimer.table_name(),
-            aggregation_function=(
-                "(sum(count)::float) / ((EXTRACT(epoch FROM ($3::timestamp - $2::timestamp)))::float / 3600 / $4)::float"
-            ),
+            # The number of compiles per hour in each time window. When trim_end_interval_to_current_time ended the last
+            # time window at the current time ($6), it is divided by its actual length ($6 - $7), not by the full length.
+            # That length is at least COLLECTION_INTERVAL_IN_SEC, to avoid spikes caused by small windows: a flush stores the
+            # compiles of the COLLECTION_INTERVAL_IN_SEC before it, so a time window that started 5 seconds ago can already
+            # hold a minute of compiles.
+            aggregation_function=f"""
+                (sum(count)::float) / CASE
+                    WHEN bucket_nr = $4 AND $3::timestamp with time zone > $6::timestamp with time zone THEN
+                        GREATEST(
+                            EXTRACT(epoch FROM ($6::timestamp with time zone - $7::timestamp with time zone)),
+                            {COLLECTION_INTERVAL_IN_SEC}
+                        ) / 3600
+                    ELSE {hours_per_time_window}
+                END
+            """,
             metrics_list="'{ orchestrator.compile_time }'",
         )
         query = f"""
@@ -437,7 +438,9 @@ class EnvironmentMetricsService(protocol.ServerSlice):
             m: [0 if m == "orchestrator.compile_rate" else None for _ in range(nb_datapoints)] for m in metrics
         }
         async with EnvironmentMetricsGauge.get_connection() as con:
-            values = [env.id, start_interval, end_interval, nb_datapoints, metrics]
+            values: list[object] = [env.id, start_interval, end_interval, nb_datapoints, metrics, timestamps[-1]]
+            if "orchestrator.compile_rate" in metrics:
+                values.append(timestamps[-2] if nb_datapoints > 1 else start_interval)
             records = await con.fetch(query, *values)
             for r in records:
                 if r["value"] is None:
@@ -461,7 +464,7 @@ class EnvironmentMetricsService(protocol.ServerSlice):
                         result_metrics[metric_name][index_in_list][category] = value
 
         # Convert to naive timestamps
-        return EnvironmentMetricsResult(start=start_interval, end=end_interval, timestamps=timestamps, metrics=result_metrics)
+        return EnvironmentMetricsResult(start=start_interval, end=timestamps[-1], timestamps=timestamps, metrics=result_metrics)
 
 
 class ResourceCountMetricsCollector(MetricsCollector):
@@ -479,17 +482,24 @@ class ResourceCountMetricsCollector(MetricsCollector):
         self, start_interval: datetime, end_interval: datetime, connection: asyncpg.connection.Connection
     ) -> Sequence[MetricValue]:
         query: str = f"""
-            WITH {LATEST_RELEASED_RESOURCES_SUBQUERY}, nonzero_statuses AS (
-                SELECT r.environment, r.status, COUNT(*) AS count
-                FROM latest_released_resources AS r
-                GROUP BY r.environment, r.status
+            WITH resource_statuses AS (
+                SELECT rps.environment,
+                {const.SQL_RESOURCE_STATUS_SELECTOR} AS status
+                FROM public.resource_persistent_state AS rps
+                WHERE rps.orphaned_after IS NULL
+            ),
+            nonzero_statuses AS (
+                SELECT environment, status, COUNT(*) AS count
+                FROM resource_statuses AS r
+                GROUP BY environment, status
             )
-            SELECT e.id as environment, s.name as status, COALESCE(r.count, 0) as count
+            SELECT e.id as environment, s.name as status, COALESCE(nzsr.count, 0) as count
             FROM {Environment.table_name()} AS e
             CROSS JOIN unnest(enum_range(NULL::resourcestate)) AS s(name)
-            LEFT JOIN nonzero_statuses AS r
-            ON r.environment = e.id AND r.status = s.name
-            ORDER BY r.environment, r.status
+            LEFT JOIN nonzero_statuses AS nzsr
+            -- "orphaned" is not a part of the public.resourcestate enum but it should never appear here
+            ON nzsr.environment = e.id AND nzsr.status::resourcestate = s.name
+            ORDER BY nzsr.environment, nzsr.status
             """
         metric_values: list[MetricValue] = []
         result: Sequence[asyncpg.Record] = await connection.fetch(query)
@@ -525,10 +535,9 @@ WITH agent_counts AS (
                 THEN 'paused'
             WHEN EXISTS(
                 SELECT 1
-                FROM {Agent.table_name()} AS a_inner
-                WHERE a_inner.environment=a.environment
-                    AND a_inner.name=$1
-                    AND a_inner.id_primary IS NOT NULL
+                FROM {SchedulerSession.table_name()} AS s
+                WHERE s.environment=a.environment
+                    AND s.expired IS NULL
             )
                 THEN 'up'
                 ELSE 'down'

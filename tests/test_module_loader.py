@@ -19,7 +19,6 @@ Contact: code@inmanta.com
 import logging
 import os
 import py_compile
-import re
 import shutil
 import sys
 from collections import abc
@@ -31,21 +30,20 @@ import pytest
 
 import inmanta.util
 from inmanta import compiler, const, env, loader, plugins, resources
-from inmanta.ast import CompilerException
 from inmanta.const import CF_CACHE_DIR
 from inmanta.data.model import PipConfig
 from inmanta.env import ConflictingRequirements, LocalPackagePath, PackageNotFound
 from inmanta.module import (
     DummyProject,
     InmantaModuleRequirement,
+    ModuleGeneration,
     ModuleLoadingException,
     ModuleNotFoundException,
-    ModuleV1,
     ModuleV2,
     ModuleV2Source,
     Project,
 )
-from inmanta.moduletool import ModuleConverter, ModuleTool, ProjectTool
+from inmanta.moduletool import ModuleTool, ProjectTool
 from packaging.version import Version
 from utils import PipIndex, create_python_package, log_contains, module_from_template, v1_module_from_template
 
@@ -85,60 +83,6 @@ def test_v2_module_loading(
     # Make sure the cache files are created
     cache_folder = os.path.join(snippetcompiler.project_dir, CF_CACHE_DIR)
     assert len(os.listdir(cache_folder)) > 0
-
-
-def test_v1_and_v2_module_installed_simultaneously(
-    tmpdir: py.path.local, snippetcompiler_clean, capsys, caplog, modules_dir: str
-) -> None:
-    """
-    When a module is installed both in V1 and V2 format, ensure that:
-       * A warning is logged
-       * The V2 module is loaded and not the V1 module.
-    """
-
-    module_name = "v1_print_plugin"
-
-    def compile_and_verify(
-        expected_message: str, expect_warning: bool, install_v2_modules: list[LocalPackagePath] = []
-    ) -> None:
-        caplog.clear()
-        snippetcompiler_clean.setup_for_snippet(f"import {module_name}", install_v2_modules=install_v2_modules, autostd=False)
-        snippetcompiler_clean.do_export()
-        assert expected_message in capsys.readouterr().out
-        got_warning = f"Module {module_name} is installed as a V1 module and a V2 module" in caplog.text
-        assert got_warning == expect_warning
-
-    # Run compile. Only a V1 module is installed in the module path
-    expected_message_v1 = "Hello world"
-    compile_and_verify(expected_message=expected_message_v1, expect_warning=False)
-    assert isinstance(Project.get().modules[module_name], ModuleV1)
-
-    # Convert V1 module to V2 module and install it as well
-    module_dir = os.path.join(modules_dir, module_name)
-    v1_module_dir = os.path.join(tmpdir, "v1_module")
-    shutil.copytree(module_dir, v1_module_dir)
-    assert os.path.isdir(v1_module_dir)
-    v2_module_dir = os.path.join(tmpdir, "v2_module")
-    module = ModuleV1(project=DummyProject(autostd=False), path=v1_module_dir)
-    ModuleConverter(module).convert(output_directory=v2_module_dir)
-
-    # Print a different message in the V2 module, to detect which of both gets loaded
-    expected_message_v2 = "Other message"
-    with open(os.path.join(v2_module_dir, "model", "_init.cf"), "r+") as fd:
-        content = fd.read()
-        assert expected_message_v1 in content
-        content = content.replace(expected_message_v1, expected_message_v2)
-        assert expected_message_v2 in content
-        fd.seek(0)
-        fd.write(content)
-
-    # Run compile again. V1 version and V2 version are installed simultaneously
-    compile_and_verify(
-        expected_message=expected_message_v2,
-        expect_warning=True,
-        install_v2_modules=[LocalPackagePath(path=v2_module_dir, editable=False)],
-    )
-    assert isinstance(Project.get().modules[module_name], ModuleV2)
 
 
 def test_v1_module_depends_on_v1_and_v2_module(
@@ -185,14 +129,14 @@ def test_install_module_no_v2_source(snippetcompiler) -> None:
             ],
         )
 
-    message: str = (
-        "Attempting to install a v2 module non_existing_module but pip is not configured. Add the relevant pip indexes "
-        "to the project config file. e.g. to set PyPi as pip index, add the following to `project.yml`:\n"
+    message_re: str = (
+        "Attempting to install 'inmanta-module-non-existing-module inmanta-core==.*' but pip is not configured. Add the"
+        " relevant pip indexes to the project config file. e.g. to set PyPi as pip index, add the following to `project.yml`:\n"
         "pip:\n"
         "  index_url: https://pypi.org/simple\n"
         "Another option is to set `pip.use_system_config = true` to use the system's pip config."
     )
-    e.match(re.escape(message))
+    e.match(message_re)
 
 
 @pytest.mark.parametrize("allow_v1", [True, False])
@@ -209,27 +153,11 @@ def test_load_module_v1_already_installed(snippetcompiler, modules_dir: str, all
 
     assert module_name not in project.modules
     if allow_v1:
-        project.load_module(module_name=module_name, install_v1=False, allow_v1=allow_v1)
+        project.load_module(module_name=module_name, allow_v1=allow_v1)
         assert module_name in project.modules
     else:
         with pytest.raises(ModuleNotFoundException, match=f"Could not find module {module_name}"):
-            project.load_module(module_name=module_name, install_v1=False, allow_v1=allow_v1)
-
-
-def test_load_module_v1_module_using_install(snippetcompiler) -> None:
-    """
-    Test whether the Project.load_module() method works correctly when a module is only available as a V1 module
-    and that module is not yet present in the module path.
-    """
-    module_name = "std"
-    project: Project = snippetcompiler.setup_for_snippet(snippet=f"import {module_name}", install_project=False)
-    # Remove std module in downloadpath created by other test case
-    shutil.rmtree(os.path.join(project.downloadpath, module_name), ignore_errors=True)
-    assert module_name not in project.modules
-    assert module_name not in os.listdir(project.downloadpath)
-    project.load_module(module_name=module_name, install_v1=True, allow_v1=True)
-    assert module_name in project.modules
-    assert module_name in os.listdir(project.downloadpath)
+            project.load_module(module_name=module_name, allow_v1=allow_v1)
 
 
 @pytest.mark.parametrize("allow_v1", [True, False])
@@ -255,7 +183,7 @@ def test_load_module_v2_already_installed(
     )
 
     assert module_name not in project.modules
-    project.load_module(module_name=module_name, install_v2=False, allow_v1=allow_v1)
+    project.load_module(module_name=module_name, allow_v1=allow_v1)
     assert module_name in project.modules
 
 
@@ -271,90 +199,38 @@ def test_load_module_v2_module_using_install(
     """
     module_name = "minimalv2module"
     project: Project = snippetcompiler_clean.setup_for_snippet(
-        snippet=f"import {module_name}", index_url=local_module_package_index, install_project=False
+        snippet=f"import {module_name}",
+        index_url=local_module_package_index,
+        python_requires=[inmanta.util.parse_requirement(requirement="inmanta-module-minimalv2module")],
+        install_project=False,
     )
     assert module_name not in project.modules
     assert module_name not in os.listdir(project.downloadpath)
     if install:
-        project.load_module(module_name=module_name, install_v1=install, install_v2=install, allow_v1=True)
+        project.install_modules()
     else:
         with pytest.raises(ModuleNotFoundException, match=f"Could not find module {module_name}"):
-            project.load_module(module_name=module_name, install_v1=install, install_v2=install, allow_v1=True)
+            project.load_module(module_name=module_name, allow_v1=True)
     assert (module_name in project.modules) == install
     assert module_name not in os.listdir(project.downloadpath)
 
 
-@pytest.mark.parametrize("allow_v1", [True, False])
-def test_load_module_module_not_found(snippetcompiler_clean, allow_v1: bool) -> None:
+def test_load_module_module_not_found(snippetcompiler_clean) -> None:
     """
     Assert behavior when a module is not found as a V1 or a V2 module.
     """
-    module_name = "non_existing_module"
     snippetcompiler_clean.modules_dir = None
     project: Project = snippetcompiler_clean.setup_for_snippet(
-        snippet=f"import {module_name}", install_project=False, index_url="non_existing_local_index"
-    )
-    with pytest.raises(ModuleNotFoundException, match=f"Could not find module {module_name}"):
-        project.load_module(module_name=module_name, install_v1=allow_v1, install_v2=True, allow_v1=allow_v1)
-
-
-def test_load_module_v1_and_v2_installed(
-    tmpdir: py.path.local,
-    snippetcompiler_clean,
-    modules_dir: str,
-    caplog,
-) -> None:
-    """
-    Test whether the Project.load_module() method works correctly when the v1 and v2 version of a module are both installed.
-    The V2 module should be loaded and a warning should be logged.
-    """
-    module_name = "minimalv1module"
-    module_dir = os.path.join(modules_dir, module_name)
-
-    # Convert v1 to v2 module
-    module = ModuleV1(project=DummyProject(autostd=False), path=module_dir)
-    module_dir_v2 = os.path.join(tmpdir, f"{module_name}-v2")
-    ModuleConverter(module).convert(output_directory=module_dir_v2)
-
-    # The V1 module is installed implicitly. The snippetcompiler_clean fixture adds
-    # the `modules_dir` to the modulepath of the newly created project.
-    project: Project = snippetcompiler_clean.setup_for_snippet(
-        snippet=f"import {module_name}",
-        install_v2_modules=[LocalPackagePath(module_dir_v2, editable=False)],
+        snippet="",
+        python_requires=[inmanta.util.parse_requirement(requirement="inmanta-module-non-existing-module")],
         install_project=False,
+        index_url="non_existing_local_index",
     )
-
-    assert module_name not in project.modules
-    caplog.clear()
-    with caplog.at_level(logging.WARNING):
-        project.load_module(module_name=module_name, install_v1=False, install_v2=False, allow_v1=True)
-    assert f"Module {module_name} is installed as a V1 module and a V2 module: V1 will be ignored." in caplog.text
-    assert module_name in project.modules
-    assert isinstance(project.modules[module_name], ModuleV2)
-
-
-@pytest.mark.parametrize("preload_v1_module", [True, False])
-def test_load_module_recursive_v2_module_depends_on_v1(
-    local_module_package_index: str, snippetcompiler, preload_v1_module: bool
-) -> None:
-    """
-    A V2 module cannot depend on a V1 module. This test case ensure that the load_module_recursive() method
-    raises an error when a dependency of a V2 module is only available as a V1 module.
-
-    Dependency graph:  v2_depends_on_v1 (V2)  --->  mod1 (V1)
-    """
-    project = snippetcompiler.setup_for_snippet(
-        snippet="import v2_depends_on_v1",
-        index_url=local_module_package_index,
-        python_requires=[inmanta.util.parse_requirement(requirement="inmanta-module-v2-depends-on-v1")],
-        install_project=False,
-    )
-    if preload_v1_module:
-        project.get_module("mod1", allow_v1=True)
-    assert ("mod1" in project.modules) == preload_v1_module
-
-    with pytest.raises(ModuleLoadingException, match="Failed to load module mod1"):
-        project.load_module_recursive(install=True)
+    with pytest.raises(
+        PackageNotFound,
+        match="Packages inmanta-module-non-existing-module were not found in the given indexes",
+    ):
+        project.install_modules()
 
 
 def test_load_module_recursive_complex_module_dependencies(local_module_package_index: str, snippetcompiler) -> None:
@@ -378,7 +254,8 @@ def test_load_module_recursive_complex_module_dependencies(local_module_package_
     )
     assert "complex_module_dependencies_mod1" not in project.modules
     assert "complex_module_dependencies_mod2" not in project.modules
-    loaded_namespaces: set[str] = {ns for ns, _, _ in project.load_module_recursive(install=True)}
+    project.install_modules()
+    loaded_namespaces: set[str] = {ns for ns, _, _ in project.load_module_recursive()}
     assert "complex_module_dependencies_mod1" in project.modules
     assert "complex_module_dependencies_mod2" in project.modules
     expected_namespaces = {
@@ -407,7 +284,7 @@ def test_load_import_based_v2_project(local_module_package_index: str, snippetco
             project_requires=[InmantaModuleRequirement.parse(module_name)],
             python_requires=requires,
         )
-        project.load_module_recursive(install=True)
+        project.install_modules()
 
     with pytest.raises(ModuleLoadingException, match=f"Failed to load module {module_name}"):
         load()
@@ -415,7 +292,6 @@ def test_load_import_based_v2_project(local_module_package_index: str, snippetco
     load([inmanta.util.parse_requirement(requirement=ModuleV2Source.get_package_name_for(module_name))])
 
 
-@pytest.mark.parametrize("v1", [True, False])
 @pytest.mark.parametrize("explicit_dependency", [True, False])
 def test_load_import_based_v2_module(
     local_module_package_index: str,
@@ -423,7 +299,6 @@ def test_load_import_based_v2_module(
     modules_dir: str,
     modules_v2_dir: str,
     tmpdir: py.path.local,
-    v1: bool,
     explicit_dependency: bool,
 ) -> None:
     """
@@ -441,24 +316,15 @@ def test_load_import_based_v2_module(
         [InmantaModuleRequirement.parse(dependency_module_name)] if explicit_dependency else []
     )
 
-    if v1:
-        v1_module_from_template(
-            os.path.join(modules_dir, "minimalv1module"),
-            os.path.join(libs_dir, main_module_name),
-            new_name=main_module_name,
-            new_content_init_cf=model,
-            new_requirements=requirements,
-        )
-    else:
-        module_from_template(
-            os.path.join(modules_v2_dir, "minimalv2module"),
-            os.path.join(str(tmpdir), main_module_name),
-            new_name=main_module_name,
-            new_content_init_cf=model,
-            new_requirements=requirements,
-            install=False,
-            publish_index=index,
-        )
+    module_from_template(
+        os.path.join(modules_v2_dir, "minimalv2module"),
+        os.path.join(str(tmpdir), main_module_name),
+        new_name=main_module_name,
+        new_content_init_cf=model,
+        new_requirements=requirements,
+        install=False,
+        publish_index=index,
+    )
 
     project: Project = snippetcompiler_clean.setup_for_snippet(
         f"import {main_module_name}",
@@ -469,17 +335,15 @@ def test_load_import_based_v2_module(
         extra_index_url=[index.url],
         # make sure that even listing the requirement in project.yml does not suffice
         project_requires=[InmantaModuleRequirement.parse(dependency_module_name)],
-        python_requires=(
-            [] if v1 else [inmanta.util.parse_requirement(requirement=ModuleV2Source.get_package_name_for(main_module_name))]
-        ),
+        python_requires=[inmanta.util.parse_requirement(requirement=ModuleV2Source.get_package_name_for(main_module_name))],
     )
 
     if explicit_dependency:
         # assert that it doesn't raise an error with explicit requirements set
-        project.load_module_recursive(install=True)
+        project.install_modules()
     else:
         with pytest.raises(ModuleLoadingException, match=f"Failed to load module {dependency_module_name}"):
-            project.load_module_recursive(install=True)
+            project.install_modules()
 
 
 def test_module_unload(
@@ -640,9 +504,10 @@ def test_project_requirements_dont_overwrite_core_requirements_index(
     tmpdir: py.path.local,
 ) -> None:
     """
-    A module from index has a requirement that is also a requirement of core
-    but with another version. The requirements of core should not be
-    overwritten. The module gets installed from index.
+    Verify that installing a module from a package index never overrides the requirements of inmanta-core.
+
+    The module requires a version of Jinja2 that is incompatible with the Jinja2 requirement of inmanta-core. The install
+    must fail with a ConflictingRequirements error and leave the installed Jinja2 untouched.
     """
     if "inmanta-core" in env.process_env.get_installed_packages(only_editable=True):
         pytest.skip(
@@ -667,7 +532,6 @@ def test_project_requirements_dont_overwrite_core_requirements_index(
         "",
         install_project=False,
         index_url=index.url,
-        extra_index_url=["https://pypi.org/simple"],
         python_requires=[InmantaModuleRequirement.parse(module_name).get_python_package_requirement()],
         autostd=False,
     )
@@ -684,13 +548,11 @@ def test_project_requirements_dont_overwrite_core_requirements_index(
 
 
 @pytest.mark.slowtest
-@pytest.mark.parametrize("strict_deps_check", [True, False, None])
 def test_module_conflicting_dependencies_with_v2_modules(
     snippetcompiler_clean,
     modules_v2_dir: str,
     tmpdir: py.path.local,
     caplog,
-    strict_deps_check: Optional[bool],
 ) -> None:
     """
     Show an error message when installing a module that breaks the dependencies
@@ -746,87 +608,16 @@ def test_module_conflicting_dependencies_with_v2_modules(
         index_url=index.url,
         python_requires=[req1, req2],
         autostd=False,
-        strict_deps_check=strict_deps_check,
     )
 
     # Install project
-    msg: str = "Incompatibility between constraint x"
-    if strict_deps_check is None or strict_deps_check:
-        with pytest.raises(ConflictingRequirements) as e:
-            project.install_modules()
-        assert msg in e.value.get_message()
-    else:
-        # The version conflict is present in a transitive dependency, so without strict_deps_check enabled,
-        # only a warning message will be logged.
-        with caplog.at_level(logging.WARNING):
-            caplog.clear()
-            project.install_modules()
-            assert msg in caplog.text
-
-
-@pytest.mark.slowtest
-@pytest.mark.parametrize("strict_deps_check", [True, False, None])
-def test_module_conflicting_dependencies_with_v1_module(
-    snippetcompiler_clean,
-    modules_dir: str,
-    modules_v2_dir: str,
-    tmpdir: py.path.local,
-    strict_deps_check: Optional[bool],
-) -> None:
-    """
-    Show an error message when installing a module that breaks the dependencies
-    of another one. modulev1 depends on y~=1.0.0.
-    after the install of modulev1 we try to install minimalv2module2 which
-    requires y~=2.0.0. those 2 requirements conflict which each other.
-    """
-    index: PipIndex = PipIndex(artifact_dir=os.path.join(str(tmpdir), ".custom-index"))
-    # Create a python package x with version 1.0.0
-    create_python_package("y", Version("1.0.0"), str(tmpdir.join("y-1.0.0")), publish_index=index)
-
-    # Create a python package x with version 2.0.0
-    create_python_package("y", Version("2.0.0"), str(tmpdir.join("y-2.0.0")), publish_index=index)
-
-    # Create the first module
-    module_name1: str = "minimalv1module"
-    module_path1: str = str(tmpdir.join("modulev1"))
-    v1_module_from_template(
-        os.path.join(modules_dir, module_name1),
-        module_path1,
-        new_name="modulev1",
-        new_requirements=[inmanta.util.parse_requirement(requirement="y~=1.0.0")],
+    msg: str = (
+        "Cannot install inmanta-module-minimalv2module and inmanta-module-minimalv2module2==1.2.3"
+        " because these package versions have conflicting dependencies"
     )
-
-    # Create the second module
-    module_name2: str = "minimalv2module"
-    module_path2: str = str(tmpdir.join(module_name2))
-    module_from_template(
-        os.path.join(modules_v2_dir, module_name2),
-        module_path2,
-        new_requirements=[inmanta.util.parse_requirement(requirement="y~=2.0.0")],
-        publish_index=index,
-    )
-
-    req = InmantaModuleRequirement.parse(module_name2).get_python_package_requirement()
-
-    # Setup project
-    project: Project = snippetcompiler_clean.setup_for_snippet(
-        "import modulev1",
-        install_project=False,
-        index_url=index.url,
-        python_requires=[req],
-        autostd=False,
-        add_to_module_path=[str(tmpdir)],
-        strict_deps_check=strict_deps_check,
-    )
-
-    # Install project
-    with pytest.raises(CompilerException) as e:
-        # The version conflict is present in a direct dependency, so this always results in an error.
+    with pytest.raises(ConflictingRequirements) as e:
         project.install_modules()
-    if strict_deps_check is None or strict_deps_check:
-        assert "Incompatibility between constraint y" in e.value.get_message()
-    else:
-        assert "requirements conflicts were found" in e.value.get_message()
+    assert msg in e.value.get_message()
 
 
 @pytest.mark.slowtest
@@ -842,6 +633,7 @@ def test_module_install_extra_on_project_level_v2_dep(
     Verify that module installation works correctly when a project has a V2 module dependency with an extra.
     """
     index: PipIndex = PipIndex(artifact_dir=str(tmpdir.join(".index")))
+    create_python_package("lorem", Version("1.0.0"), str(tmpdir.join("lorem")), publish_index=index)
 
     # create module with optional dependency
     module_from_template(
@@ -864,7 +656,7 @@ def test_module_install_extra_on_project_level_v2_dep(
         "import mymod",
         install_project=True,
         index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
+        extra_index_url=[local_module_package_index],
         python_requires=[package_with_extra],
         autostd=False,
     )
@@ -893,6 +685,7 @@ def test_module_install_extra_on_dep_of_v2_module(
            [--> <extra>]
     """
     index: PipIndex = PipIndex(artifact_dir=str(tmpdir.join(".index")))
+    create_python_package("lorem", Version("1.0.0"), str(tmpdir.join("lorem")), publish_index=index)
 
     # create module with optional dependency
     module_from_template(
@@ -920,62 +713,8 @@ def test_module_install_extra_on_dep_of_v2_module(
         "import myv2mod",
         install_project=True,
         index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
+        extra_index_url=[local_module_package_index],
         python_requires=[inmanta.util.parse_requirement(requirement="inmanta-module-myv2mod")],
-        autostd=False,
-    )
-
-    installed: abc.Mapping[str, Version] = env.process_env.get_installed_packages()
-    package_name: str = f"{ModuleV2.PKG_NAME_PREFIX}depmod"
-    assert package_name in installed
-    assert package_name_extra in installed
-
-
-@pytest.mark.slowtest
-@pytest.mark.parametrize("package_name_extra", ["inmanta-module-minimalv2module", "lorem"])
-def test_module_install_extra_on_dep_of_v1_module(
-    tmpdir,
-    snippetcompiler_clean,
-    modules_dir: str,
-    modules_v2_dir: str,
-    local_module_package_index: str,
-    package_name_extra: str,
-) -> None:
-    """
-    Verify that module installation works correct when a V1 module has a dependency that defines an extra.
-
-    Dependency tree:
-
-        myv1mod
-           --> depmod (V2)
-           [--> <extra>]
-    """
-    index: PipIndex = PipIndex(artifact_dir=str(tmpdir.join(".index")))
-
-    module_from_template(
-        os.path.join(modules_v2_dir, "minimalv2module"),
-        str(tmpdir.join("depmod")),
-        new_name="depmod",
-        new_requirements=[],
-        new_extras={
-            "myfeature": [inmanta.util.parse_requirement(requirement=package_name_extra)],
-        },
-        publish_index=index,
-    )
-
-    # v1 module with dependency on myv1mod with extra
-    v1_module_from_template(
-        os.path.join(modules_dir, "minimalv1module"),
-        str(tmpdir.join("myv1mod")),
-        new_name="myv1mod",
-        new_requirements=[InmantaModuleRequirement.parse("depmod[myfeature]").get_python_package_requirement()],
-    )
-    snippetcompiler_clean.setup_for_snippet(
-        "import myv1mod",
-        install_project=True,
-        add_to_module_path=[str(tmpdir)],
-        index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
         autostd=False,
     )
 
@@ -1000,6 +739,7 @@ def test_module_install_extra_on_project_level_v2_dep_update_scenario(
     Verify that module installation works correctly when a project is updated with a V2 module dependency with an extra.
     """
     index: PipIndex = PipIndex(artifact_dir=str(tmpdir.join(".index")))
+    create_python_package("lorem", Version("1.0.0"), str(tmpdir.join("lorem")), publish_index=index)
 
     # create module with optional dependency
     module_from_template(
@@ -1030,7 +770,7 @@ def test_module_install_extra_on_project_level_v2_dep_update_scenario(
         "import mymod",
         install_project=True,
         index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
+        extra_index_url=[local_module_package_index],
         python_requires=[package_without_extra],
         autostd=False,
     )
@@ -1041,7 +781,7 @@ def test_module_install_extra_on_project_level_v2_dep_update_scenario(
         "import mymod",
         install_project=not do_project_update,
         index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
+        extra_index_url=[local_module_package_index],
         python_requires=[package_with_extra],
         autostd=False,
     )
@@ -1073,6 +813,7 @@ def test_module_install_extra_on_dep_of_v2_module_update_scenario(
            [--> <extra>]
     """
     index: PipIndex = PipIndex(artifact_dir=str(tmpdir.join(".index")))
+    create_python_package("lorem", Version("1.0.0"), str(tmpdir.join("lorem")), publish_index=index)
 
     # create module with optional dependency
     module_from_template(
@@ -1113,7 +854,7 @@ def test_module_install_extra_on_dep_of_v2_module_update_scenario(
         "import myv2mod",
         install_project=True,
         index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
+        extra_index_url=[local_module_package_index],
         python_requires=[inmanta.util.parse_requirement(requirement="inmanta-module-myv2mod==1.0.0")],
         autostd=False,
     )
@@ -1135,7 +876,7 @@ def test_module_install_extra_on_dep_of_v2_module_update_scenario(
         "import myv2mod",
         install_project=not do_project_update,
         index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
+        extra_index_url=[local_module_package_index],
         python_requires=[inmanta.util.parse_requirement(requirement="inmanta-module-myv2mod==2.0.0")],
         autostd=False,
     )
@@ -1144,140 +885,6 @@ def test_module_install_extra_on_dep_of_v2_module_update_scenario(
         project_tool.update(project=project)
 
     assert_installed(extra_installed=True)
-
-
-@pytest.mark.slowtest
-@pytest.mark.parametrize("package_name_extra", ["inmanta-module-minimalv2module", "lorem"])
-@pytest.mark.parametrize("do_project_update", [True, False])
-def test_module_install_extra_on_dep_of_v1_module_update_scenario(
-    tmpdir,
-    snippetcompiler_clean,
-    modules_dir: str,
-    modules_v2_dir: str,
-    local_module_package_index: str,
-    package_name_extra: str,
-    do_project_update: bool,
-) -> None:
-    """
-    Verify that module installation works correct when a V1 module is updated with a dependency that defines an extra.
-
-    Dependency tree:
-
-        myv1mod
-           --> depmod (V2)
-           [--> <extra>]
-    """
-    index: PipIndex = PipIndex(artifact_dir=str(tmpdir.join(".index")))
-
-    # Publish dependency of V1 module (depmod) to python package repo
-    package_without_extra: inmanta.inmanta.util.CanonicalRequirement = InmantaModuleRequirement.parse(
-        "depmod"
-    ).get_python_package_requirement()
-    package_with_extra: inmanta.inmanta.util.CanonicalRequirement = InmantaModuleRequirement.parse(
-        "depmod[myfeature]"
-    ).get_python_package_requirement()
-    package_name: str = str(package_without_extra)
-
-    module_from_template(
-        os.path.join(modules_v2_dir, "minimalv2module"),
-        str(tmpdir.join("depmod")),
-        new_name="depmod",
-        new_requirements=[],
-        new_extras={
-            "myfeature": [inmanta.util.parse_requirement(requirement=package_name_extra)],
-        },
-        publish_index=index,
-    )
-
-    def assert_installed(*, module_installed: bool = True, extra_installed: bool) -> None:
-        installed: abc.Mapping[str, Version] = env.process_env.get_installed_packages()
-        assert (package_name in installed) == module_installed
-        assert (package_name_extra in installed) == extra_installed
-
-    # v1 module with dependency on myv1mod without extra
-    path_myv1mod = str(tmpdir.join("myv1mod"))
-    v1_module_from_template(
-        os.path.join(modules_dir, "minimalv1module"),
-        path_myv1mod,
-        new_name="myv1mod",
-        new_requirements=[package_without_extra],
-    )
-    snippetcompiler_clean.setup_for_snippet(
-        "import myv1mod",
-        install_project=True,
-        add_to_module_path=[str(tmpdir)],
-        index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
-        autostd=False,
-    )
-    assert_installed(extra_installed=False)
-
-    # v1 module with dependency on myv1mod with extra
-    shutil.rmtree(path_myv1mod)
-    v1_module_from_template(
-        os.path.join(modules_dir, "minimalv1module"),
-        path_myv1mod,
-        new_name="myv1mod",
-        new_requirements=[package_with_extra],
-    )
-    project: Project = snippetcompiler_clean.setup_for_snippet(
-        "import myv1mod",
-        install_project=not do_project_update,
-        add_to_module_path=[str(tmpdir)],
-        index_url=index.url,
-        extra_index_url=[local_module_package_index, "https://pypi.org/simple"],
-        autostd=False,
-    )
-    if do_project_update:
-        project_tool = ProjectTool()
-        project_tool.update(project=project)
-
-    assert_installed(extra_installed=True)
-
-
-@pytest.mark.slowtest
-async def test_v1_module_depends_on_third_party_dep_with_extra(
-    tmpdir, snippetcompiler_clean, modules_dir: str, index_with_pkgs_containing_optional_deps: str
-) -> None:
-    """
-    Test whether extras on third party python dependencies are correctly handled on V1 modules.
-    """
-    # Add dependency pkg[optional-a] to module
-    v1_module_from_template(
-        os.path.join(modules_dir, "minimalv1module"),
-        os.path.join(tmpdir, "myv1mod"),
-        new_name="myv1mod",
-        new_content_init_cf="",
-        new_requirements=[inmanta.util.parse_requirement(requirement="pkg[optional-a]")],
-    )
-    project: Project = snippetcompiler_clean.setup_for_snippet(
-        "import myv1mod",
-        install_project=True,
-        add_to_module_path=[str(tmpdir)],
-        index_url=index_with_pkgs_containing_optional_deps,
-        autostd=False,
-    )
-    assert project.virtualenv.are_installed(["pkg", "dep-a"])
-    assert not project.virtualenv.are_installed(["dep-b"])
-    assert not project.virtualenv.are_installed(["dep-c"])
-
-    # Add dependency pkg[optional-a,optional-b] to module
-    shutil.rmtree(os.path.join(tmpdir, "myv1mod"))
-    v1_module_from_template(
-        os.path.join(modules_dir, "minimalv1module"),
-        os.path.join(tmpdir, "myv1mod"),
-        new_name="myv1mod",
-        new_content_init_cf="",
-        new_requirements=[inmanta.util.parse_requirement(requirement="pkg[optional-a,optional-b]")],
-    )
-    project: Project = snippetcompiler_clean.setup_for_snippet(
-        "import myv1mod",
-        install_project=True,
-        add_to_module_path=[str(tmpdir)],
-        index_url=index_with_pkgs_containing_optional_deps,
-        autostd=False,
-    )
-    assert project.virtualenv.are_installed(["pkg", "dep-a", "dep-b", "dep-c"])
 
 
 @pytest.mark.slowtest
@@ -1331,6 +938,7 @@ async def test_v2_module_depends_on_third_party_dep_with_extra(
     assert project.virtualenv.are_installed(["pkg", "dep-a", "dep-b", "dep-c"])
 
 
+@pytest.mark.parametrize("module_generation", [ModuleGeneration.V1, ModuleGeneration.V2])
 async def test_loading_source_and_bytecode(
     server,
     environment,
@@ -1338,12 +946,22 @@ async def test_loading_source_and_bytecode(
     modules_dir: str,
     modules_v2_dir: str,
     tmpdir: py.path.local,
+    local_module_package_index,  # upstream for setuptools for isolated build
+    module_generation: ModuleGeneration,
 ) -> None:
-    """The goal of this test is to verify that the exporter does not load both python and pyc files"""
-    python_code = """
+    """
+    The goal of this test is to verify that the exporter transports both the python and the pyc file of a python module,
+    so the agent rebuilds the same tree and imports the same file as the compiler. Both generations are covered: a V1
+    module keeps its python code in a plugins dir instead of in an inmanta_plugins package, so it walks its files through
+    a code path of its own.
+    """
+    is_v1: bool = module_generation is ModuleGeneration.V1
+    module_name: str = "modulev1" if is_v1 else "modulev2"
+
+    python_code = f"""
 from inmanta.resources import Resource, resource
 
-@resource("modulev1::Test", agent="agent", id_attribute="name")
+@resource("{module_name}::Test", agent="agent", id_attribute="name")
 class Test(Resource):
     fields = ("name", "agent")
     """
@@ -1354,41 +972,71 @@ class Test(Resource):
         string agent
     end
 
-    implement Test using std::none
+    implementation none for Test:
+    end
+
+    implement Test using none
     """
 
-    module_name: str = "minimalv1module"
-    module_path: str = str(tmpdir.join("modulev1"))
-    v1_module_from_template(
-        os.path.join(modules_dir, module_name),
-        module_path,
-        new_name="modulev1",
-        new_content_init_cf=model_code,
-        new_content_init_py=python_code,
-    )
+    module_path: str = str(tmpdir.join(module_name))
+    plugins_dir: str
 
-    plugins_dir: str = os.path.join(module_path, "plugins")
+    if is_v1:
+        v1_module_from_template(
+            os.path.join(modules_dir, "minimalv1module"),
+            module_path,
+            new_name=module_name,
+            new_content_init_cf=model_code,
+            new_content_init_py=python_code,
+        )
+        plugins_dir = os.path.join(module_path, loader.PLUGIN_DIR)
+    else:
+        module_from_template(
+            os.path.join(modules_v2_dir, "minimalv2module"),
+            module_path,
+            new_name=module_name,
+            new_content_init_cf=model_code,
+            new_content_init_py=python_code,
+        )
+        plugins_dir = os.path.join(module_path, const.PLUGINS_PACKAGE, module_name)
+
     init_py_file: str = os.path.join(plugins_dir, "__init__.py")
     py_compile.compile(file=init_py_file, cfile=init_py_file + "c", doraise=True)
 
-    snippetcompiler.setup_for_snippet(
-        "import modulev1\nmodulev1::Test(name='abc', agent='def')",
-        add_to_module_path=[str(tmpdir)],
-    )
+    # A V1 module is not distributed as a python package and the V2 module is installed in editable mode: in both cases
+    # the exporter transports the source of the module, which is what this test inspects. A package installed module is
+    # installed with pip by the agent and ships no source at all.
+    snippet: str = f"import {module_name}\n{module_name}::Test(name='abc', agent='def')"
+    if is_v1:
+        snippetcompiler.setup_for_snippet(snippet, autostd=False, add_to_module_path=[str(tmpdir)])
+    else:
+        snippetcompiler.setup_for_snippet(
+            snippet,
+            autostd=False,
+            install_v2_modules=[LocalPackagePath(path=module_path, editable=True)],
+            index_url=local_module_package_index,
+        )
     await snippetcompiler.do_export_and_deploy(do_raise=False)
 
-    code_manager = loader.CodeManager()
+    code_manager = loader.CodeManager(resources={})
     for type_name, resource_definition in resources.resource.get_resources():
-        code_manager.register_code(type_name, resource_definition)
+        code_manager.register_code(
+            type_name,
+            resource_definition,
+        )
+    code_manager.register_modules()
 
-    module_code = False
-    for name, source_info in code_manager.get_types():
-        for info in source_info:
-            if info.module_name == "inmanta_plugins.modulev1":
-                module_code = True
-                assert info.path[-4:] == ".pyc"
-
-    assert module_code
+    # The module ships both an __init__.py and an __init__.pyc, and both are exported
+    exported_python_files = [
+        module_file.path
+        for inmanta_module_dto in code_manager.get_module_version_info().values()
+        for module_file in inmanta_module_dto.files_in_module
+        if module_file.is_python_source()
+    ]
+    assert sorted(exported_python_files) == [
+        f"inmanta_plugins/{module_name}/__init__.py",
+        f"inmanta_plugins/{module_name}/__init__.pyc",
+    ]
 
 
 @pytest.mark.skipif(

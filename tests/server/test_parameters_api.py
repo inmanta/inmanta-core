@@ -18,6 +18,7 @@ Contact: code@inmanta.com
 
 import datetime
 import json
+import logging
 import uuid
 from operator import itemgetter
 from typing import Optional
@@ -28,7 +29,7 @@ from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 from inmanta import data
 from inmanta.const import ParameterSource
 from inmanta.server import SLICE_AGENT_MANAGER, SLICE_PARAM, config
-from inmanta.util import get_compiler_version, parse_timestamp
+from inmanta.util import parse_timestamp
 
 
 @pytest.fixture
@@ -42,7 +43,6 @@ async def env_with_parameters(server, client, environment: str):
         total=1,
         released=True,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     ).insert()
 
     id_counter = [0x1000]
@@ -305,7 +305,7 @@ async def test_dont_renew_old_facts(server, client, environment, clienthelper, c
             }
         ],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
 
@@ -320,6 +320,7 @@ async def test_dont_renew_old_facts(server, client, environment, clienthelper, c
 
     # Make sure it's time to renew param1
     time_machine.move_to(destination=datetime.timedelta(server_fact_renew_time + 1))
+    caplog.set_level(logging.DEBUG)
     caplog.clear()
     await parameter_slice.renew_facts()
     # No model version has been released yet.
@@ -342,7 +343,7 @@ async def test_dont_renew_old_facts(server, client, environment, clienthelper, c
         resources=[],
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
     result = await client.release_version(tid=environment, id=version)

@@ -18,6 +18,7 @@ Contact: code@inmanta.com
 This file is intended to contain test that use the agent/scheduler combination in isolation: no server, no executor
 """
 
+import asyncio
 import datetime
 import hashlib
 import itertools
@@ -32,20 +33,41 @@ from typing import Mapping, Optional, Sequence
 import pytest
 
 import utils
-from deploy.scheduler_mocks import FAIL_DEPLOY, DummyExecutor, ManagedExecutor, TestAgent, TestScheduler
-from inmanta import const, util
+from deploy.scheduler_mocks import FAIL_DEPLOY, NON_COMPLIANT_DEPLOY, DummyExecutor, ManagedExecutor, TestAgent, TestScheduler
+from inmanta import const, data, util
 from inmanta.agent import executor
 from inmanta.agent.agent_new import Agent
-from inmanta.agent.executor import ResourceDetails, ResourceInstallSpec
+from inmanta.agent.executor import InmantaModuleInstallSpec, ResourceDetails
 from inmanta.config import Config
+from inmanta.data.model import ResourceDiffStatus
 from inmanta.deploy import state, tasks
 from inmanta.deploy.scheduler import ModelVersion, ResourceScheduler
-from inmanta.deploy.state import Blocked, Compliance, DeployResult
+from inmanta.deploy.state import Blocked, Compliance, HandlerResult
 from inmanta.deploy.work import ScheduledWork, TaskPriority
 from inmanta.protocol.common import custom_json_encoder
-from inmanta.types import ResourceIdStr, ResourceType
+from inmanta.resources import Id
+from inmanta.types import ResourceIdStr
 from inmanta.util import retry_limited
 from utils import make_requires
+
+
+def model_version(
+    version: int,
+    *,
+    resources: Mapping[ResourceIdStr, state.ResourceIntent],
+    requires: Optional[Mapping[ResourceIdStr, Set[ResourceIdStr]]] = None,
+    resource_sets: Optional[Mapping[Optional[str], Set[ResourceIdStr]]] = None,
+    undefined: Optional[Set[ResourceIdStr]] = None,
+    partial: bool = False,
+) -> ModelVersion:
+    return ModelVersion(
+        version=version,
+        resources=resources,
+        resource_sets=resource_sets if resource_sets is not None else {None: set(resources.keys())},
+        requires=requires if requires is not None else make_requires(resources),
+        undefined=undefined if undefined is not None else set(),
+        partial=partial,
+    )
 
 
 async def retry_limited_fast(
@@ -96,7 +118,6 @@ async def config(inmanta_config, tmp_path):
     Config.set("config", "log-dir", str(tmp_path / "logs"))
     Config.set("server", "agent-timeout", "2")
     Config.set("agent", "agent-repair-interval", "0")
-    Config.set("agent", "executor-mode", "forking")
     Config.set("agent", "executor-venv-retention-time", "60")
     Config.set("agent", "executor-retention-time", "10")
 
@@ -139,8 +160,8 @@ def make_resource_minimal(environment):
     return make_resource_minimal
 
 
-def get_types_for_agent(scheduler: ResourceScheduler, agent: str) -> Collection[ResourceType]:
-    return list(scheduler._state.types_per_agent[agent])
+def get_resources_for_agent(scheduler: ResourceScheduler, agent: str) -> Collection[ResourceIdStr]:
+    return list(scheduler._state.resources_by_agent[agent])
 
 
 async def test_basic_deploy(agent: TestAgent, make_resource_minimal):
@@ -155,9 +176,7 @@ async def test_basic_deploy(agent: TestAgent, make_resource_minimal):
         ResourceIdStr(rid2): make_resource_minimal(rid2, values={"value": "a"}, requires=[rid1]),
     }
 
-    await agent.scheduler._new_version(
-        [ModelVersion(version=1, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=1, resources=resources)])
     await retry_limited(utils.is_agent_done, timeout=5, scheduler=agent.scheduler, agent_name="agent1")
 
     assert agent.executor_manager.executors["agent1"].execute_count == 2
@@ -177,9 +196,7 @@ async def test_shutdown(agent: TestAgent, make_resource_minimal):
         ResourceIdStr(rid2): make_resource_minimal(rid2, values={"value": "a"}, requires=[rid1]),
     }
 
-    await agent.scheduler._new_version(
-        [ModelVersion(version=1, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=1, resources=resources)])
     await retry_limited(utils.is_agent_done, timeout=5, scheduler=agent.scheduler, agent_name="agent1")
     assert agent.executor_manager.executors["agent1"].execute_count == 2
 
@@ -208,6 +225,90 @@ async def test_shutdown(agent: TestAgent, make_resource_minimal):
     # Reset
     await agent.scheduler._reset()
     assert len(agent.scheduler._workers) == 0
+
+
+async def test_shutdown_notify_race(agent: TestAgent, make_resource_minimal):
+    """
+    A notification (e.g. a server-driven agent-state refresh) racing with scheduler shutdown must not resurrect a task runner.
+    Once the scheduler is stopping, should_runner_be_running() should return False, and the worker must stay down. This
+    invariant is additionally reflected by the `assert not self.is_running()` in the task runner's `join()`
+    """
+    rid1 = "test::Resource[agent1,name=1]"
+    resources = {ResourceIdStr(rid1): make_resource_minimal(rid1, values={"value": "a"}, requires=[])}
+
+    await agent.scheduler._new_version([model_version(version=1, resources=resources)])
+    await retry_limited(utils.is_agent_done, timeout=5, scheduler=agent.scheduler, agent_name="agent1")
+    worker = agent.scheduler._workers["agent1"]
+    assert worker.is_running()
+
+    # Shut down. Up to this point should_runner_be_running() returned True (env neither halted nor paused); stopping the
+    # scheduler must flip that to False so a racing notification can't restart the worker.
+    await agent.scheduler.stop()
+    assert not worker.is_running()
+
+    # A late notification arriving after stop() must not start the worker back up.
+    await worker.notify()
+    assert not worker.is_running()
+
+    # join() must not raise.
+    await agent.scheduler.join()
+    assert not worker.is_running()
+    assert worker._task.done()
+
+
+async def test_atomicity_start_working_method_scheduler(environment, config, monkeypatch) -> None:
+    """
+    Verify that the `start_working()` and `stop_working()` methods of the scheduler are atomic.
+    Any unexpected exception that occurs during the execution of this method must result in
+    a scheduler that is not running and the administrative state of the scheduler (`working` flag)
+    must reflect that.
+    """
+
+    class StartFailure(Exception):
+        pass
+
+    agent = TestAgent(environment)
+
+    fail_start: bool = True
+    original_reset_resource_state = agent.scheduler.reset_resource_state
+
+    async def maybe_failing_reset_resource_state() -> None:
+        if fail_start:
+            raise StartFailure()
+        await original_reset_resource_state()
+
+    monkeypatch.setattr(agent.scheduler, "reset_resource_state", maybe_failing_reset_resource_state)
+
+    with pytest.raises(StartFailure):
+        await agent.start_working()
+
+    # The administrative and operational running state must remain consistent: we are not working and the
+    # scheduler is not running.
+    assert agent.working is False
+    assert agent.scheduler._running is False
+
+    fail_start = False
+    await agent.start_working()
+    assert agent.working is True
+    assert agent.scheduler._running is True
+
+    # Sanity check: a clean stop brings both states back down again.
+    await agent.stop_working()
+    assert agent.working is False
+    assert agent.scheduler._running is False
+
+
+async def test_deploy_report_only(agent: TestAgent, make_resource_minimal) -> None:
+    """
+    Verify that a report_only resource is correctly scheduled as a deploy
+    """
+    rid1 = ResourceIdStr("test::Resource[agent1,name=1]")
+    executor1: ManagedExecutor = agent.executor_manager.register_managed_executor("agent1")
+
+    resources = {ResourceIdStr(rid1): make_resource_minimal(rid1, values={"value": "a", "report_only": True}, requires=[])}
+    await agent.scheduler._new_version([model_version(version=1, resources=resources)])
+    await retry_limited_fast(lambda: rid1 in executor1.deploys)
+    assert [*agent.scheduler._work.agent_queues._in_progress.keys()] == [tasks.Deploy(resource=rid1)]
 
 
 async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> None:
@@ -264,9 +365,7 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
     # first deploy
     resources: Mapping[ResourceIdStr, state.ResourceIntent]
     resources = make_resources(version=1, r1_value=0, r2_value=0, r3_value=0)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=1, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=1, resources=resources)])
 
     def done():
         for agent_name in ("agent1", "agent2", "agent3"):
@@ -309,9 +408,7 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
     agent.executor_manager.reset_executor_counters()
     # release a change to r2
     resources = make_resources(version=2, r1_value=0, r2_value=1, r3_value=0)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=2, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=2, resources=resources)])
     # model handler failure
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
     executor2.deploys[rid2].set_result(const.HandlerResourceState.failed)
@@ -350,9 +447,7 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
 
     # same principle, this time through new_version instead of deploy -> release change to r3
     resources = make_resources(version=3, r1_value=0, r2_value=1, r3_value=1)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=3, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=3, resources=resources)])
     # verify that only r3 was newly scheduled
     await retry_limited_fast(lambda: agent.scheduler._work._waiting.keys() == {rid3})
     assert agent.executor_manager.executors["agent1"].execute_count == 0
@@ -375,9 +470,7 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
 
     # release change for r2
     resources = make_resources(version=4, r1_value=0, r2_value=2, r3_value=1)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=4, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=4, resources=resources)])
     # r2 got new intent => should be scheduled now even though it is already running
     await retry_limited_fast(lambda: len(agent.scheduler._work.agent_queues.queued()) == 1)
     assert agent.executor_manager.executors["agent1"].execute_count == 0
@@ -411,9 +504,7 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
     agent.executor_manager.reset_executor_counters()
     # release a change to r2 and r3, drop r2->r1 requires to simplify wait conditions
     resources = make_resources(version=5, r1_value=0, r2_value=3, r3_value=2, requires={rid3: [rid2]})
-    await agent.scheduler._new_version(
-        [ModelVersion(version=5, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=5, resources=resources)])
     # wait until r2 is running
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
     assert agent.scheduler._work._waiting.keys() == {rid3}
@@ -440,20 +531,14 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
     agent.executor_manager.reset_executor_counters()
     # set up initial state
     resources = make_resources(version=6, r1_value=0, r2_value=3, r3_value=2)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=6, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=6, resources=resources)])
     await retry_limited_fast(done)
     # force r2 in the queue by releasing two changes for it
     resources = make_resources(version=7, r1_value=0, r2_value=4, r3_value=2)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=7, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=7, resources=resources)])
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
     resources = make_resources(version=8, r1_value=0, r2_value=5, r3_value=2)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=8, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=8, resources=resources)])
     # reset counters and assert expected start state
     agent.executor_manager.reset_executor_counters()
     assert len(agent.scheduler._work._waiting) == 0
@@ -463,9 +548,7 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
 
     # release a change to r1
     resources = make_resources(version=9, r1_value=1, r2_value=5, r3_value=2)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=9, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=9, resources=resources)])
     await retry_limited_fast(lambda: rid1 in executor1.deploys)
     # assert that queued r2 got moved out of the agent queues back to the waiting set
     assert agent.scheduler._work._waiting.keys() == {rid2}
@@ -483,9 +566,7 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
 
     # release another change to r1
     resources = make_resources(version=10, r1_value=2, r2_value=5, r3_value=2)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=10, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=10, resources=resources)])
     await retry_limited_fast(lambda: rid1 in executor1.deploys)
     # assert that r2 got rescheduled because both it and its dependency have an update available while r2 is still running
     assert agent.scheduler._work._waiting.keys() == {rid2}
@@ -517,21 +598,15 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
     # force r1 and r2 in the scheduled work and keep their respective agents occupied by releasing two changes for them
     # start with r2 only so its agent picks it up (no scheduled requires)
     resources = make_resources(version=11, r1_value=2, r2_value=6, r3_value=2)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=11, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=11, resources=resources)])
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
     # repeat for r1
     resources = make_resources(version=12, r1_value=3, r2_value=6, r3_value=2)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=12, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=12, resources=resources)])
     await retry_limited_fast(lambda: rid1 in executor1.deploys)
     # release one more change for both to force them in the scheduled work
     resources = make_resources(version=13, r1_value=4, r2_value=7, r3_value=2)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=13, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=13, resources=resources)])
     # assert expected initial state
     assert agent.executor_manager.executors["agent1"].execute_count == 0
     assert agent.executor_manager.executors["agent2"].execute_count == 0
@@ -543,27 +618,21 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
 
     # release new version: no changes to resources but drop requires
     resources = make_resources(version=14, r1_value=4, r2_value=7, r3_value=2, requires={})
-    await agent.scheduler._new_version(
-        [ModelVersion(version=14, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=14, resources=resources)])
     # assert that r2 is no longer blocked
     assert len(agent.scheduler._work._waiting) == 0
     assert agent.scheduler._work.agent_queues.queued().keys() == {tasks.Deploy(resource=rid) for rid in (rid1, rid2)}
 
     # release new version: no changes to resources but add requires in the other direction
     resources = make_resources(version=15, r1_value=4, r2_value=7, r3_value=2, requires={rid1: [rid2]})
-    await agent.scheduler._new_version(
-        [ModelVersion(version=15, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=15, resources=resources)])
     # assert that r1 has become blocked now
     assert agent.scheduler._work._waiting.keys() == {rid1}
     assert agent.scheduler._work.agent_queues.queued().keys() == {tasks.Deploy(resource=rid2)}
 
     # advanced scenario: update resource + flip requires in one go
     resources = make_resources(version=16, r1_value=5, r2_value=8, r3_value=2)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=16, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=16, resources=resources)])
     # assert that r2 has become blocked again
     assert agent.scheduler._work._waiting.keys() == {rid2}
     assert agent.scheduler._work.agent_queues.queued().keys() == {tasks.Deploy(resource=rid1)}
@@ -597,28 +666,26 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
     # assert pre resource state
     assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
         compliance=state.Compliance.COMPLIANT,
-        last_deploy_result=state.DeployResult.DEPLOYED,
+        last_handler_run=state.HandlerResult.SUCCESSFUL,
         blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore
+        last_handler_run_compliant=True,
     )
     assert rid1 not in agent.scheduler._state.dirty
     # set up initial state: release two changes for r1 -> the second makes the first stale
     resources = make_resources(version=17, r1_value=6, r2_value=8, r3_value=2)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=17, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=17, resources=resources)])
     await retry_limited_fast(lambda: rid1 in executor1.deploys)
     # additionally release a change for r2 so that it blocks on r1 finishing
     resources = make_resources(version=18, r1_value=7, r2_value=9, r3_value=2)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=18, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=18, resources=resources)])
     # assert resource state after releasing changes
     assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
         compliance=state.Compliance.HAS_UPDATE,
-        last_deploy_result=state.DeployResult.DEPLOYED,
+        last_handler_run=state.HandlerResult.SUCCESSFUL,
         blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore
+        last_handler_run_compliant=True,
     )
     assert rid1 in agent.scheduler._state.dirty
 
@@ -629,9 +696,10 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
     # verify that state remained the same
     assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
         compliance=state.Compliance.HAS_UPDATE,
-        last_deploy_result=state.DeployResult.DEPLOYED,
+        last_handler_run=state.HandlerResult.SUCCESSFUL,
         blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore
+        last_handler_run_compliant=True,
     )
     assert rid1 in agent.scheduler._state.dirty
     # verify that r2 is still blocked on r1
@@ -656,9 +724,10 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
     assert len(agent.scheduler._work.agent_queues._in_progress) == 0
     assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
         compliance=state.Compliance.COMPLIANT,
-        last_deploy_result=state.DeployResult.DEPLOYED,
+        last_handler_run=state.HandlerResult.SUCCESSFUL,
         blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore
+        last_handler_run_compliant=True,
     )
     assert rid1 not in agent.scheduler._state.dirty
     state_manager_check(agent)
@@ -670,14 +739,10 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
 
     # set up initial state: r1 running, second r1 queued, r2 blocked on r1, r3 blocked on r2
     resources = make_resources(version=19, r1_value=8, r2_value=9, r3_value=2)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=19, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=19, resources=resources)])
     await retry_limited_fast(lambda: rid1 in executor1.deploys)
     resources = make_resources(version=20, r1_value=9, r2_value=10, r3_value=3)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=20, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=20, resources=resources)])
     # assert initial state
     assert agent.executor_manager.executors["agent1"].execute_count == 0
     assert agent.executor_manager.executors["agent2"].execute_count == 0
@@ -688,9 +753,7 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
 
     # release new model version without r1 or r2
     resources = make_resources(version=21, r1_value=None, r2_value=None, r3_value=3)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=21, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=21, resources=resources)])
     # verify that running r1 is not affected but scheduled r1 and r2 are dropped (from queue and waiting respectively),
     # unblocking r3
     await retry_limited_fast(lambda: agent.executor_manager.executors["agent3"].execute_count == 1)
@@ -723,23 +786,36 @@ async def test_deploy_single_agent(agent: TestAgent, make_resource_minimal) -> N
     r1_fail = ResourceIdStr("test::Resource[agent1,name=2]")
     r2_success = ResourceIdStr("test::Resource[agent2,name=1]")
     r2_fail = ResourceIdStr("test::Resource[agent2,name=2]")
+    r3_compliant = ResourceIdStr("test::Resource[agent3,name=1]")
+    r3_non_compliant = ResourceIdStr("test::Resource[agent3,name=2]")
+    r3_fail = ResourceIdStr("test::Resource[agent3,name=3]")
 
     resources: Mapping[ResourceIdStr, state.ResourceDetails] = {
         r1_success: make_resource_minimal(r1_success, values={FAIL_DEPLOY: False}, requires=[]),
         r1_fail: make_resource_minimal(r1_fail, values={FAIL_DEPLOY: True}, requires=[]),
         r2_success: make_resource_minimal(r2_success, values={FAIL_DEPLOY: False}, requires=[]),
         r2_fail: make_resource_minimal(r2_fail, values={FAIL_DEPLOY: True}, requires=[]),
+        r3_compliant: make_resource_minimal(r3_compliant, values={"report_only": True}, requires=[]),
+        r3_non_compliant: make_resource_minimal(
+            r3_non_compliant, values={"report_only": True, NON_COMPLIANT_DEPLOY: True}, requires=[]
+        ),
+        r3_fail: make_resource_minimal(r3_fail, values={"report_only": True, FAIL_DEPLOY: True}, requires=[]),
     }
     version: int = 1
-    await agent.scheduler._new_version([ModelVersion(version=version, resources=resources, requires={}, undefined=set())])
+    agent.scheduler._compliance_reporting_feature_enabled = True
+    await agent.scheduler._new_version([model_version(version=version, resources=resources, requires={})])
 
     await wait_until_done(agent)
     assert agent.executor_manager.executors["agent1"].execute_count == 2
     assert agent.executor_manager.executors["agent2"].execute_count == 2
+    assert agent.executor_manager.executors["agent3"].execute_count == 3
     assert agent.scheduler._state.resource_state[r1_success].compliance is Compliance.COMPLIANT
     assert agent.scheduler._state.resource_state[r1_fail].compliance is Compliance.NON_COMPLIANT
     assert agent.scheduler._state.resource_state[r2_success].compliance is Compliance.COMPLIANT
     assert agent.scheduler._state.resource_state[r2_fail].compliance is Compliance.NON_COMPLIANT
+    assert agent.scheduler._state.resource_state[r3_compliant].compliance is Compliance.COMPLIANT
+    assert agent.scheduler._state.resource_state[r3_non_compliant].compliance is Compliance.NON_COMPLIANT
+    assert agent.scheduler._state.resource_state[r3_fail].compliance is Compliance.NON_COMPLIANT
 
     before_trigger: datetime.datetime
 
@@ -749,13 +825,17 @@ async def test_deploy_single_agent(agent: TestAgent, make_resource_minimal) -> N
     await agent.scheduler.deploy(reason="Test deploy")
     await wait_until_done(agent)
 
-    # only non-compliant should redeploy
+    # only failed deploys should redeploy
     assert agent.executor_manager.executors["agent1"].execute_count == 1
     assert agent.executor_manager.executors["agent2"].execute_count == 1
+    assert agent.executor_manager.executors["agent3"].execute_count == 1
     assert agent.scheduler._state.resource_state[r1_success].last_deployed < before_trigger
     assert agent.scheduler._state.resource_state[r1_fail].last_deployed > before_trigger
     assert agent.scheduler._state.resource_state[r2_success].last_deployed < before_trigger
     assert agent.scheduler._state.resource_state[r2_fail].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r3_compliant].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_non_compliant].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_fail].last_deployed > before_trigger
 
     # call repair for all agents
     agent.executor_manager.reset_executor_counters()
@@ -766,10 +846,14 @@ async def test_deploy_single_agent(agent: TestAgent, make_resource_minimal) -> N
     # everything should redeploy
     assert agent.executor_manager.executors["agent1"].execute_count == 2
     assert agent.executor_manager.executors["agent2"].execute_count == 2
+    assert agent.executor_manager.executors["agent3"].execute_count == 3
     assert agent.scheduler._state.resource_state[r1_success].last_deployed > before_trigger
     assert agent.scheduler._state.resource_state[r1_fail].last_deployed > before_trigger
     assert agent.scheduler._state.resource_state[r2_success].last_deployed > before_trigger
     assert agent.scheduler._state.resource_state[r2_fail].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r3_compliant].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r3_non_compliant].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r3_fail].last_deployed > before_trigger
 
     # call deploy for agent1
     agent.executor_manager.reset_executor_counters()
@@ -777,13 +861,17 @@ async def test_deploy_single_agent(agent: TestAgent, make_resource_minimal) -> N
     await agent.scheduler.deploy(agent="agent1", reason="Test deploy for agent1")
     await wait_until_done(agent)
 
-    # only non-compliant on agent1 should redeploy
+    # only failed deploys on agent1 should redeploy
     assert agent.executor_manager.executors["agent1"].execute_count == 1
     assert agent.executor_manager.executors["agent2"].execute_count == 0
+    assert agent.executor_manager.executors["agent3"].execute_count == 0
     assert agent.scheduler._state.resource_state[r1_success].last_deployed < before_trigger
     assert agent.scheduler._state.resource_state[r1_fail].last_deployed > before_trigger
     assert agent.scheduler._state.resource_state[r2_success].last_deployed < before_trigger
     assert agent.scheduler._state.resource_state[r2_fail].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_compliant].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_non_compliant].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_fail].last_deployed < before_trigger
 
     # call deploy for agent2
     agent.executor_manager.reset_executor_counters()
@@ -791,13 +879,35 @@ async def test_deploy_single_agent(agent: TestAgent, make_resource_minimal) -> N
     await agent.scheduler.deploy(agent="agent2", reason="Test deploy for agent2")
     await wait_until_done(agent)
 
-    # only non-compliant on agent2 should redeploy
+    # only failed deploys on agent2 should redeploy
     assert agent.executor_manager.executors["agent1"].execute_count == 0
     assert agent.executor_manager.executors["agent2"].execute_count == 1
+    assert agent.executor_manager.executors["agent3"].execute_count == 0
     assert agent.scheduler._state.resource_state[r1_success].last_deployed < before_trigger
     assert agent.scheduler._state.resource_state[r1_fail].last_deployed < before_trigger
     assert agent.scheduler._state.resource_state[r2_success].last_deployed < before_trigger
     assert agent.scheduler._state.resource_state[r2_fail].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r3_compliant].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_non_compliant].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_fail].last_deployed < before_trigger
+
+    # call deploy for agent3
+    agent.executor_manager.reset_executor_counters()
+    before_trigger = datetime.datetime.now().astimezone()
+    await agent.scheduler.deploy(agent="agent3", reason="Test deploy for agent3")
+    await wait_until_done(agent)
+
+    # only failed deploys on agent3 should redeploy
+    assert agent.executor_manager.executors["agent1"].execute_count == 0
+    assert agent.executor_manager.executors["agent2"].execute_count == 0
+    assert agent.executor_manager.executors["agent3"].execute_count == 1
+    assert agent.scheduler._state.resource_state[r1_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r1_fail].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_fail].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_compliant].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_non_compliant].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_fail].last_deployed > before_trigger
 
     # call repair for agent1
     agent.executor_manager.reset_executor_counters()
@@ -808,10 +918,14 @@ async def test_deploy_single_agent(agent: TestAgent, make_resource_minimal) -> N
     # all resources on agent1 should redeploy
     assert agent.executor_manager.executors["agent1"].execute_count == 2
     assert agent.executor_manager.executors["agent2"].execute_count == 0
+    assert agent.executor_manager.executors["agent3"].execute_count == 0
     assert agent.scheduler._state.resource_state[r1_success].last_deployed > before_trigger
     assert agent.scheduler._state.resource_state[r1_fail].last_deployed > before_trigger
     assert agent.scheduler._state.resource_state[r2_success].last_deployed < before_trigger
     assert agent.scheduler._state.resource_state[r2_fail].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_compliant].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_non_compliant].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_fail].last_deployed < before_trigger
 
     # call repair for agent2
     agent.executor_manager.reset_executor_counters()
@@ -822,10 +936,156 @@ async def test_deploy_single_agent(agent: TestAgent, make_resource_minimal) -> N
     # all resources on agent2 should redeploy
     assert agent.executor_manager.executors["agent1"].execute_count == 0
     assert agent.executor_manager.executors["agent2"].execute_count == 2
+    assert agent.executor_manager.executors["agent3"].execute_count == 0
     assert agent.scheduler._state.resource_state[r1_success].last_deployed < before_trigger
     assert agent.scheduler._state.resource_state[r1_fail].last_deployed < before_trigger
     assert agent.scheduler._state.resource_state[r2_success].last_deployed > before_trigger
     assert agent.scheduler._state.resource_state[r2_fail].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r3_compliant].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_non_compliant].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_fail].last_deployed < before_trigger
+
+    # call repair for agent3
+    agent.executor_manager.reset_executor_counters()
+    before_trigger = datetime.datetime.now().astimezone()
+    await agent.scheduler.repair(agent="agent3", reason="Test repair for agent3")
+    await wait_until_done(agent)
+
+    # all resources on agent3 should redeploy
+    assert agent.executor_manager.executors["agent1"].execute_count == 0
+    assert agent.executor_manager.executors["agent2"].execute_count == 0
+    assert agent.executor_manager.executors["agent3"].execute_count == 3
+    assert agent.scheduler._state.resource_state[r1_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r1_fail].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_fail].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r3_compliant].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r3_non_compliant].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r3_fail].last_deployed > before_trigger
+
+
+async def test_deploy_specific_resources(agent: TestAgent, make_resource_minimal) -> None:
+    """
+    Verify the behavior of deploy and repair when a specific collection of resources is given. This is the
+    internal plumbing the filtered deploy endpoint relies on:
+    - deploy (incremental): only dirty resources that are also in the collection are deployed
+    - repair (full): only resources in the collection are deployed, even if they are compliant
+    - combined with an agent filter, only the intersection is deployed
+    """
+    r1_success = ResourceIdStr("test::Resource[agent1,name=1]")
+    r1_fail = ResourceIdStr("test::Resource[agent1,name=2]")
+    r2_success = ResourceIdStr("test::Resource[agent2,name=1]")
+    r2_fail = ResourceIdStr("test::Resource[agent2,name=2]")
+
+    resources: Mapping[ResourceIdStr, state.ResourceIntent] = {
+        r1_success: make_resource_minimal(r1_success, values={FAIL_DEPLOY: False}, requires=[]),
+        r1_fail: make_resource_minimal(r1_fail, values={FAIL_DEPLOY: True}, requires=[]),
+        r2_success: make_resource_minimal(r2_success, values={FAIL_DEPLOY: False}, requires=[]),
+        r2_fail: make_resource_minimal(r2_fail, values={FAIL_DEPLOY: True}, requires=[]),
+    }
+    await agent.scheduler._new_version([model_version(version=1, resources=resources, requires={})])
+
+    await wait_until_done(agent)
+    assert agent.executor_manager.executors["agent1"].execute_count == 2
+    assert agent.executor_manager.executors["agent2"].execute_count == 2
+
+    before_trigger: datetime.datetime
+
+    # deploy only r1_fail: only that resource should redeploy (it is dirty/non-compliant)
+    agent.executor_manager.reset_executor_counters()
+    before_trigger = datetime.datetime.now().astimezone()
+    await agent.scheduler.deploy(reason="Test deploy specific resource", resources=[r1_fail])
+    await wait_until_done(agent)
+
+    assert agent.executor_manager.executors["agent1"].execute_count == 1
+    assert agent.executor_manager.executors["agent2"].execute_count == 0
+    assert agent.scheduler._state.resource_state[r1_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r1_fail].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r2_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_fail].last_deployed < before_trigger
+
+    # deploy only r1_success: it is already compliant so nothing should redeploy
+    agent.executor_manager.reset_executor_counters()
+    before_trigger = datetime.datetime.now().astimezone()
+    await agent.scheduler.deploy(reason="Test deploy compliant resource", resources=[r1_success])
+    await wait_until_done(agent)
+
+    assert agent.executor_manager.executors["agent1"].execute_count == 0
+    assert agent.executor_manager.executors["agent2"].execute_count == 0
+    assert agent.scheduler._state.resource_state[r1_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r1_fail].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_fail].last_deployed < before_trigger
+
+    # deploy r1_fail and r2_fail: both should redeploy
+    agent.executor_manager.reset_executor_counters()
+    before_trigger = datetime.datetime.now().astimezone()
+    await agent.scheduler.deploy(reason="Test deploy specific resources across agents", resources=[r1_fail, r2_fail])
+    await wait_until_done(agent)
+
+    assert agent.executor_manager.executors["agent1"].execute_count == 1
+    assert agent.executor_manager.executors["agent2"].execute_count == 1
+    assert agent.scheduler._state.resource_state[r1_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r1_fail].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r2_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_fail].last_deployed > before_trigger
+
+    # repair only r1_success: that resource should redeploy even though it is compliant
+    agent.executor_manager.reset_executor_counters()
+    before_trigger = datetime.datetime.now().astimezone()
+    await agent.scheduler.repair(reason="Test repair specific resource", resources=[r1_success])
+    await wait_until_done(agent)
+
+    assert agent.executor_manager.executors["agent1"].execute_count == 1
+    assert agent.executor_manager.executors["agent2"].execute_count == 0
+    assert agent.scheduler._state.resource_state[r1_success].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r1_fail].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_fail].last_deployed < before_trigger
+
+    # repair r1_success and r2_success: both compliant resources should be re-deployed
+    agent.executor_manager.reset_executor_counters()
+    before_trigger = datetime.datetime.now().astimezone()
+    await agent.scheduler.repair(reason="Test repair specific resources across agents", resources=[r1_success, r2_success])
+    await wait_until_done(agent)
+
+    assert agent.executor_manager.executors["agent1"].execute_count == 1
+    assert agent.executor_manager.executors["agent2"].execute_count == 1
+    assert agent.scheduler._state.resource_state[r1_success].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r1_fail].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_success].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r2_fail].last_deployed < before_trigger
+
+    # deploy with both agent and resources filters: only the intersection should be deployed
+    agent.executor_manager.reset_executor_counters()
+    before_trigger = datetime.datetime.now().astimezone()
+    await agent.scheduler.deploy(
+        reason="Test deploy with agent and resource filter", agent="agent1", resources=[r1_fail, r2_fail]
+    )
+    await wait_until_done(agent)
+
+    # r2_fail is on agent2, so it should not be deployed (filtered out by agent filter)
+    assert agent.executor_manager.executors["agent1"].execute_count == 1
+    assert agent.executor_manager.executors["agent2"].execute_count == 0
+    assert agent.scheduler._state.resource_state[r1_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r1_fail].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r2_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_fail].last_deployed < before_trigger
+
+    # repair with both agent and resources filters: only r1_success is on agent1
+    agent.executor_manager.reset_executor_counters()
+    before_trigger = datetime.datetime.now().astimezone()
+    await agent.scheduler.repair(
+        reason="Test repair with agent and resource filter", agent="agent1", resources=[r1_success, r2_success]
+    )
+    await wait_until_done(agent)
+
+    assert agent.executor_manager.executors["agent1"].execute_count == 1
+    assert agent.executor_manager.executors["agent2"].execute_count == 0
+    assert agent.scheduler._state.resource_state[r1_success].last_deployed > before_trigger
+    assert agent.scheduler._state.resource_state[r1_fail].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_success].last_deployed < before_trigger
+    assert agent.scheduler._state.resource_state[r2_fail].last_deployed < before_trigger
 
 
 async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal):
@@ -883,9 +1143,7 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
 
     resources: Mapping[ResourceIdStr, state.ResourceIntent]
     resources = make_resources(r1_value=0, r2_value=0, r3_value=0)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=5, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=5, resources=resources)])
 
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
     executor2.deploys[rid2].set_result(const.HandlerResourceState.deployed)
@@ -901,9 +1159,7 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
     agent.executor_manager.reset_executor_counters()
     # make a change to r2 only -> verify that only r2 gets redeployed because it has send_event=False
     resources = make_resources(r1_value=0, r2_value=1, r3_value=0)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=6, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=6, resources=resources)])
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
     executor2.deploys[rid2].set_result(const.HandlerResourceState.deployed)
     await retry_limited_fast(lambda: agent.executor_manager.executors["agent2"].execute_count == 1)
@@ -913,9 +1169,7 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
     # make a change to r1 only -> verify that r2 gets deployed due to event propagation
     agent.executor_manager.reset_executor_counters()
     resources = make_resources(r1_value=1, r2_value=1, r3_value=0)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=7, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=7, resources=resources)])
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
     executor2.deploys[rid2].set_result(const.HandlerResourceState.deployed)
     await retry_limited_fast(lambda: agent.executor_manager.executors["agent2"].execute_count == 1)
@@ -933,9 +1187,7 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
     agent.executor_manager.reset_executor_counters()
     # release change to r1, and make its deploy fail
     resources = make_resources(r1_value=2, r2_value=1, r3_value=0, r1_fail=True)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=8, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=8, resources=resources)])
     # assert that r2 got deployed through event propagation
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
     executor2.deploys[rid2].set_result(const.HandlerResourceState.deployed)
@@ -954,9 +1206,7 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
 
     # hang r2 in the running state by releasing an update for it
     resources = make_resources(r1_value=2, r2_value=2, r3_value=0)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=9, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=9, resources=resources)])
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
 
     # reset counters and assert start state
@@ -991,9 +1241,7 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
     # verify that it suffices for r2 to be already scheduled (vs deploying above), i.e. it does not get scheduled twice
     # trigger an event by releasing a change for r1
     resources = make_resources(r1_value=4, r2_value=2, r3_value=0)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=11, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=11, resources=resources)])
     await retry_limited_fast(lambda: agent.executor_manager.executors["agent1"].execute_count == 2)
     assert len(agent.scheduler._work._waiting) == 0
     assert agent.scheduler._work.agent_queues.queued().keys() == {tasks.Deploy(resource=rid2)}
@@ -1025,15 +1273,11 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
     agent.executor_manager.reset_executor_counters()
     # release a new version with an update to r2, where it sends events
     resources = make_resources(r1_value=4, r2_value=3, r3_value=0, r2_send_event=True)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=12, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=12, resources=resources)])
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
     # release another change to r2, making the currently running deploy stale
     resources = make_resources(r1_value=4, r2_value=4, r3_value=0, r2_send_event=True)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=13, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=13, resources=resources)])
 
     # verify expected intermediate state
     assert agent.executor_manager.executors["agent1"].execute_count == 0
@@ -1074,15 +1318,11 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
     agent.executor_manager.reset_executor_counters()
     # release a new version with an update to r2, where it sends events
     resources = make_resources(r1_value=4, r2_value=5, r3_value=0, r2_send_event=True)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=14, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=14, resources=resources)])
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
     # drop r2, making the currently running deploy stale
     resources = make_resources(r1_value=4, r2_value=None, r3_value=0)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=15, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=15, resources=resources)])
 
     # verify expected intermediate state
     assert agent.executor_manager.executors["agent1"].execute_count == 0
@@ -1109,9 +1349,7 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
 
     # set up initial state
     resources = make_resources(r1_value=4, r2_value=0, r3_value=0)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=16, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=16, resources=resources)])
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
     executor2.deploys[rid2].set_result(const.HandlerResourceState.deployed)
     await retry_limited_fast(lambda: len(agent.scheduler._work.agent_queues._in_progress) == 0)
@@ -1122,25 +1360,25 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
     assert agent.executor_manager.executors["agent3"].execute_count == 0
     assert agent.scheduler._state.resource_state[rid2] == state.ResourceState(
         compliance=state.Compliance.COMPLIANT,
-        last_deploy_result=state.DeployResult.DEPLOYED,
+        last_handler_run=state.HandlerResult.SUCCESSFUL,
         blocked=state.Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid2].last_deployed,  # ignore
+        last_handler_run_compliant=True,
     )
     assert len(agent.scheduler._state.dirty) == 0
 
     # release change for r1, sending event to r2 when it finishes
     resources = make_resources(r1_value=5, r2_value=0, r3_value=0)
-    await agent.scheduler._new_version(
-        [ModelVersion(version=17, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=17, resources=resources)])
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
 
     # verify that r2 is still in an assumed good state, even though we're deploying it
     assert agent.scheduler._state.resource_state[rid2] == state.ResourceState(
         compliance=state.Compliance.COMPLIANT,
-        last_deploy_result=state.DeployResult.DEPLOYED,
+        last_handler_run=state.HandlerResult.SUCCESSFUL,
         blocked=state.Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid2].last_deployed,  # ignore
+        last_handler_run_compliant=True,
     )
     assert len(agent.scheduler._state.dirty) == 0
 
@@ -1156,9 +1394,10 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
     assert agent.scheduler._state.resource_state[rid2] == state.ResourceState(
         # We are skipped, so not compliant
         compliance=state.Compliance.NON_COMPLIANT,
-        last_deploy_result=state.DeployResult.SKIPPED,
+        last_handler_run=state.HandlerResult.SKIPPED,
         blocked=state.Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid2].last_deployed,  # ignore
+        last_handler_run_compliant=False,
     )
     assert agent.scheduler._state.dirty == {rid2}
 
@@ -1187,9 +1426,7 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
         r1_send_event=True,
         r2_send_event=False,
     )
-    await agent.scheduler._new_version(
-        [ModelVersion(version=18, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=18, resources=resources)])
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
     executor2.deploys[rid2].set_result(const.HandlerResourceState.deployed)
     await retry_limited_fast(lambda: len(agent.scheduler._work.agent_queues._in_progress) == 0)
@@ -1210,9 +1447,7 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
         r1_send_event=True,
         r2_send_event=False,
     )
-    await agent.scheduler._new_version(
-        [ModelVersion(version=19, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=19, resources=resources)])
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
     # leave it hanging in deploying state for now. Assert that all else is stable
     assert agent.scheduler._work.agent_queues._in_progress.keys() == {tasks.Deploy(resource=rid2)}
@@ -1233,9 +1468,7 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
         r1_send_event=True,
         r2_send_event=False,
     )
-    await agent.scheduler._new_version(
-        [ModelVersion(version=20, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=20, resources=resources)])
     # wait until rid1 is done
     await retry_limited_fast(lambda: agent.executor_manager.executors["agent1"].execute_count == 2)
     # verify that rid2 is still in a deploying state
@@ -1244,7 +1477,7 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
     # verify that rid3 got the event and is waiting for rid2
     assert agent.scheduler._work._waiting.keys() == {rid3}
     assert agent.scheduler._work._waiting[rid3].blocked_on == {rid2}
-    assert agent.scheduler._work._waiting[rid3].reason == f"Deploying because an event was received from {rid1}"
+    assert agent.scheduler._work._waiting[rid3].reason == f"an event was received from {rid1}"
 
     # finish rid2 deploy, assert end condition
     executor2.deploys[rid2].set_result(const.HandlerResourceState.deployed)
@@ -1279,9 +1512,7 @@ async def test_skipped_for_dependencies_with_normal_event_propagation_disabled(a
             rid=rid2, values={"value": "r2_value", const.RESOURCE_ATTRIBUTE_SEND_EVENTS: False}, requires=[rid1]
         ),
     }
-    await agent.scheduler._new_version(
-        [ModelVersion(version=1, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=1, resources=resources)])
 
     # Make both resources succeed
     await retry_limited_fast(lambda: rid1 in executor1.deploys)
@@ -1315,17 +1546,19 @@ async def test_skipped_for_dependencies_with_normal_event_propagation_disabled(a
 
     assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
         compliance=state.Compliance.NON_COMPLIANT,
-        last_deploy_result=state.DeployResult.FAILED,
+        last_handler_run=state.HandlerResult.FAILED,
         blocked=state.Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore this one
+        last_handler_run_compliant=False,
     )
 
     assert agent.scheduler._state.resource_state[rid2] == state.ResourceState(
         # We are skipped, so not compliant
         compliance=state.Compliance.NON_COMPLIANT,
-        last_deploy_result=state.DeployResult.SKIPPED,
+        last_handler_run=state.HandlerResult.SKIPPED,
         blocked=state.Blocked.TEMPORARILY_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid2].last_deployed,  # ignore this one
+        last_handler_run_compliant=False,
     )
 
     # Recover rid1 and verify that rid2 also gets scheduled
@@ -1342,16 +1575,18 @@ async def test_skipped_for_dependencies_with_normal_event_propagation_disabled(a
 
     assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
         compliance=state.Compliance.COMPLIANT,
-        last_deploy_result=state.DeployResult.DEPLOYED,
+        last_handler_run=state.HandlerResult.SUCCESSFUL,
         blocked=state.Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore this one
+        last_handler_run_compliant=True,
     )
 
     assert agent.scheduler._state.resource_state[rid2] == state.ResourceState(
         compliance=state.Compliance.COMPLIANT,
-        last_deploy_result=state.DeployResult.DEPLOYED,
+        last_handler_run=state.HandlerResult.SUCCESSFUL,
         blocked=state.Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid2].last_deployed,  # ignore this one
+        last_handler_run_compliant=True,
     )
 
 
@@ -1374,9 +1609,7 @@ async def test_skipped_for_dependencies_recover_with_multiple_dependencies(agent
             rid=rid3, values={"value": "r3_value", const.RESOURCE_ATTRIBUTE_SEND_EVENTS: False}, requires=[rid1]
         ),
     }
-    await agent.scheduler._new_version(
-        [ModelVersion(version=1, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=1, resources=resources)])
 
     # finish first deploy, then replace the executor with a managed one
     await retry_limited_fast(
@@ -1414,9 +1647,7 @@ async def test_skipped_for_dependencies_recover_with_multiple_dependencies(agent
             rid=rid3, values={"value": "r3_value", const.RESOURCE_ATTRIBUTE_SEND_EVENTS: False}, requires=[rid2]
         ),
     }
-    await agent.scheduler._new_version(
-        [ModelVersion(version=2, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=2, resources=resources)])
     # Verify that rid3 got unblocked now
     assert agent.scheduler._state.resource_state[rid3].blocked is Blocked.NOT_BLOCKED
 
@@ -1476,9 +1707,7 @@ async def test_receive_events(agent: TestAgent, make_resource_minimal):
     resources = make_resources(
         version=1, send_value=0, nosend_value=0, receive_value=0, noreceive_value=0, defaultreceive_value=0
     )
-    await agent.scheduler._new_version(
-        [ModelVersion(version=1, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=1, resources=resources)])
 
     def done():
         listen_queue = agent.scheduler._work.agent_queues._agent_queues.get("listen", None)
@@ -1499,9 +1728,7 @@ async def test_receive_events(agent: TestAgent, make_resource_minimal):
     resources = make_resources(
         version=2, send_value=1, nosend_value=0, receive_value=0, noreceive_value=0, defaultreceive_value=0
     )
-    await agent.scheduler._new_version(
-        [ModelVersion(version=2, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=2, resources=resources)])
     # verify that listeners got events and noreceive did not
     await retry_limited_fast(lambda: agent.executor_manager.executors["listen"].execute_count == 2)
     assert agent.executor_manager.executors["root"].execute_count == 1
@@ -1517,9 +1744,7 @@ async def test_receive_events(agent: TestAgent, make_resource_minimal):
     resources = make_resources(
         version=3, send_value=1, nosend_value=1, receive_value=0, noreceive_value=0, defaultreceive_value=0
     )
-    await agent.scheduler._new_version(
-        [ModelVersion(version=3, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=3, resources=resources)])
     # verify that no events were produced at all
     await retry_limited_fast(lambda: agent.executor_manager.executors["root"].execute_count == 1)
     assert agent.executor_manager.executors["root"].execute_count == 1
@@ -1541,21 +1766,17 @@ async def test_removal(agent: TestAgent, make_resource_minimal):
         ResourceIdStr(rid2): make_resource_minimal(rid2, {"value": "a"}, [rid1]),
     }
 
-    await agent.scheduler._new_version(
-        [ModelVersion(version=5, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=5, resources=resources)])
 
-    assert len(get_types_for_agent(agent.scheduler, "agent1")) == 2
+    assert len(get_resources_for_agent(agent.scheduler, "agent1")) == 2
 
     resources = {
         ResourceIdStr(rid1): make_resource_minimal(rid1, {"value": "a"}, []),
     }
 
-    await agent.scheduler._new_version(
-        [ModelVersion(version=6, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=6, resources=resources)])
 
-    assert len(get_types_for_agent(agent.scheduler, "agent1")) == 1
+    assert len(get_resources_for_agent(agent.scheduler, "agent1")) == 1
     assert len(agent.scheduler._state.intent) == 1
 
 
@@ -1574,10 +1795,93 @@ async def test_dryrun(agent: TestAgent, make_resource_minimal):
     agent.scheduler.mock_versions[5] = resources
 
     dryrun = uuid.uuid4()
-    await agent.scheduler.dryrun(dryrun, 5)
+    await agent.scheduler.dryrun(dryrun, version=5)
     await retry_limited(utils.is_agent_done, timeout=5, scheduler=agent.scheduler, agent_name="agent1")
 
     assert agent.executor_manager.executors["agent1"].dry_run_count == 2
+
+
+async def test_dryrun_specific_resources(agent: TestAgent, make_resource_minimal):
+    """
+    Ensure that a dryrun can be restricted to a subset of the resources of a model version and that resources that are
+    not part of that model version are ignored.
+    """
+
+    version = 1
+    rid1 = ResourceIdStr("test::Resource[agent1,name=1]")
+    rid2 = ResourceIdStr("test::Resource[agent1,name=2]")
+    rid_not_in_version = ResourceIdStr("test::Resource[agent1,name=3]")
+    resources = {
+        rid1: make_resource_minimal(rid1, values={"value": "a"}, requires=[]),
+        rid2: make_resource_minimal(rid2, values={"value": "a"}, requires=[rid1]),
+    }
+
+    agent.scheduler.mock_versions[version] = resources
+
+    dryrun = uuid.uuid4()
+    await agent.scheduler.dryrun(dryrun, version=version, resources=[rid1, rid_not_in_version])
+    await retry_limited(utils.is_agent_done, timeout=5, scheduler=agent.scheduler, agent_name="agent1")
+
+    assert agent.executor_manager.executors["agent1"].dry_run_count == 1
+
+
+async def test_dryrun_specific_resources_via_endpoint(agent: TestAgent, environment: uuid.UUID, make_resource_minimal):
+    """
+    Ensure that the resources passed to the do_dryrun endpoint are taken into account by the scheduler.
+    """
+
+    version = 1
+    rid1 = ResourceIdStr("test::Resource[agent1,name=1]")
+    rid2 = ResourceIdStr("test::Resource[agent1,name=2]")
+    resources = {
+        rid1: make_resource_minimal(rid1, values={"value": "a"}, requires=[]),
+        rid2: make_resource_minimal(rid2, values={"value": "a"}, requires=[rid1]),
+    }
+
+    agent.scheduler.mock_versions[version] = resources
+
+    dryrun = uuid.uuid4()
+    result = await agent.run_dryrun(environment, dryrun, const.AGENT_SCHEDULER_ID, version, resources=[rid1])
+    assert result == 200
+    await retry_limited(utils.is_agent_done, timeout=5, scheduler=agent.scheduler, agent_name="agent1")
+
+    assert agent.executor_manager.executors["agent1"].dry_run_count == 1
+
+
+async def test_dryrun_undefined_and_paused_agent(agent: TestAgent, make_resource_minimal, monkeypatch):
+    """
+    Ensure that the scheduler doesn't dry-run undefined resources and the resources of a paused agent, but saves their diff
+    status in one write, and that it dry-runs a resource that requires an undefined resource.
+    """
+
+    version = 1
+    rid_undefined = ResourceIdStr("test::Resource[agent1,name=undefined]")
+    rid_requires_undefined = ResourceIdStr("test::Resource[agent1,name=requires_undefined]")
+    rid_paused_agent = ResourceIdStr("test::Resource[agent2,name=paused_agent]")
+    resources = {
+        rid_undefined: make_resource_minimal(rid_undefined, values={"value": "a"}, requires=[]),
+        rid_requires_undefined: make_resource_minimal(rid_requires_undefined, values={"value": "a"}, requires=[rid_undefined]),
+        rid_paused_agent: make_resource_minimal(rid_paused_agent, values={"value": "a"}, requires=[]),
+    }
+
+    async def get_model_version(*, version: int, connection: object = None) -> ModelVersion:
+        return model_version(version, resources=resources, undefined={rid_undefined})
+
+    async def all_paused_agents() -> set[str]:
+        return {"agent2"}
+
+    monkeypatch.setattr(agent.scheduler, "_get_single_model_version_from_db", get_model_version)
+    monkeypatch.setattr(agent.scheduler, "all_paused_agents", all_paused_agents)
+
+    dryrun = uuid.uuid4()
+    await agent.scheduler.dryrun(dryrun, version=version)
+    await retry_limited(utils.is_agent_done, timeout=5, scheduler=agent.scheduler, agent_name="agent1")
+
+    assert agent.executor_manager.executors["agent1"].dry_run_count == 1
+    assert "agent2" not in agent.executor_manager.executors
+    assert agent.scheduler.state_update_manager.dryrun_updates_skipped_resources == [
+        {rid_undefined: ResourceDiffStatus.undefined, rid_paused_agent: ResourceDiffStatus.agent_down}
+    ]
 
 
 async def test_get_facts(agent: TestAgent, make_resource_minimal):
@@ -1592,11 +1896,9 @@ async def test_get_facts(agent: TestAgent, make_resource_minimal):
         ResourceIdStr(rid2): make_resource_minimal(rid2, values={"value": "a"}, requires=[rid1]),
     }
 
-    await agent.scheduler._new_version(
-        [ModelVersion(version=5, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=5, resources=resources)])
 
-    await agent.scheduler.get_facts({"id": rid1})
+    await agent.scheduler.get_facts(Id.parse_id(rid1))
 
     await retry_limited(utils.is_agent_done, timeout=5, scheduler=agent.scheduler, agent_name="agent1")
 
@@ -1618,22 +1920,22 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
     def assert_resource_state(
         resource: ResourceIdStr,
         compliance: state.Compliance,
-        deploy_result: state.DeployResult,
+        deploy_result: state.HandlerResult,
         blocked_status: state.Blocked,
         attribute_hash: str,
     ) -> None:
         """
-        Assert that the given resource has the given Compliance, DeployResult and Blocked.
+        Assert that the given resource has the given Compliance, HandlerResult and Blocked.
         If not, this method raises an AssertionError.
 
         :param resource: The resource of which the above-mentioned parameters have to be asserted.
         :param compliance: The Compliance to assert.
-        :param deploy_result: The DeployResult to assert.
+        :param deploy_result: The HandlerResult to assert.
         :param blocked_status: The Blocked to assert.
         :param attribute_hash: The hash of the attributes of the resource.
         """
         assert agent.scheduler._state.resource_state[resource].compliance is compliance
-        assert agent.scheduler._state.resource_state[resource].last_deploy_result is deploy_result
+        assert agent.scheduler._state.resource_state[resource].last_handler_run is deploy_result
         assert agent.scheduler._state.resource_state[resource].blocked is blocked_status
         assert agent.scheduler._state.intent[resource].attribute_hash == attribute_hash
 
@@ -1660,17 +1962,16 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
 
     await agent.scheduler._new_version(
         [
-            ModelVersion(
+            model_version(
                 version=1,
                 resources=resources,
-                requires=make_requires(resources),
                 undefined={rid4},
             )
         ]
     )
     await retry_limited(utils.is_agent_done, timeout=5, scheduler=agent.scheduler, agent_name="agent1")
     assert len(agent.scheduler._state.intent) == 7
-    assert len(get_types_for_agent(agent.scheduler, "agent1")) == 1
+    assert len(get_resources_for_agent(agent.scheduler, "agent1")) == 7
 
     # rid1: transitively blocked on rid4
     # rid2: deployed
@@ -1682,49 +1983,49 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
     assert_resource_state(
         rid1,
         state.Compliance.HAS_UPDATE,
-        state.DeployResult.NEW,
+        state.HandlerResult.NEW,
         state.Blocked.BLOCKED,
         resources[rid1].attribute_hash,
     )
     assert_resource_state(
         rid2,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.NOT_BLOCKED,
         resources[rid2].attribute_hash,
     )
     assert_resource_state(
         rid3,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.NOT_BLOCKED,
         resources[rid3].attribute_hash,
     )
     assert_resource_state(
         rid4,
         state.Compliance.UNDEFINED,
-        state.DeployResult.NEW,
+        state.HandlerResult.NEW,
         state.Blocked.BLOCKED,
         resources[rid4].attribute_hash,
     )
     assert_resource_state(
         rid5,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.NOT_BLOCKED,
         resources[rid5].attribute_hash,
     )
     assert_resource_state(
         rid6,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.NOT_BLOCKED,
         resources[rid6].attribute_hash,
     )
     assert_resource_state(
         rid7,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.NOT_BLOCKED,
         resources[rid7].attribute_hash,
     )
@@ -1739,10 +2040,9 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
     resources[rid3] = make_resource_minimal(rid=rid3, values={"value": "a"}, requires=[rid5, rid6])
     await agent.scheduler._new_version(
         [
-            ModelVersion(
+            model_version(
                 version=2,
                 resources=resources,
-                requires=make_requires(resources),
                 undefined={rid5, rid6},
             )
         ]
@@ -1760,49 +2060,49 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
     assert_resource_state(
         rid1,
         state.Compliance.HAS_UPDATE,
-        state.DeployResult.NEW,
+        state.HandlerResult.NEW,
         state.Blocked.BLOCKED,
         resources[rid1].attribute_hash,
     )
     assert_resource_state(
         rid2,
         state.Compliance.HAS_UPDATE,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.BLOCKED,
         resources[rid2].attribute_hash,
     )
     assert_resource_state(
         rid3,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.BLOCKED,
         resources[rid3].attribute_hash,
     )
     assert_resource_state(
         rid4,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.NOT_BLOCKED,
         resources[rid4].attribute_hash,
     )
     assert_resource_state(
         rid5,
         state.Compliance.UNDEFINED,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.BLOCKED,
         resources[rid5].attribute_hash,
     )
     assert_resource_state(
         rid6,
         state.Compliance.UNDEFINED,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.BLOCKED,
         resources[rid6].attribute_hash,
     )
     assert_resource_state(
         rid7,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.NOT_BLOCKED,
         resources[rid7].attribute_hash,
     )
@@ -1812,10 +2112,9 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
     resources[rid2] = make_resource_minimal(rid=rid2, values={"value": "b"}, requires=[rid5])
     await agent.scheduler._new_version(
         [
-            ModelVersion(
+            model_version(
                 version=3,
                 resources=resources,
-                requires=make_requires(resources),
                 undefined={rid6},
             )
         ]
@@ -1833,49 +2132,49 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
     assert_resource_state(
         rid1,
         state.Compliance.HAS_UPDATE,
-        state.DeployResult.NEW,
+        state.HandlerResult.NEW,
         state.Blocked.BLOCKED,
         resources[rid1].attribute_hash,
     )
     assert_resource_state(
         rid2,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.NOT_BLOCKED,
         resources[rid2].attribute_hash,
     )
     assert_resource_state(
         rid3,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.BLOCKED,
         resources[rid3].attribute_hash,
     )
     assert_resource_state(
         rid4,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.NOT_BLOCKED,
         resources[rid4].attribute_hash,
     )
     assert_resource_state(
         rid5,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.NOT_BLOCKED,
         resources[rid5].attribute_hash,
     )
     assert_resource_state(
         rid6,
         state.Compliance.UNDEFINED,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.BLOCKED,
         resources[rid6].attribute_hash,
     )
     assert_resource_state(
         rid7,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.NOT_BLOCKED,
         resources[rid7].attribute_hash,
     )
@@ -1889,29 +2188,28 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
     }
     await agent.scheduler._new_version(
         [
-            ModelVersion(
+            model_version(
                 version=4,
                 resources=resources,
-                requires=make_requires(resources),
                 undefined={rid8, rid9},
             )
         ]
     )
     await retry_limited(utils.is_agent_done, timeout=5, scheduler=agent.scheduler, agent_name="agent1")
     assert len(agent.scheduler._state.intent) == 2
-    assert len(get_types_for_agent(agent.scheduler, "agent1")) == 1
+    assert len(get_resources_for_agent(agent.scheduler, "agent1")) == 2
 
     assert_resource_state(
         rid8,
         state.Compliance.UNDEFINED,
-        state.DeployResult.NEW,
+        state.HandlerResult.NEW,
         state.Blocked.BLOCKED,
         resources[rid8].attribute_hash,
     )
     assert_resource_state(
         rid9,
         state.Compliance.UNDEFINED,
-        state.DeployResult.NEW,
+        state.HandlerResult.NEW,
         state.Blocked.BLOCKED,
         resources[rid9].attribute_hash,
     )
@@ -1921,29 +2219,28 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
 
     await agent.scheduler._new_version(
         [
-            ModelVersion(
+            model_version(
                 version=5,
                 resources=resources,
-                requires=make_requires(resources),
                 undefined={rid9},
             )
         ]
     )
     await retry_limited(utils.is_agent_done, timeout=5, scheduler=agent.scheduler, agent_name="agent1")
     assert len(agent.scheduler._state.intent) == 2
-    assert len(get_types_for_agent(agent.scheduler, "agent1")) == 1
+    assert len(get_resources_for_agent(agent.scheduler, "agent1")) == 2
 
     assert_resource_state(
         rid8,
         state.Compliance.COMPLIANT,
-        state.DeployResult.DEPLOYED,
+        state.HandlerResult.SUCCESSFUL,
         state.Blocked.NOT_BLOCKED,
         resources[rid8].attribute_hash,
     )
     assert_resource_state(
         rid9,
         state.Compliance.UNDEFINED,
-        state.DeployResult.NEW,
+        state.HandlerResult.NEW,
         state.Blocked.BLOCKED,
         resources[rid9].attribute_hash,
     )
@@ -1965,14 +2262,12 @@ async def test_scheduler_priority(agent: TestAgent, environment, make_resource_m
 
     # We add two different tasks and assert that they are consumed in the correct order
     # Add a new version deploy to the queue
-    await agent.scheduler._new_version(
-        [ModelVersion(version=1, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=1, resources=resources)])
     agent.scheduler.mock_versions[1] = resources
 
     # And then a dryrun
     dryrun = uuid.uuid4()
-    await agent.scheduler.dryrun(dryrun, 1)
+    await agent.scheduler.dryrun(dryrun, version=1)
 
     # The tasks are consumed in the priority order
     first_task = await agent.scheduler._work.agent_queues.queue_get("agent1")
@@ -1982,7 +2277,7 @@ async def test_scheduler_priority(agent: TestAgent, environment, make_resource_m
 
     # The same is true if a task with lesser priority is added first
     # Add a fact refresh task to the queue
-    await agent.scheduler.get_facts({"id": rid1})
+    await agent.scheduler.get_facts(Id.parse_id(rid1))
 
     # Then add an interval deploy task to the queue
     agent.scheduler._state.dirty.add(rid1)
@@ -2003,7 +2298,7 @@ async def test_scheduler_priority(agent: TestAgent, environment, make_resource_m
 
     # Add a dryrun to the queue (which has more priority)
     dryrun = uuid.uuid4()
-    await agent.scheduler.dryrun(dryrun, 1)
+    await agent.scheduler.dryrun(dryrun, version=1)
 
     # Assert that we have both tasks in the queue
     queue = agent.scheduler._work.agent_queues._get_queue("agent1")._queue
@@ -2034,7 +2329,7 @@ async def test_scheduler_priority(agent: TestAgent, environment, make_resource_m
 
     # Add a dryrun to the queue
     dryrun = uuid.uuid4()
-    await agent.scheduler.dryrun(dryrun, 1)
+    await agent.scheduler.dryrun(dryrun, version=1)
 
     # Add a user deploy
     await agent.trigger_update(environment, "$__scheduler", incremental_deploy=True)
@@ -2401,9 +2696,7 @@ async def test_repair_does_not_trigger_for_blocked_resources(agent: TestAgent, m
         rid2: make_resource_minimal(rid=rid2, values={"value": "r2_value"}, requires=[]),
     }
 
-    await agent.scheduler._new_version(
-        [ModelVersion(version=1, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=1, resources=resources)])
     await retry_limited_fast(utils.is_agent_done, scheduler=agent.scheduler, agent_name="agent1")
 
     # Both resources were deployed
@@ -2435,9 +2728,7 @@ async def test_state_of_skipped_resources_for_dependencies(agent: TestAgent, mak
         rid1: make_resource_minimal(rid=rid1, values={"value": "r1_value", FAIL_DEPLOY: True}, requires=[]),
         rid2: make_resource_minimal(rid=rid2, values={"value": "r2_value"}, requires=[rid1]),
     }
-    await agent.scheduler._new_version(
-        [ModelVersion(version=1, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=1, resources=resources)])
     await retry_limited_fast(utils.is_agent_done, scheduler=agent.scheduler, agent_name="agent1")
 
     executor2.deploys[rid2].set_result(const.HandlerResourceState.skipped_for_dependency)
@@ -2446,10 +2737,85 @@ async def test_state_of_skipped_resources_for_dependencies(agent: TestAgent, mak
     assert agent.scheduler._state.resource_state[rid2] == state.ResourceState(
         # We are skipped, so not compliant
         compliance=state.Compliance.NON_COMPLIANT,
-        last_deploy_result=state.DeployResult.SKIPPED,
+        last_handler_run=state.HandlerResult.SKIPPED,
         blocked=state.Blocked.TEMPORARILY_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid2].last_deployed,  # ignore
+        last_handler_run_compliant=False,
     )
+
+
+async def test_remove_agent_venvs(environment, agent: TestAgent, make_resource_minimal, monkeypatch):
+    """
+    Verify that a request to remove the agent venvs waits until all executing agent tasks are finished.
+    """
+    # Track whether the remove_executor_venvs method of the agent was called
+    # and block the call until the continue_remove_executor_venv_method future resolves.
+    _remove_executor_venvs_method_was_called = False
+    continue_remove_executor_venv_method = asyncio.get_running_loop().create_future()
+
+    async def _remove_executor_venvs_dummy() -> None:
+        nonlocal _remove_executor_venvs_method_was_called
+        _remove_executor_venvs_method_was_called = True
+        await continue_remove_executor_venv_method
+
+    monkeypatch.setattr(agent, "_remove_executor_venvs", _remove_executor_venvs_dummy)
+
+    # Mock the fact that we have no database and data.Notification().insert() would fail.
+    async def insert_dummy(connection):
+        pass
+
+    monkeypatch.setattr(data.Notification, "insert", insert_dummy)
+
+    # Push resources to the scheduler
+    rid1 = ResourceIdStr("test::Resource[agent1,name=1]")
+    rid2 = ResourceIdStr("test::Resource[agent1,name=2]")
+
+    executor1: ManagedExecutor = agent.executor_manager.register_managed_executor("agent1")
+
+    resources = {
+        rid1: make_resource_minimal(rid=rid1, values={"value": "r1_value"}, requires=[]),
+        rid2: make_resource_minimal(rid=rid2, values={"value": "r2_value"}, requires=[rid1]),
+    }
+    await agent.scheduler._new_version(
+        [
+            ModelVersion(
+                version=1,
+                resources=resources,
+                requires=make_requires(resources),
+                undefined=set(),
+                resource_sets={None: set(resources.keys())},
+                partial=False,
+            )
+        ]
+    )
+
+    # Wait until rid1 is deploying
+    await retry_limited_fast(lambda: rid1 in executor1.deploys, timeout=10)
+
+    # Request removal of all agent venvs.
+    # Assign task to a variable to prevent it from being garbage collected.
+    remove_executor_venvs_task = asyncio.create_task(agent.remove_executor_venvs())  # noqa: F841
+    await retry_limited_fast(lambda: agent.scheduler._deployment_suspended, timeout=10)
+
+    # Verify that we are waiting for the ongoing deployment to finish, before removing the venvs.
+    assert not _remove_executor_venvs_method_was_called
+
+    # Finish the deployment of rid1
+    executor1.deploys[rid1].set_result(const.HandlerResourceState.deployed)
+
+    ## Now the venv removal should start
+    await retry_limited_fast(lambda: _remove_executor_venvs_method_was_called, timeout=10)
+
+    ## As long as the removal is in progress, no new deployments should be started
+    assert not executor1.deploys
+
+    # Finish the venv_removal
+    continue_remove_executor_venv_method.set_result(None)
+
+    # Now the deployment of rid2 should start
+    await retry_limited_fast(lambda: rid2 in executor1.deploys, timeout=10)
+    # Finish the deployment of rid2
+    executor1.deploys[rid2].set_result(const.HandlerResourceState.deployed)
 
 
 class BrokenDummyManager(executor.ExecutorManager[executor.Executor]):
@@ -2458,11 +2824,17 @@ class BrokenDummyManager(executor.ExecutorManager[executor.Executor]):
     """
 
     async def get_executor(
-        self, agent_name: str, agent_uri: str, code: typing.Collection[ResourceInstallSpec]
+        self, agent_name: str, agent_uri: str, code: typing.Collection[InmantaModuleInstallSpec]
     ) -> DummyExecutor:
         raise Exception()
 
     async def stop_for_agent(self, agent_name: str) -> list[DummyExecutor]:
+        pass
+
+    def get_environment_manager(self) -> None:
+        return None
+
+    async def stop_all_executors(self) -> list[DummyExecutor]:
         pass
 
     async def start(self) -> None:
@@ -2487,9 +2859,6 @@ class BadTestAgent(Agent):
         super().__init__(environment)
         self.executor_manager = BrokenDummyManager()
         self.scheduler = TestScheduler(self.scheduler.environment, self.executor_manager, self.scheduler.client)
-
-    async def load_environment_settings(self) -> None:
-        pass
 
 
 @pytest.fixture
@@ -2517,9 +2886,7 @@ async def test_broken_executor_deploy(bad_agent: TestAgent, make_resource_minima
         ResourceIdStr(rid2): make_resource_minimal(rid2, values={"value": "a"}, requires=[rid1]),
     }
 
-    await bad_agent.scheduler._new_version(
-        [ModelVersion(version=1, resources=resources, requires=make_requires(resources), undefined=set())]
-    )
+    await bad_agent.scheduler._new_version([model_version(version=1, resources=resources)])
     await retry_limited(utils.is_agent_done, timeout=5, scheduler=bad_agent.scheduler, agent_name="agent1")
 
 
@@ -2562,10 +2929,9 @@ async def test_deploy_blocked_state(agent: TestAgent, make_resource_minimal) -> 
         }
         await agent.scheduler._new_version(
             [
-                ModelVersion(
+                model_version(
                     version=version,
                     resources=resources,
-                    requires=make_requires(resources),
                     undefined=undef,
                 )
             ]
@@ -2574,27 +2940,27 @@ async def test_deploy_blocked_state(agent: TestAgent, make_resource_minimal) -> 
         await retry_limited_fast(utils.is_agent_done, scheduler=agent.scheduler, agent_name="agent1")
 
     def is_deployed(rid: ResourceIdStr):
-        assert agent.scheduler._state.resource_state[rid].last_deploy_result == DeployResult.DEPLOYED
+        assert agent.scheduler._state.resource_state[rid].last_handler_run == HandlerResult.SUCCESSFUL
         assert agent.scheduler._state.resource_state[rid].compliance == Compliance.COMPLIANT
         assert agent.scheduler._state.resource_state[rid].blocked == Blocked.NOT_BLOCKED
 
     def is_blocked(rid: ResourceIdStr):
-        assert agent.scheduler._state.resource_state[rid].last_deploy_result == DeployResult.DEPLOYED, rid
+        assert agent.scheduler._state.resource_state[rid].last_handler_run == HandlerResult.SUCCESSFUL, rid
         assert agent.scheduler._state.resource_state[rid].compliance == Compliance.HAS_UPDATE, rid
         assert agent.scheduler._state.resource_state[rid].blocked == Blocked.BLOCKED, rid
 
     def is_undefined(rid: ResourceIdStr):
-        assert agent.scheduler._state.resource_state[rid].last_deploy_result == DeployResult.DEPLOYED
+        assert agent.scheduler._state.resource_state[rid].last_handler_run == HandlerResult.SUCCESSFUL
         assert agent.scheduler._state.resource_state[rid].compliance == Compliance.UNDEFINED
         assert agent.scheduler._state.resource_state[rid].blocked == Blocked.BLOCKED
 
     def is_new_undefined(rid: ResourceIdStr):
-        assert agent.scheduler._state.resource_state[rid].last_deploy_result == DeployResult.NEW
+        assert agent.scheduler._state.resource_state[rid].last_handler_run == HandlerResult.NEW
         assert agent.scheduler._state.resource_state[rid].compliance == Compliance.UNDEFINED
         assert agent.scheduler._state.resource_state[rid].blocked == Blocked.BLOCKED
 
     def is_new_blocked(rid: ResourceIdStr):
-        assert agent.scheduler._state.resource_state[rid].last_deploy_result == DeployResult.NEW
+        assert agent.scheduler._state.resource_state[rid].last_handler_run == HandlerResult.NEW
         assert agent.scheduler._state.resource_state[rid].compliance == Compliance.HAS_UPDATE
         assert agent.scheduler._state.resource_state[rid].blocked == Blocked.BLOCKED
 
@@ -2736,6 +3102,43 @@ async def test_deploy_blocked_state(agent: TestAgent, make_resource_minimal) -> 
         assert f"test::Resource[agent1,name={rid + 1}]" not in agent.scheduler._state.resource_state
 
 
+async def test_deploy_blocked_state_propagates_over_added_requires(agent: TestAgent, make_resource_minimal) -> None:
+    """
+    Verify that a resource, that becomes blocked because it gained a requirement on an undefined resource,
+    propagates its blocked status to all the resources that transitively depend on it.
+    """
+    rid1 = ResourceIdStr("test::Resource[agent1,name=1]")
+    rid2 = ResourceIdStr("test::Resource[agent1,name=2]")
+    rid3 = ResourceIdStr("test::Resource[agent1,name=3]")
+
+    async def deploy_model(version: int, requires_of_rid2: list[ResourceIdStr]) -> None:
+        """
+        Deploy a model with the given version, where rid1 is undefined and rid3 requires rid2.
+
+        :param requires_of_rid2: The requirements of rid2 in this version of the model.
+        """
+        resources = {
+            rid1: make_resource_minimal(rid1, values={"value": version}, requires=[]),
+            rid2: make_resource_minimal(rid2, values={"value": version}, requires=requires_of_rid2),
+            rid3: make_resource_minimal(rid3, values={"value": version}, requires=[rid2]),
+        }
+        await agent.scheduler._new_version([model_version(version=version, resources=resources, undefined={rid1})])
+        await retry_limited_fast(utils.is_agent_done, scheduler=agent.scheduler, agent_name="agent1")
+
+    # Version 1: rid1 is undefined and stands on its own. rid3 -> rid2 deploy normally.
+    await deploy_model(version=1, requires_of_rid2=[])
+    assert agent.scheduler._state.resource_state[rid1].blocked is Blocked.BLOCKED
+    assert agent.scheduler._state.resource_state[rid2].blocked is Blocked.NOT_BLOCKED
+    assert agent.scheduler._state.resource_state[rid3].blocked is Blocked.NOT_BLOCKED
+
+    # Version 2: rid2 gains a requirement on the undefined rid1.
+    #            Both rid2 and its dependent rid3 must become blocked.
+    await deploy_model(version=2, requires_of_rid2=[rid1])
+    assert agent.scheduler._state.resource_state[rid1].blocked is Blocked.BLOCKED
+    assert agent.scheduler._state.resource_state[rid2].blocked is Blocked.BLOCKED
+    assert agent.scheduler._state.resource_state[rid3].blocked is Blocked.BLOCKED
+
+
 async def test_deploy_orphaned(agent: TestAgent, make_resource_minimal) -> None:
     """
     Verify behavior when a deploy finishes for a since-orphaned resource.
@@ -2746,7 +3149,7 @@ async def test_deploy_orphaned(agent: TestAgent, make_resource_minimal) -> None:
     resources: Mapping[ResourceIdStr, state.ResourceIntent] = {
         rid1: make_resource_minimal(rid1, values={"hello": "world"}, requires=[])
     }
-    await agent.scheduler._new_version([ModelVersion(version=1, resources=resources, requires={}, undefined=set())])
+    await agent.scheduler._new_version([model_version(version=1, resources=resources, requires={})])
 
     # wait until deploy starts, then hang it there
     await retry_limited_fast(lambda: rid1 in executor1.deploys)
@@ -2754,8 +3157,8 @@ async def test_deploy_orphaned(agent: TestAgent, make_resource_minimal) -> None:
     # now release a new version orphaning the resource, and another one putting it back right after
     await agent.scheduler._new_version(
         [
-            ModelVersion(version=2, resources={}, requires={}, undefined=set()),
-            ModelVersion(version=3, resources=resources, requires={}, undefined=set()),
+            model_version(version=2, resources={}, requires={}),
+            model_version(version=3, resources=resources, requires={}),
         ]
     )
 
@@ -2767,9 +3170,10 @@ async def test_deploy_orphaned(agent: TestAgent, make_resource_minimal) -> None:
     # not the same as the one that just finished deploying
     assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
         compliance=state.Compliance.HAS_UPDATE,
-        last_deploy_result=state.DeployResult.NEW,
+        last_handler_run=state.HandlerResult.NEW,
         blocked=state.Blocked.NOT_BLOCKED,
         last_deployed=None,
+        last_handler_run_compliant=None,
     )
 
     # wait for and finish the second deploy
@@ -2778,9 +3182,10 @@ async def test_deploy_orphaned(agent: TestAgent, make_resource_minimal) -> None:
     await retry_limited_fast(lambda: agent.executor_manager.executors["agent1"].execute_count == 2)
     assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
         compliance=state.Compliance.COMPLIANT,
-        last_deploy_result=state.DeployResult.DEPLOYED,
+        last_handler_run=state.HandlerResult.SUCCESSFUL,
         blocked=state.Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore
+        last_handler_run_compliant=True,
     )
 
 
@@ -2800,8 +3205,7 @@ async def test_multiple_versions_intent_changes(agent: TestAgent, make_resource_
     ) -> ModelVersion:
         requires = requires if requires is not None else {}
         undefined = undefined if undefined is not None else set()
-        global model_version
-        result: ModelVersion = ModelVersion(
+        result: ModelVersion = model_version(
             version=len(all_models) + 1,
             resources=resources,
             requires=requires,
@@ -2837,7 +3241,7 @@ async def test_multiple_versions_intent_changes(agent: TestAgent, make_resource_
             assert len(scheduler._state.requires[rid]) == 0
             assert len(scheduler._state.requires.provides_view().get(rid, set())) == 0
             assert scheduler._state.resource_state[rid].compliance is Compliance.COMPLIANT
-            assert scheduler._state.resource_state[rid].last_deploy_result is DeployResult.DEPLOYED
+            assert scheduler._state.resource_state[rid].last_handler_run is HandlerResult.SUCCESSFUL
             assert scheduler._state.resource_state[rid].blocked is Blocked.NOT_BLOCKED
         assert len(scheduler._state.dirty) == 0
         # Make sure that _new_version() calls done by the test case do not get deployed to prevent races on state assertions.
@@ -2881,11 +3285,11 @@ async def test_multiple_versions_intent_changes(agent: TestAgent, make_resource_
     assert scheduler._state.intent == all_models[-1].resources
     for rid in (rid1, rid2, rid3):
         assert scheduler._state.resource_state[rid].compliance is Compliance.HAS_UPDATE
-        assert scheduler._state.resource_state[rid].last_deploy_result is DeployResult.DEPLOYED
+        assert scheduler._state.resource_state[rid].last_handler_run is HandlerResult.SUCCESSFUL
         assert scheduler._state.resource_state[rid].blocked is Blocked.NOT_BLOCKED
     for rid in (rid4, rid5, rid6):
         assert scheduler._state.resource_state[rid].compliance is Compliance.HAS_UPDATE
-        assert scheduler._state.resource_state[rid].last_deploy_result is DeployResult.NEW
+        assert scheduler._state.resource_state[rid].last_handler_run is HandlerResult.NEW
         assert scheduler._state.resource_state[rid].blocked is Blocked.NOT_BLOCKED
 
     await restore_baseline_state()
@@ -2920,7 +3324,7 @@ async def test_multiple_versions_intent_changes(agent: TestAgent, make_resource_
     )
     assert scheduler._state.intent == all_models[-1].resources
     assert scheduler._state.resource_state[rid5].compliance is Compliance.HAS_UPDATE
-    assert scheduler._state.resource_state[rid5].last_deploy_result is DeployResult.NEW
+    assert scheduler._state.resource_state[rid5].last_handler_run is HandlerResult.NEW
     assert scheduler._state.resource_state[rid5].blocked is Blocked.NOT_BLOCKED
 
     await restore_baseline_state()
@@ -2958,9 +3362,9 @@ async def test_multiple_versions_intent_changes(agent: TestAgent, make_resource_
     for rid in (rid1, rid2, rid4):
         assert scheduler._state.resource_state[rid].compliance is Compliance.UNDEFINED
         assert (
-            scheduler._state.resource_state[rid].last_deploy_result is DeployResult.DEPLOYED
+            scheduler._state.resource_state[rid].last_handler_run is HandlerResult.SUCCESSFUL
             if rid != rid4
-            else DeployResult.NEW
+            else HandlerResult.NEW
         )
         assert scheduler._state.resource_state[rid].blocked is Blocked.BLOCKED
 
@@ -2984,7 +3388,7 @@ async def test_multiple_versions_intent_changes(agent: TestAgent, make_resource_
     assert scheduler._state.intent == all_models[-1].resources
     for rid in (rid1, rid2, rid3):
         assert scheduler._state.resource_state[rid].compliance is Compliance.UNDEFINED
-        assert scheduler._state.resource_state[rid].last_deploy_result is DeployResult.DEPLOYED
+        assert scheduler._state.resource_state[rid].last_handler_run is HandlerResult.SUCCESSFUL
         assert scheduler._state.resource_state[rid].blocked is Blocked.BLOCKED
 
     await scheduler._new_version(
@@ -3017,7 +3421,7 @@ async def test_multiple_versions_intent_changes(agent: TestAgent, make_resource_
     assert scheduler._state.intent == all_models[-1].resources
     for rid in (rid1, rid2, rid3):
         assert scheduler._state.resource_state[rid].compliance is Compliance.HAS_UPDATE
-        assert scheduler._state.resource_state[rid].last_deploy_result is DeployResult.DEPLOYED
+        assert scheduler._state.resource_state[rid].last_handler_run is HandlerResult.SUCCESSFUL
         assert scheduler._state.resource_state[rid].blocked is Blocked.NOT_BLOCKED
 
     await restore_baseline_state()
@@ -3046,7 +3450,7 @@ async def test_multiple_versions_intent_changes(agent: TestAgent, make_resource_
     )
     assert scheduler._state.intent == all_models[-1].resources
     assert scheduler._state.resource_state[rid1].compliance is Compliance.UNDEFINED
-    assert scheduler._state.resource_state[rid1].last_deploy_result is DeployResult.DEPLOYED
+    assert scheduler._state.resource_state[rid1].last_handler_run is HandlerResult.SUCCESSFUL
     assert scheduler._state.resource_state[rid1].blocked is Blocked.BLOCKED
 
     await restore_baseline_state()
@@ -3066,7 +3470,7 @@ async def test_multiple_versions_intent_changes(agent: TestAgent, make_resource_
     )
     assert scheduler._state.intent == all_models[-1].resources
     assert scheduler._state.resource_state[rid1].compliance is Compliance.UNDEFINED
-    assert scheduler._state.resource_state[rid1].last_deploy_result is DeployResult.DEPLOYED
+    assert scheduler._state.resource_state[rid1].last_handler_run is HandlerResult.SUCCESSFUL
     assert scheduler._state.resource_state[rid1].blocked is Blocked.BLOCKED
 
     await scheduler._new_version(
@@ -3091,7 +3495,7 @@ async def test_multiple_versions_intent_changes(agent: TestAgent, make_resource_
     )
     assert scheduler._state.intent == all_models[-1].resources
     assert scheduler._state.resource_state[rid1].compliance is Compliance.HAS_UPDATE
-    assert scheduler._state.resource_state[rid1].last_deploy_result is DeployResult.DEPLOYED
+    assert scheduler._state.resource_state[rid1].last_handler_run is HandlerResult.SUCCESSFUL
     assert scheduler._state.resource_state[rid1].blocked is Blocked.NOT_BLOCKED
 
     await restore_baseline_state()
@@ -3140,7 +3544,7 @@ async def test_multiple_versions_intent_changes(agent: TestAgent, make_resource_
     assert scheduler._state.intent == all_models[-1].resources
     for rid in (rid1, rid2, rid3):
         assert scheduler._state.resource_state[rid].compliance is Compliance.HAS_UPDATE
-        assert scheduler._state.resource_state[rid].last_deploy_result is DeployResult.DEPLOYED
+        assert scheduler._state.resource_state[rid].last_handler_run is HandlerResult.SUCCESSFUL
         assert scheduler._state.resource_state[rid].blocked is Blocked.NOT_BLOCKED
     assert scheduler._state.requires[rid1] == set()
     assert scheduler._state.requires[rid2] == {rid1}
@@ -3165,9 +3569,7 @@ async def test_transient_deploy(agent: TestAgent, make_resource_minimal, caplog)
         rid2: make_resource_minimal(rid2, values={"hello": "world 2"}, requires=[]),
     }
     version: int = 42
-    await agent.scheduler._new_version(
-        [ModelVersion(version=version, resources=resources, requires={rid1: {rid2}}, undefined=set())]
-    )
+    await agent.scheduler._new_version([model_version(version=version, resources=resources, requires={rid1: {rid2}})])
 
     # wait until deploy starts, then fail r2 and make r1 skip for dependencies
     await retry_limited_fast(lambda: rid2 in executor.deploys)
@@ -3388,3 +3790,95 @@ async def test_transient_deploy(agent: TestAgent, make_resource_minimal, caplog)
     assert scheduler._state.resource_state[rid2].blocked is Blocked.NOT_BLOCKED
     # verify that scheduler recognized that it is no longer blocked
     assert scheduler._state.resource_state[rid1].blocked is Blocked.NOT_BLOCKED
+
+
+@pytest.mark.parametrize("redeploy_failed_on_export", [True, False])
+async def test_redeploy_failed_on_export(agent: TestAgent, make_resource_minimal, redeploy_failed_on_export: bool) -> None:
+    """
+    Verify the behavior of the redeploy_failed_on_export environment setting: when a new model version is released,
+    a resource that is in a failed state is only redeployed when the setting is enabled. Resources that are new, updated
+    or unblocked by the new version are always deployed, regardless of the setting.
+    """
+    agent.scheduler.redeploy_failed_on_export = redeploy_failed_on_export
+
+    rid_failed = ResourceIdStr("test::Resource[agent1,name=failed]")
+    rid_compliant = ResourceIdStr("test::Resource[agent1,name=compliant]")
+    rid_updated = ResourceIdStr("test::Resource[agent1,name=updated]")
+    rid_new = ResourceIdStr("test::Resource[agent1,name=new]")
+    # skipped-for-dependencies resource, on a separate agent so that its deploy result can be driven by the test case
+    rid_skipped = ResourceIdStr("test::Resource[agent2,name=skipped]")
+    executor2: ManagedExecutor = agent.executor_manager.register_managed_executor("agent2")
+
+    scheduler: ResourceScheduler = agent.scheduler
+
+    # release first version: rid_failed fails and rid_skipped skips for its dependency on rid_failed
+    await scheduler._new_version(
+        [
+            model_version(
+                version=1,
+                resources={
+                    rid_failed: make_resource_minimal(rid_failed, values={FAIL_DEPLOY: True}, requires=[]),
+                    rid_compliant: make_resource_minimal(rid_compliant, values={"value": 0}, requires=[]),
+                    rid_updated: make_resource_minimal(rid_updated, values={"value": 0}, requires=[]),
+                    rid_skipped: make_resource_minimal(rid_skipped, values={"value": 0}, requires=[rid_failed]),
+                },
+                requires={rid_skipped: {rid_failed}},
+            )
+        ]
+    )
+    await retry_limited_fast(lambda: rid_skipped in executor2.deploys)
+    executor2.deploys[rid_skipped].set_result(const.HandlerResourceState.skipped_for_dependency)
+    await wait_until_done(agent)
+
+    # assert expected start state
+    assert scheduler._state.resource_state[rid_failed].compliance is Compliance.NON_COMPLIANT
+    assert scheduler._state.resource_state[rid_failed].blocked is Blocked.NOT_BLOCKED
+    assert scheduler._state.resource_state[rid_compliant].compliance is Compliance.COMPLIANT
+    assert scheduler._state.resource_state[rid_updated].compliance is Compliance.COMPLIANT
+    assert scheduler._state.resource_state[rid_skipped].blocked is Blocked.TEMPORARILY_BLOCKED
+    assert scheduler._state.dirty == {rid_failed}
+
+    # release second version:
+    #  - rid_failed and rid_compliant are unchanged
+    #  - rid_updated has new intent
+    #  - rid_new is added to the model
+    #  - rid_skipped is unchanged but its requires on rid_failed is dropped, unblocking it
+    agent.executor_manager.reset_executor_counters()
+    before_new_version: datetime.datetime = datetime.datetime.now().astimezone()
+    await scheduler._new_version(
+        [
+            model_version(
+                version=2,
+                resources={
+                    rid_failed: make_resource_minimal(rid_failed, values={FAIL_DEPLOY: True}, requires=[]),
+                    rid_compliant: make_resource_minimal(rid_compliant, values={"value": 0}, requires=[]),
+                    rid_updated: make_resource_minimal(rid_updated, values={"value": 1}, requires=[]),
+                    rid_new: make_resource_minimal(rid_new, values={"value": 0}, requires=[]),
+                    rid_skipped: make_resource_minimal(rid_skipped, values={"value": 0}, requires=[]),
+                },
+                requires={},
+            )
+        ]
+    )
+    await retry_limited_fast(lambda: rid_skipped in executor2.deploys)
+    executor2.deploys[rid_skipped].set_result(const.HandlerResourceState.deployed)
+    await wait_until_done(agent)
+
+    # the new, the updated and the unblocked resource are always deployed, the compliant one never is
+    deployed_by_agent1: set[ResourceIdStr] = {details.rid for details in agent.executor_manager.executors["agent1"].seen}
+    expected_deployed: set[ResourceIdStr] = {rid_updated, rid_new}
+    if redeploy_failed_on_export:
+        expected_deployed.add(rid_failed)
+    assert deployed_by_agent1 == expected_deployed
+    assert agent.executor_manager.executors["agent1"].execute_count == len(expected_deployed)
+    assert agent.executor_manager.executors["agent2"].execute_count == 1
+    assert scheduler._state.resource_state[rid_skipped].blocked is Blocked.NOT_BLOCKED
+    assert scheduler._state.resource_state[rid_compliant].last_deployed < before_new_version
+    assert (scheduler._state.resource_state[rid_failed].last_deployed > before_new_version) is redeploy_failed_on_export
+
+    # regardless of the setting, the failed resource remains dirty, so a deploy trigger still picks it up
+    assert rid_failed in scheduler._state.dirty
+    agent.executor_manager.reset_executor_counters()
+    await scheduler.deploy(reason="Test: triggering full deploy")
+    await wait_until_done(agent)
+    assert {details.rid for details in agent.executor_manager.executors["agent1"].seen} == {rid_failed}

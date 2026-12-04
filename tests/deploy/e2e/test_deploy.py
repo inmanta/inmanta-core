@@ -16,7 +16,6 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
-import asyncio
 import logging
 import pathlib
 import uuid
@@ -28,18 +27,19 @@ import pytest
 from inmanta import config, const, data, execute
 from inmanta.config import Config
 from inmanta.data import SERVER_COMPILE
-from inmanta.data.model import SchedulerStatusReport
-from inmanta.deploy.state import Blocked, Compliance, DeployResult, ResourceState
+from inmanta.data.model import AttributeStateChange, ReleasedResourceState, ResourceComplianceDiff, SchedulerStatusReport
+from inmanta.deploy.state import Blocked, Compliance, HandlerResult, ResourceState
 from inmanta.deploy.work import TaskPriority
+from inmanta.protocol.exceptions import NotFound
 from inmanta.resources import Id
 from inmanta.server import SLICE_PARAM, SLICE_SERVER
 from inmanta.types import ResourceIdStr
-from inmanta.util import get_compiler_version
 from utils import (
     assert_resource_persistent_state,
     log_contains,
     resource_action_consistency_check,
     retry_limited,
+    retry_limited_assertion,
     wait_full_success,
     wait_until_deployment_finishes,
 )
@@ -131,7 +131,7 @@ async def test_basics(agent, resource_container, clienthelper, client, environme
     resource_container.Provider.set("agent1", "key", "value")
     resource_container.Provider.set("agent2", "key", "value")
     resource_container.Provider.set("agent3", "key", "value")
-    resource_container.Provider.set_fail("agent1", "key3", 2)
+    resource_container.Provider.set_fail("agent1", "key3", 1)
 
     async def make_version(is_different=False):
         """
@@ -141,14 +141,16 @@ async def test_basics(agent, resource_container, clienthelper, client, environme
         """
         version = await clienthelper.get_version()
         resources = []
+        # Asserts that id works with and without version information
+        # Even if a dependent resource uses rvid in its requires
         for agent in ["agent1", "agent2", "agent3"]:
             resources.extend(
                 [
                     {
                         "key": "key1",
                         "value": "value",
-                        "id": "test::Resourcex[%s,key=key1],v=%d" % (agent, version),
-                        "requires": ["test::Resourcex[%s,key=key3],v=%d" % (agent, version)],
+                        "id": "test::Resourcex[%s,key=key1]" % agent,
+                        "requires": ["test::Resourcex[%s,key=key3]" % agent],
                         "purged": False,
                         "send_event": False,
                         "attributes": {"A": "B"},
@@ -165,7 +167,7 @@ async def test_basics(agent, resource_container, clienthelper, client, environme
                     {
                         "key": "key3",
                         "value": "value",
-                        "id": "test::Resourcex[%s,key=key3],v=%d" % (agent, version),
+                        "id": "test::Resourcex[%s,key=key3]" % agent,
                         "requires": [],
                         "purged": False,
                         "send_event": False,
@@ -174,8 +176,8 @@ async def test_basics(agent, resource_container, clienthelper, client, environme
                     {
                         "key": "key4",
                         "value": "value",
-                        "id": "test::Resourcex[%s,key=key4],v=%d" % (agent, version),
-                        "requires": ["test::Resourcex[%s,key=key3],v=%d" % (agent, version)],
+                        "id": "test::Resourcex[%s,key=key4]" % agent,
+                        "requires": ["test::Resourcex[%s,key=key3]" % agent],
                         "purged": False,
                         "send_event": False,
                         "attributes": {"A": "B"},
@@ -183,10 +185,10 @@ async def test_basics(agent, resource_container, clienthelper, client, environme
                     {
                         "key": "key5",
                         "value": "value",
-                        "id": "test::Resourcex[%s,key=key5],v=%d" % (agent, version),
+                        "id": "test::Resourcex[%s,key=key5]" % agent,
                         "requires": [
-                            "test::Resourcex[%s,key=key4],v=%d" % (agent, version),
-                            "test::Resourcex[%s,key=key1],v=%d" % (agent, version),
+                            "test::Resourcex[%s,key=key4]" % agent,
+                            "test::Resourcex[%s,key=key1]" % agent,
                         ],
                         "purged": False,
                         "send_event": False,
@@ -202,7 +204,7 @@ async def test_basics(agent, resource_container, clienthelper, client, environme
             {
                 "key": "key",
                 "value": "value",
-                "id": "test::Resourcex[agentx,key=key],v=%d" % version,
+                "id": "test::Resourcex[agentx,key=key]",
                 "requires": [],
                 "purged": False,
                 "send_event": False,
@@ -233,12 +235,23 @@ async def test_basics(agent, resource_container, clienthelper, client, environme
 
     await clienthelper.wait_for_deployed(version=1)
 
-    deployed_resource_expected_status = {"blocked": "not_blocked", "last_deploy_result": "deployed", "compliance": "compliant"}
-    failed_resource_expected_status = {"blocked": "not_blocked", "last_deploy_result": "failed", "compliance": "non_compliant"}
+    deployed_resource_expected_status = {
+        "blocked": "not_blocked",
+        "last_handler_run": "successful",
+        "compliance": "compliant",
+        "last_handler_run_compliant": True,
+    }
+    failed_resource_expected_status = {
+        "blocked": "not_blocked",
+        "last_handler_run": "failed",
+        "compliance": "non_compliant",
+        "last_handler_run_compliant": False,
+    }
     skipped_resource_expected_status = {
         "blocked": "temporarily_blocked",
-        "last_deploy_result": "skipped",
+        "last_handler_run": "skipped",
         "compliance": "non_compliant",
+        "last_handler_run_compliant": False,
     }
 
     class ExpectedResourceStatus(NamedTuple):
@@ -315,24 +328,28 @@ async def test_basics(agent, resource_container, clienthelper, client, environme
         for key in ["key1", "key2", "key3", "key4", "key5"]:
             match (agent, key):
                 case ("agent1", "key3"):
-                    last_deploy_result = DeployResult.FAILED
+                    last_handler_run = HandlerResult.FAILED
                     compliance = Compliance.NON_COMPLIANT
                     blocked = Blocked.NOT_BLOCKED
+                    last_handler_run_compliant = False
                 case ("agent1", _):
-                    last_deploy_result = DeployResult.SKIPPED
+                    last_handler_run = HandlerResult.SKIPPED
                     compliance = Compliance.NON_COMPLIANT
                     blocked = Blocked.TEMPORARILY_BLOCKED
+                    last_handler_run_compliant = False
                 case _:
-                    last_deploy_result = DeployResult.DEPLOYED
+                    last_handler_run = HandlerResult.SUCCESSFUL
                     compliance = Compliance.COMPLIANT
                     blocked = Blocked.NOT_BLOCKED
+                    last_handler_run_compliant = True
             assert_resource_persistent_state(
                 resource_persistent_state=rid_to_rps[ResourceIdStr(f"test::Resourcex[{agent},key={key}]")],
                 is_undefined=False,
-                is_orphan=False,
-                last_deploy_result=last_deploy_result,
+                orphaned_after=None,
+                last_handler_run=last_handler_run,
                 blocked=blocked.db_value(),
                 expected_compliance=compliance,
+                last_handler_run_compliant=last_handler_run_compliant,
             )
 
     version1, resources = await make_version(True)
@@ -361,24 +378,28 @@ async def test_basics(agent, resource_container, clienthelper, client, environme
         for key in ["key1", "key2", "key3", "key4", "key5"]:
             match (agent, key):
                 case ("agent1", "key3"):
-                    last_deploy_result = DeployResult.FAILED
+                    last_handler_run = HandlerResult.FAILED
                     compliance = Compliance.NON_COMPLIANT
                     blocked = Blocked.NOT_BLOCKED
+                    last_handler_run_compliant = False
                 case ("agent1", _):
-                    last_deploy_result = DeployResult.SKIPPED
+                    last_handler_run = HandlerResult.SKIPPED
                     compliance = Compliance.NON_COMPLIANT
                     blocked = Blocked.TEMPORARILY_BLOCKED
+                    last_handler_run_compliant = False
                 case _:
-                    last_deploy_result = DeployResult.DEPLOYED
+                    last_handler_run = HandlerResult.SUCCESSFUL
                     compliance = Compliance.COMPLIANT
                     blocked = Blocked.NOT_BLOCKED
+                    last_handler_run_compliant = True
             assert_resource_persistent_state(
                 resource_persistent_state=rid_to_rps[ResourceIdStr(f"test::Resourcex[{agent},key={key}]")],
                 is_undefined=False,
-                is_orphan=False,
-                last_deploy_result=last_deploy_result,
+                orphaned_after=None,
+                last_handler_run=last_handler_run,
                 blocked=blocked.db_value(),
                 expected_compliance=compliance,
+                last_handler_run_compliant=last_handler_run_compliant,
             )
     # Unreleased resources are not present in the resource_persistent_state table.
     assert ResourceIdStr("test::Resourcex[agentx,key=key]") not in rid_to_rps
@@ -396,10 +417,11 @@ async def test_basics(agent, resource_container, clienthelper, client, environme
             assert_resource_persistent_state(
                 resource_persistent_state=rid_to_rps[ResourceIdStr(f"test::Resourcex[{agent},key={key}]")],
                 is_undefined=False,
-                is_orphan=False,
-                last_deploy_result=DeployResult.DEPLOYED,
+                orphaned_after=None,
+                last_handler_run=HandlerResult.SUCCESSFUL,
                 blocked=Blocked.NOT_BLOCKED,
                 expected_compliance=Compliance.COMPLIANT,
+                last_handler_run_compliant=True,
             )
     # Unreleased resources are not present in the resource_persistent_state table.
     assert ResourceIdStr("test::Resourcex[agentx,key=key]") not in rid_to_rps
@@ -418,12 +440,12 @@ async def check_server_state_vs_scheduler_state(client, environment, scheduler):
         state = scheduler._state.resource_state[the_id]
 
         state_correspondence = {
-            "deployed": DeployResult.DEPLOYED,
-            "skipped": DeployResult.SKIPPED,
-            "failed": DeployResult.FAILED,
+            "deployed": HandlerResult.SUCCESSFUL,
+            "skipped": HandlerResult.SKIPPED,
+            "failed": HandlerResult.FAILED,
         }
 
-        assert state_correspondence[status] == state.last_deploy_result
+        assert state_correspondence[status] == state.last_handler_run
 
 
 async def check_scheduler_state(resources, scheduler):
@@ -464,7 +486,7 @@ async def test_deploy_empty(server, client, clienthelper, environment, agent):
         resource_state={},
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
 
@@ -472,6 +494,87 @@ async def test_deploy_empty(server, client, clienthelper, environment, agent):
     result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
     assert result.code == 200
     assert result.result["model"]["released"]
+
+    async def is_active():
+        r_versions = await client.list_desired_state_versions(environment)
+        assert r_versions.code == 200
+        versions = r_versions.result["data"]
+        assert len(versions) == 1
+        return versions[0]["status"] == "active"
+
+    await retry_limited(is_active, 1)
+
+
+async def test_deploy_to_empty(server, client, clienthelper, environment, agent, resource_container):
+    """
+    Test deployment of empty model after a not-empty model
+
+    Ensure we unload all resources
+    """
+    env_id = environment
+    scheduler = agent.scheduler
+
+    async def make_version():
+        version = await clienthelper.get_version()
+        agent = "agent1"
+        resources = [
+            {
+                "key": "key1",
+                "value": "value",
+                "id": "test::Resourcex[%s,key=key1]" % agent,
+                "requires": [],
+                "purged": False,
+                "send_event": False,
+                "attributes": {"A": "B"},
+            }
+        ]
+        return version, resources
+
+    logger.info("setup done")
+    version1, resources = await make_version()
+    await clienthelper.put_version_simple(version=version1, resources=resources)
+
+    logger.info("first version pushed")
+
+    # deploy and wait until one is ready
+    result = await client.release_version(env_id, version1)
+    assert result.code == 200
+
+    await clienthelper.wait_for_released(version1)
+
+    logger.info("first version released")
+
+    await clienthelper.wait_for_deployed(version=1)
+
+    assert len(scheduler._state.resource_state) == 1
+
+    version = await clienthelper.get_version()
+    resources = []
+    result = await client.put_version(
+        tid=environment,
+        version=version,
+        resources=resources,
+        resource_state={},
+        unknowns=[],
+        version_info={},
+        module_version_info={},
+    )
+    assert result.code == 200
+
+    # do a deploy
+    result = await client.release_version(environment, version)
+    assert result.code == 200
+    assert result.result["model"]["released"]
+
+    async def is_active():
+        r_versions = await client.list_desired_state_versions(environment)
+        assert r_versions.code == 200
+        versions = r_versions.result["data"]
+        assert len(versions) == 2
+        return versions[0]["status"] == "active"
+
+    await retry_limited(is_active, 1)
+    assert len(scheduler._state.resource_state) == 0
 
 
 async def test_deploy_with_undefined(server, client, resource_container, agent, environment, clienthelper):
@@ -535,9 +638,16 @@ async def test_deploy_with_undefined(server, client, resource_container, agent, 
         resource_state=status,
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
+    resources = await data.Resource.get_list(environment=environment)
+    assert len(resources) == 4
+    # Assert that we get 2 undefined resources
+    undefined_state = [res for res in resources if res.is_undefined]
+    other_state = [res for res in resources if not res.is_undefined]
+    assert len(undefined_state) == 2
+    assert len(other_state) == 2
 
     # do a deploy
     result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
@@ -549,9 +659,6 @@ async def test_deploy_with_undefined(server, client, resource_container, agent, 
     assert result.code == 200
 
     await wait_until_deployment_finishes(client, environment)
-
-    actions = await data.ResourceAction.get_list()
-    assert len([x for x in actions if x.status == const.ResourceState.undefined]) >= 1
 
     result = await client.get_version(environment, version)
     assert result.code == 200
@@ -610,7 +717,7 @@ async def test_failing_deploy_no_handler(resource_container, agent, environment,
         resources=resources,
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
 
@@ -635,10 +742,11 @@ async def test_failing_deploy_no_handler(resource_container, agent, environment,
     assert_resource_persistent_state(
         resource_persistent_state=resource_persistent_state,
         is_undefined=False,
-        is_orphan=False,
-        last_deploy_result=DeployResult.FAILED,
+        orphaned_after=None,
+        last_handler_run=HandlerResult.FAILED,
         blocked=Blocked.NOT_BLOCKED,
         expected_compliance=Compliance.NON_COMPLIANT,
+        last_handler_run_compliant=False,
     )
 
 
@@ -685,7 +793,7 @@ async def test_unknown_parameters(
         resources=resources,
         unknowns=unknowns,
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
 
@@ -696,10 +804,12 @@ async def test_unknown_parameters(
 
     env_id = uuid.UUID(environment)
     if not halted:
-        params = await data.Parameter.get_list(environment=env_id, resource_id=resource_id_wov)
-        while len(params) < 3:
+
+        async def params_available():
             params = await data.Parameter.get_list(environment=env_id, resource_id=resource_id_wov)
-            await asyncio.sleep(0.1)
+            return len(params) >= 3
+
+        await retry_limited(params_available, 10)
 
         result = await client.get_param(env_id, "length", resource_id_wov)
         assert result.code == 200
@@ -799,10 +909,11 @@ async def test_fail(resource_container, client, agent, environment, clienthelper
         assert_resource_persistent_state(
             resource_persistent_state=resource_persistent_state,
             is_undefined=False,
-            is_orphan=False,
-            last_deploy_result=DeployResult.FAILED if status == "failed" else DeployResult.SKIPPED,
+            orphaned_after=None,
+            last_handler_run=HandlerResult.FAILED if status == "failed" else HandlerResult.SKIPPED,
             blocked=Blocked.NOT_BLOCKED if status == "failed" else Blocked.TEMPORARILY_BLOCKED.db_value(),
             expected_compliance=Compliance.NON_COMPLIANT,
+            last_handler_run_compliant=False,
         )
 
 
@@ -901,8 +1012,8 @@ async def test_deploy_and_events(
 
     version = await clienthelper.get_version()
 
-    (dep, dep_status) = dep_state.get_resource(resource_container, "agent1", "key2", version, [])
-    (own, own_status) = self_state.get_resource(
+    dep, dep_status = dep_state.get_resource(resource_container, "agent1", "key2", version, [])
+    own, own_status = self_state.get_resource(
         resource_container,
         "agent1",
         "key3",
@@ -932,7 +1043,7 @@ async def test_deploy_and_events(
         resource_state=status,
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
 
@@ -967,7 +1078,7 @@ async def test_reload(server, client, clienthelper, environment, resource_contai
 
     version = await clienthelper.get_version()
 
-    (dep, dep_status) = dep_state.get_resource(resource_container, "agent1", "key1", version, [])
+    dep, dep_status = dep_state.get_resource(resource_container, "agent1", "key1", version, [])
 
     resources = [
         {
@@ -990,7 +1101,7 @@ async def test_reload(server, client, clienthelper, environment, resource_contai
         resource_state=status,
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
 
@@ -1011,10 +1122,11 @@ async def test_reload(server, client, clienthelper, environment, resource_contai
     assert_resource_persistent_state(
         resource_persistent_state=result_per_resource_id[ResourceIdStr("test::Resource[agent1,key=key2]")],
         is_undefined=False,
-        is_orphan=False,
-        last_deploy_result=DeployResult.SKIPPED if dep_state.name in {"skip", "fail"} else DeployResult.DEPLOYED,
+        orphaned_after=None,
+        last_handler_run=HandlerResult.SKIPPED if dep_state.name in {"skip", "fail"} else HandlerResult.SUCCESSFUL,
         blocked=Blocked.TEMPORARILY_BLOCKED.db_value() if dep_state.name in {"skip", "fail"} else Blocked.NOT_BLOCKED,
         expected_compliance=(Compliance.NON_COMPLIANT if dep_state.name in {"skip", "fail"} else Compliance.COMPLIANT),
+        last_handler_run_compliant=False if dep_state.name in {"skip", "fail"} else True,
     )
 
 
@@ -1057,10 +1169,11 @@ async def test_inprogress(resource_container, server, client, clienthelper, envi
     assert_resource_persistent_state(
         resource_persistent_state=result[0],
         is_undefined=False,
-        is_orphan=False,
-        last_deploy_result=DeployResult.NEW,
+        orphaned_after=None,
+        last_handler_run=HandlerResult.NEW,
         blocked=Blocked.NOT_BLOCKED,
         expected_compliance=Compliance.HAS_UPDATE,
+        last_handler_run_compliant=None,
     )
 
     await resource_container.wait_for_done_with_waiters(client, environment, version)
@@ -1089,7 +1202,9 @@ async def test_resource_status(resource_container, server, client, clienthelper,
             },
             {
                 "key": "key2",
-                "value": "value",
+                # Make sure the attribute_hash changes on each version.
+                # Like this the failed resource will redeploy on export.
+                "value": f"value-{version}",
                 "id": f"test::Resource[agent1,key=key2],v={version}",
                 "requires": [],
                 "purged": False,
@@ -1126,7 +1241,11 @@ async def test_resource_status(resource_container, server, client, clienthelper,
         ]
 
     async def deploy_resources(
-        version: int, resources: list[dict[str, object]], resource_state: dict[ResourceIdStr, const.ResourceState]
+        version: int,
+        resources: list[dict[str, object]],
+        resource_state: dict[ResourceIdStr, const.ResourceState],
+        *,
+        wait_for_deploy: bool = True,
     ) -> None:
         result = await client.put_version(
             tid=env_id,
@@ -1135,7 +1254,7 @@ async def test_resource_status(resource_container, server, client, clienthelper,
             resource_state=resource_state,
             unknowns=[],
             version_info={},
-            compiler_version=get_compiler_version(),
+            module_version_info={},
         )
         assert result.code == 200, result.result
 
@@ -1146,13 +1265,39 @@ async def test_resource_status(resource_container, server, client, clienthelper,
         result = await client.get_version(env_id, version)
         assert result.code == 200
 
-        await wait_until_deployment_finishes(client, env_id, version=version)
+        if wait_for_deploy:
+            await wait_until_deployment_finishes(client, env_id, version=version)
+
+    async def assert_states(expected_states: dict[ResourceIdStr, ReleasedResourceState]) -> None:
+        # Verify behavior of resource_details() endpoint.
+        for rid, current_resource_state in expected_states.items():
+            result = await client.resource_details(tid=environment, rid=rid)
+            assert result.code == 200
+            assert (
+                result.result["data"]["status"] == current_resource_state.value
+            ), f"Got state {result.result['data']['status']} for resource {rid}, expected {current_resource_state.value}"
+
+        # Verify behavior of get_current_resource_state() endpoint
+        resource_state: Optional[const.ResourceState]
+        for rid, current_resource_state in expected_states.items():
+            resource_state = await data.Resource.get_current_resource_state(env=uuid.UUID(environment), rid=rid)
+            if resource_state is None:
+                assert ReleasedResourceState("orphaned") == current_resource_state
+            else:
+                assert isinstance(resource_state, const.ResourceState)
+                assert ReleasedResourceState(resource_state) == current_resource_state
+
+        # Verify behavior of resource_list() endpoint
+        result = await client.resource_list(tid=environment)
+        assert result.code == 200
+        actual_states = {r["resource_id"]: ReleasedResourceState(r["status"]) for r in result.result["data"]}
+        assert actual_states == expected_states
 
     resource_container.Provider.set_fail("agent1", "key2", 1)
-    version = await clienthelper.get_version()
+    first_version = await clienthelper.get_version()
     await deploy_resources(
-        version=version,
-        resources=get_resources(version),
+        version=first_version,
+        resources=get_resources(first_version),
         resource_state={
             ResourceIdStr("test::Resource[agent1,key=key1]"): const.ResourceState.available,
             ResourceIdStr("test::Resource[agent1,key=key2]"): const.ResourceState.available,
@@ -1161,47 +1306,61 @@ async def test_resource_status(resource_container, server, client, clienthelper,
             ResourceIdStr("test::Resource[agent1,key=key5]"): const.ResourceState.available,
         },
     )
+    await assert_states(
+        {
+            ResourceIdStr("test::Resource[agent1,key=key1]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key2]"): ReleasedResourceState.failed,
+            ResourceIdStr("test::Resource[agent1,key=key3]"): ReleasedResourceState.skipped,
+            ResourceIdStr("test::Resource[agent1,key=key4]"): ReleasedResourceState.undefined,
+            ResourceIdStr("test::Resource[agent1,key=key5]"): ReleasedResourceState.skipped_for_undefined,
+        }
+    )
     result = await data.ResourcePersistentState.get_list(environment=environment)
     result_per_resource_id = {r.resource_id: r for r in result}
     assert_resource_persistent_state(
         resource_persistent_state=result_per_resource_id[ResourceIdStr("test::Resource[agent1,key=key1]")],
         is_undefined=False,
-        is_orphan=False,
-        last_deploy_result=DeployResult.DEPLOYED,
+        orphaned_after=None,
+        last_handler_run=HandlerResult.SUCCESSFUL,
         blocked=Blocked.NOT_BLOCKED,
         expected_compliance=Compliance.COMPLIANT,
+        last_handler_run_compliant=True,
     )
     assert_resource_persistent_state(
         resource_persistent_state=result_per_resource_id[ResourceIdStr("test::Resource[agent1,key=key2]")],
         is_undefined=False,
-        is_orphan=False,
-        last_deploy_result=DeployResult.FAILED,
+        orphaned_after=None,
+        last_handler_run=HandlerResult.FAILED,
         blocked=Blocked.NOT_BLOCKED,
         expected_compliance=Compliance.NON_COMPLIANT,
+        last_handler_run_compliant=False,
     )
     assert_resource_persistent_state(
         resource_persistent_state=result_per_resource_id[ResourceIdStr("test::Resource[agent1,key=key3]")],
         is_undefined=False,
-        is_orphan=False,
-        last_deploy_result=DeployResult.SKIPPED,
+        orphaned_after=None,
+        last_handler_run=HandlerResult.SKIPPED,
         blocked=Blocked.TEMPORARILY_BLOCKED.db_value(),
         expected_compliance=Compliance.NON_COMPLIANT,
+        last_handler_run_compliant=False,
     )
     assert_resource_persistent_state(
         resource_persistent_state=result_per_resource_id[ResourceIdStr("test::Resource[agent1,key=key4]")],
         is_undefined=True,
-        is_orphan=False,
-        last_deploy_result=DeployResult.NEW,
+        orphaned_after=None,
+        last_handler_run=HandlerResult.NEW,
         blocked=Blocked.BLOCKED,
         expected_compliance=Compliance.UNDEFINED,
+        last_handler_run_compliant=None,
     )
     assert_resource_persistent_state(
         resource_persistent_state=result_per_resource_id[ResourceIdStr("test::Resource[agent1,key=key5]")],
         is_undefined=False,
-        is_orphan=False,
-        last_deploy_result=DeployResult.NEW,
+        orphaned_after=None,
+        last_handler_run=HandlerResult.NEW,
         blocked=Blocked.BLOCKED,
         expected_compliance=Compliance.HAS_UPDATE,
+        last_handler_run_compliant=None,
     )
 
     # * Remove key1, so that it becomes orphan
@@ -1218,16 +1377,26 @@ async def test_resource_status(resource_container, server, client, clienthelper,
             ResourceIdStr("test::Resource[agent1,key=key5]"): const.ResourceState.available,
         },
     )
+    await assert_states(
+        {
+            ResourceIdStr("test::Resource[agent1,key=key1]"): ReleasedResourceState.orphaned,
+            ResourceIdStr("test::Resource[agent1,key=key2]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key3]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key4]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key5]"): ReleasedResourceState.deployed,
+        }
+    )
     result = await data.ResourcePersistentState.get_list(environment=environment)
     result_per_resource_id = {r.resource_id: r for r in result}
     for i in range(1, 6):
         assert_resource_persistent_state(
             resource_persistent_state=result_per_resource_id[ResourceIdStr(f"test::Resource[agent1,key=key{i}]")],
             is_undefined=False,
-            is_orphan=(i == 1),
-            last_deploy_result=DeployResult.DEPLOYED,
+            orphaned_after=first_version if i == 1 else None,
+            last_handler_run=HandlerResult.SUCCESSFUL,
             blocked=Blocked.NOT_BLOCKED,
             expected_compliance=None if i == 1 else Compliance.COMPLIANT,
+            last_handler_run_compliant=True,
         )
 
     # Make key4 undefined again
@@ -1243,33 +1412,154 @@ async def test_resource_status(resource_container, server, client, clienthelper,
             ResourceIdStr("test::Resource[agent1,key=key5]"): const.ResourceState.available,
         },
     )
+    # deploy resources tends to escape from its wait, retry here.
+    await retry_limited_assertion(
+        assert_states,
+        1,
+        expected_states={
+            ResourceIdStr("test::Resource[agent1,key=key1]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key2]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key3]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key4]"): ReleasedResourceState.undefined,
+            ResourceIdStr("test::Resource[agent1,key=key5]"): ReleasedResourceState.skipped_for_undefined,
+        },
+    )
     result = await data.ResourcePersistentState.get_list(environment=environment)
     result_per_resource_id = {r.resource_id: r for r in result}
     for i in range(1, 4):
         assert_resource_persistent_state(
             resource_persistent_state=result_per_resource_id[ResourceIdStr(f"test::Resource[agent1,key=key{i}]")],
             is_undefined=False,
-            is_orphan=False,
-            last_deploy_result=DeployResult.DEPLOYED,
+            orphaned_after=None,
+            last_handler_run=HandlerResult.SUCCESSFUL,
             blocked=Blocked.NOT_BLOCKED,
             expected_compliance=Compliance.COMPLIANT,
+            last_handler_run_compliant=True,
         )
     assert_resource_persistent_state(
         resource_persistent_state=result_per_resource_id[ResourceIdStr("test::Resource[agent1,key=key4]")],
         is_undefined=True,
-        is_orphan=False,
-        last_deploy_result=DeployResult.DEPLOYED,
+        orphaned_after=None,
+        last_handler_run=HandlerResult.SUCCESSFUL,
         blocked=Blocked.BLOCKED,
         expected_compliance=Compliance.UNDEFINED,
+        last_handler_run_compliant=True,
     )
     assert_resource_persistent_state(
         resource_persistent_state=result_per_resource_id[ResourceIdStr("test::Resource[agent1,key=key5]")],
         is_undefined=False,
-        is_orphan=False,
-        last_deploy_result=DeployResult.DEPLOYED,
+        orphaned_after=None,
+        last_handler_run=HandlerResult.SUCCESSFUL,
         blocked=Blocked.BLOCKED,
         expected_compliance=Compliance.COMPLIANT,
+        last_handler_run_compliant=True,
     )
+
+    # Drop resource 5
+    version = await clienthelper.get_version()
+    await deploy_resources(
+        version=version,
+        resources=get_resources(version)[:-1],
+        resource_state={
+            ResourceIdStr("test::Resource[agent1,key=key1]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key2]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key3]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key4]"): const.ResourceState.available,
+        },
+    )
+    await assert_states(
+        {
+            ResourceIdStr("test::Resource[agent1,key=key1]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key2]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key3]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key4]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key5]"): ReleasedResourceState.orphaned,
+        }
+    )
+
+    rps = await data.ResourcePersistentState.get_one(environment=environment, resource_id="test::Resource[agent1,key=key5]")
+    assert rps.orphaned_after == version - 1
+    # Add resource 5 again
+    version = await clienthelper.get_version()
+    await deploy_resources(
+        version=version,
+        resources=get_resources(version),
+        resource_state={
+            ResourceIdStr("test::Resource[agent1,key=key1]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key2]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key3]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key4]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key5]"): const.ResourceState.available,
+        },
+    )
+    await assert_states(
+        {
+            ResourceIdStr("test::Resource[agent1,key=key1]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key2]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key3]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key4]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key5]"): ReleasedResourceState.deployed,
+        }
+    )
+    rps = await data.ResourcePersistentState.get_one(environment=environment, resource_id="test::Resource[agent1,key=key5]")
+    assert rps.orphaned_after is None
+
+    # Add a never-before-seen resource, but delete it before the scheduler got the chance to start managing it
+    version = await clienthelper.get_version()
+    await agent.scheduler.stop()
+    await deploy_resources(
+        version=version,
+        resources=[
+            *get_resources(version),
+            {
+                "key": "key6",
+                "value": "value",
+                "id": f"test::Resource[agent1,key=key6],v={version}",
+                "requires": [],
+                "purged": False,
+                "send_event": False,
+                "receive_events": False,
+            },
+        ],
+        resource_state={
+            ResourceIdStr("test::Resource[agent1,key=key1]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key2]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key3]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key4]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key5]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key6]"): const.ResourceState.available,
+        },
+        wait_for_deploy=False,
+    )
+    version = await clienthelper.get_version()
+    await deploy_resources(
+        version=version,
+        resources=get_resources(version),
+        resource_state={
+            ResourceIdStr("test::Resource[agent1,key=key1]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key2]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key3]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key4]"): const.ResourceState.available,
+            ResourceIdStr("test::Resource[agent1,key=key5]"): const.ResourceState.available,
+        },
+        wait_for_deploy=False,
+    )
+    await agent.scheduler.start()
+    await wait_until_deployment_finishes(client, env_id, version=version)
+    await assert_states(
+        {
+            ResourceIdStr("test::Resource[agent1,key=key1]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key2]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key3]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key4]"): ReleasedResourceState.deployed,
+            ResourceIdStr("test::Resource[agent1,key=key5]"): ReleasedResourceState.deployed,
+            # verify that the new resource was registered as orphan
+            ResourceIdStr("test::Resource[agent1,key=key6]"): ReleasedResourceState.orphaned,
+        }
+    )
+
+    rps = await data.ResourcePersistentState.get_one(environment=environment, resource_id="test::Resource[agent1,key=key6]")
+    assert rps.orphaned_after == version - 1
 
 
 async def test_lsm_states(resource_container, server, client, clienthelper, environment, agent):
@@ -1324,14 +1614,17 @@ async def test_lsm_states(resource_container, server, client, clienthelper, envi
 
 async def test_skipped_for_dependency(resource_container, server, client, clienthelper, environment, agent):
     """
-    Asserts the state of a resource, on the scheduler, whose dependency has been skipped
+    Asserts the state of a resource (reporting and executing), on the scheduler, whose dependency has been skipped
     """
     version = await clienthelper.get_version()
 
     resource_container.Provider.set_skip("agent1", "key", 2)
+    resource_container.Provider.set_fail("agent1", "key4", 1)
 
     rid1 = "test::Resource[agent1,key=key]"
     rid2 = "test::Resource[agent1,key=key2]"
+    rid3 = "test::Resource[agent1,key=key3]"
+    rid4 = "test::Resource[agent1,key=key4]"
 
     resources = [
         {
@@ -1352,22 +1645,44 @@ async def test_skipped_for_dependency(resource_container, server, client, client
             "send_event": True,
             "receive_events": False,
         },
+        {
+            "key": "key3",
+            "value": "value",
+            "id": f"{rid3},v={version}",
+            "requires": [rid1],
+            "purged": False,
+            "send_event": True,
+            "receive_events": False,
+            "report_only": True,
+        },
     ]
     await clienthelper.set_auto_deploy(True)
     await clienthelper.put_version_simple(resources, version, wait_for_released=True)
     await clienthelper.wait_for_deployed(version=version)
     scheduler = agent.scheduler
+
     assert scheduler._state.resource_state[rid2] == ResourceState(
         compliance=Compliance.NON_COMPLIANT,
-        last_deploy_result=DeployResult.SKIPPED,
+        last_handler_run=HandlerResult.SKIPPED,
         blocked=Blocked.TEMPORARILY_BLOCKED,
         last_deployed=scheduler._state.resource_state[rid2].last_deployed,  # ignore
+        last_handler_run_compliant=False,
+    )
+    # Report-only resource gets executed even though dependency failed
+    # But non-compliant because resource does not exist
+    assert scheduler._state.resource_state[rid3] == ResourceState(
+        compliance=Compliance.NON_COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        blocked=Blocked.NOT_BLOCKED,
+        last_deployed=scheduler._state.resource_state[rid3].last_deployed,  # ignore
+        last_handler_run_compliant=False,
     )
     assert scheduler._state.resource_state[rid1] == ResourceState(
         compliance=Compliance.NON_COMPLIANT,
-        last_deploy_result=DeployResult.SKIPPED,
+        last_handler_run=HandlerResult.SKIPPED,
         blocked=Blocked.NOT_BLOCKED,
         last_deployed=scheduler._state.resource_state[rid1].last_deployed,  # ignore
+        last_handler_run_compliant=False,
     )
 
     version = await clienthelper.get_version()
@@ -1397,16 +1712,18 @@ async def test_skipped_for_dependency(resource_container, server, client, client
     async def wait_for_resource_state() -> bool:
         if scheduler._state.resource_state[rid1] != ResourceState(
             compliance=Compliance.NON_COMPLIANT,
-            last_deploy_result=DeployResult.SKIPPED,
+            last_handler_run=HandlerResult.SKIPPED,
             blocked=Blocked.NOT_BLOCKED,
             last_deployed=scheduler._state.resource_state[rid1].last_deployed,  # ignore
+            last_handler_run_compliant=False,
         ):
             return False
         if scheduler._state.resource_state[rid2] != ResourceState(
             compliance=Compliance.COMPLIANT,
-            last_deploy_result=DeployResult.DEPLOYED,
+            last_handler_run=HandlerResult.SUCCESSFUL,
             blocked=Blocked.NOT_BLOCKED,
             last_deployed=scheduler._state.resource_state[rid2].last_deployed,  # ignore
+            last_handler_run_compliant=True,
         ):
             return False
         return True
@@ -1414,6 +1731,430 @@ async def test_skipped_for_dependency(resource_container, server, client, client
     # We can't rely on clienthelper.wait_for_deployed() here to wait until the re-deployment has finished,
     # because that method waits only until all resources reach a deployed state, not necessarily until the scheduler is stable
     await retry_limited(wait_for_resource_state, timeout=10)
+
+    # key1 will no longer skip, but we switch to report mode, but the resource was never deployed so it will be non-compliant
+    # key2 will also switch to report mode, but previous version already deployed so it will be compliant
+    # key3 switches to enforcing mode; requires key1 and will skip because it is non-compliant
+    # key4 is a reporting resource that requires key3; it will run anyway but fail (because we set it to fail)
+    version = await clienthelper.get_version()
+    resources = [
+        {
+            "key": "key",
+            "value": "value",
+            "id": f"{rid1},v={version}",
+            "requires": [],
+            "purged": False,
+            "send_event": True,
+            "receive_events": False,
+            "report_only": True,
+        },
+        {
+            "key": "key2",
+            "value": "value",
+            "id": f"{rid2},v={version}",
+            "requires": [],
+            "purged": False,
+            "send_event": True,
+            "receive_events": False,
+            "report_only": True,
+        },
+        {
+            "key": "key3",
+            "value": "value",
+            "id": f"{rid3},v={version}",
+            "requires": [rid1],
+            "purged": False,
+            "send_event": True,
+            "receive_events": False,
+        },
+        {
+            "key": "key4",
+            "value": "value",
+            "id": f"{rid4},v={version}",
+            "requires": [rid3],
+            "purged": False,
+            "send_event": True,
+            "receive_events": False,
+            "report_only": True,
+        },
+    ]
+    await clienthelper.set_auto_deploy(True)
+    await clienthelper.put_version_simple(resources, version, wait_for_released=True)
+
+    async def wait_for_resource_state_reporting() -> bool:
+        if scheduler._state.resource_state[rid1] != ResourceState(
+            compliance=Compliance.NON_COMPLIANT,
+            last_handler_run=HandlerResult.SUCCESSFUL,
+            blocked=Blocked.NOT_BLOCKED,
+            last_deployed=scheduler._state.resource_state[rid1].last_deployed,  # ignore
+            last_handler_run_compliant=False,
+        ):
+            return False
+        if scheduler._state.resource_state[rid2] != ResourceState(
+            compliance=Compliance.COMPLIANT,
+            last_handler_run=HandlerResult.SUCCESSFUL,
+            blocked=Blocked.NOT_BLOCKED,
+            last_deployed=scheduler._state.resource_state[rid2].last_deployed,  # ignore
+            last_handler_run_compliant=True,
+        ):
+            return False
+
+        if scheduler._state.resource_state[rid3] != ResourceState(
+            compliance=Compliance.NON_COMPLIANT,
+            last_handler_run=HandlerResult.SKIPPED,
+            blocked=Blocked.TEMPORARILY_BLOCKED,
+            last_deployed=scheduler._state.resource_state[rid3].last_deployed,  # ignore
+            last_handler_run_compliant=False,
+        ):
+            return False
+        if scheduler._state.resource_state[rid4] != ResourceState(
+            compliance=Compliance.NON_COMPLIANT,
+            last_handler_run=HandlerResult.FAILED,
+            blocked=Blocked.NOT_BLOCKED,
+            last_deployed=scheduler._state.resource_state[rid4].last_deployed,  # ignore
+            last_handler_run_compliant=False,
+        ):
+            return False
+        return True
+
+    await retry_limited(wait_for_resource_state_reporting, timeout=10)
+
+
+async def test_resource_action_of_non_compliant_resource(resource_container, server, client, clienthelper, environment, agent):
+    """
+    Asserts that a non-compliant report-only resource logs its non-compliance to the resource action.
+    """
+
+    version = await clienthelper.get_version()
+
+    rid1 = "test::Resource[agent1,key=key]"
+    rvid = f"{rid1},v={version}"
+
+    resources = [
+        {
+            "key": "key",
+            "value": "value",
+            "id": rvid,
+            "requires": [],
+            "purged": False,
+            "send_event": False,
+            "receive_events": False,
+            "report_only": True,
+        },
+    ]
+    await clienthelper.set_auto_deploy(True)
+    await clienthelper.put_version_simple(resources, version, wait_for_released=True)
+    await clienthelper.wait_for_deployed(version=version)
+    scheduler = agent.scheduler
+
+    assert scheduler._state.resource_state[rid1] == ResourceState(
+        compliance=Compliance.NON_COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        blocked=Blocked.NOT_BLOCKED,
+        last_deployed=scheduler._state.resource_state[rid1].last_deployed,  # ignore
+        last_handler_run_compliant=False,
+    )
+
+    result = await client.get_resource(tid=environment, id=rvid, logs=True, log_action=const.ResourceAction.deploy)
+    assert result.code == 200
+    logs = result.result["logs"]
+    assert len(logs) == 1
+    log = logs.pop()
+    assert log["changes"]
+    # Start, Reported non-compliant, End
+    assert len(log["messages"]) == 3
+    assert log["messages"][1]["msg"] == "Resource test::Resource[agent1,key=key] was marked as non-compliant."
+
+
+async def test_non_compliant_diff(resource_container, server, client, clienthelper, environment, agent):
+    """
+    Asserts that the diff for a resource is correctly updated when we reach the non-compliant state
+    """
+
+    version = await clienthelper.get_version()
+
+    rid1 = ResourceIdStr("test::Resource[agent1,key=key]")
+    rid2 = ResourceIdStr("test::Resource[agent1,key=key2]")
+    env_id = uuid.UUID(environment)
+
+    # Set rid1 to "actual_value"
+    resources = [
+        {
+            "key": "key",
+            "value": "actual_value",
+            "id": f"{rid1},v={version}",
+            "requires": [],
+            "purged": False,
+            "send_event": False,
+            "receive_events": False,
+        },
+        {
+            "key": "key2",
+            "value": "actual_value",
+            "id": f"{rid2},v={version}",
+            "requires": [],
+            "purged": False,
+            "send_event": False,
+            "receive_events": False,
+        },
+    ]
+    await clienthelper.set_auto_deploy(True)
+    await clienthelper.put_version_simple(resources, version, wait_for_released=True)
+    await clienthelper.wait_for_deployed(version=version)
+
+    rps = await data.ResourcePersistentState.get_one(environment=environment, resource_id=rid1)
+    assert rps.non_compliant_diff is None
+    assert rps.last_non_deploying_status == const.NonDeployingResourceState.deployed
+
+    rps2 = await data.ResourcePersistentState.get_one(environment=environment, resource_id=rid2)
+    assert rps.non_compliant_diff is None
+    assert rps.last_non_deploying_status == const.NonDeployingResourceState.deployed
+
+    report = await data.ResourcePersistentState.get_compliance_report(env=env_id, resource_ids=[rid1, rid2])
+    assert report[rid1] == ResourceComplianceDiff(
+        report_only=False,
+        attribute_diff=None,
+        compliance=Compliance.COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        last_handler_run_at=rps.last_handler_run_at,
+    )
+
+    assert report[rid2] == ResourceComplianceDiff(
+        report_only=False,
+        attribute_diff=None,
+        compliance=Compliance.COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        last_handler_run_at=rps2.last_handler_run_at,
+    )
+
+    # Make rid1 reporting and change the desired state
+    version = await clienthelper.get_version()
+    resources = [
+        {
+            "key": "key",
+            "value": "diff_value",
+            "id": f"{rid1},v={version}",
+            "requires": [],
+            "purged": False,
+            "send_event": False,
+            "receive_events": False,
+            "report_only": True,
+        },
+    ]
+    await clienthelper.put_version_simple(resources, version, wait_for_released=True)
+    await clienthelper.wait_for_deployed(version=version)
+
+    # non_compliant diff got populated in the rps table
+    rps = await data.ResourcePersistentState.get_one(environment=environment, resource_id=rid1)
+    assert rps.non_compliant_diff is not None
+    assert rps.last_non_deploying_status == const.NonDeployingResourceState.non_compliant
+
+    non_compliant_diff_id = rps.non_compliant_diff
+
+    # Assert that we return a not found if provided a rid that is not present on the latest processed version
+    expected_exception_output = "Unable to find the following resource ids in the active version: {'%s'}" % rid2
+    with pytest.raises(NotFound) as exc_info:
+        await data.ResourcePersistentState.get_compliance_report(env=env_id, resource_ids=[rid2])
+    assert expected_exception_output in exc_info.value.log_message
+    with pytest.raises(NotFound):
+        await data.ResourcePersistentState.get_compliance_report(env=env_id, resource_ids=[rid1, rid2])
+    assert expected_exception_output in exc_info.value.log_message
+
+    report = await data.ResourcePersistentState.get_compliance_report(env=env_id, resource_ids=[rid1])
+    assert report[rid1] == ResourceComplianceDiff(
+        report_only=True,
+        attribute_diff={"value": AttributeStateChange(current="actual_value", desired="diff_value")},
+        compliance=Compliance.NON_COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        last_handler_run_at=rps.last_handler_run_at,
+    )
+
+    # Make report succeed again
+    version = await clienthelper.get_version()
+    resources = [
+        {
+            "key": "key",
+            "value": "actual_value",
+            "id": f"{rid1},v={version}",
+            "requires": [],
+            "purged": False,
+            "send_event": False,
+            "receive_events": False,
+            "report_only": True,
+        }
+    ]
+    await clienthelper.put_version_simple(resources, version, wait_for_released=True)
+    await clienthelper.wait_for_deployed(version=version)
+
+    rps = await data.ResourcePersistentState.get_one(environment=environment, resource_id=rid1)
+    assert rps.non_compliant_diff is None
+    assert rps.last_non_deploying_status == const.NonDeployingResourceState.deployed
+
+    report = await data.ResourcePersistentState.get_compliance_report(env=env_id, resource_ids=[rid1])
+    assert report[rid1] == ResourceComplianceDiff(
+        report_only=True,
+        attribute_diff=None,
+        compliance=Compliance.COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        last_handler_run_at=rps.last_handler_run_at,
+    )
+
+    # Make report fail again
+    version = await clienthelper.get_version()
+    resources = [
+        {
+            "key": "key",
+            "value": "another_diff_value",
+            "id": f"{rid1},v={version}",
+            "requires": [],
+            "purged": False,
+            "send_event": False,
+            "receive_events": False,
+            "report_only": True,
+        }
+    ]
+    await clienthelper.put_version_simple(resources, version, wait_for_released=True)
+    await clienthelper.wait_for_deployed(version=version)
+
+    rps = await data.ResourcePersistentState.get_one(environment=environment, resource_id=rid1)
+    assert rps.non_compliant_diff is not None
+    assert rps.last_non_deploying_status == const.NonDeployingResourceState.non_compliant
+    assert rps.non_compliant_diff != non_compliant_diff_id
+
+    report = await data.ResourcePersistentState.get_compliance_report(env=env_id, resource_ids=[rid1])
+    assert report[rid1] == ResourceComplianceDiff(
+        report_only=True,
+        attribute_diff={"value": AttributeStateChange(current="actual_value", desired="another_diff_value")},
+        compliance=Compliance.NON_COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        last_handler_run_at=rps.last_handler_run_at,
+    )
+
+
+async def test_event_recovery_reporting(resource_container, server, client, clienthelper, environment, agent):
+    """
+    Asserts that a resource blocked on a reporting resource will be unblocked when it is compliant
+    """
+
+    version = await clienthelper.get_version()
+
+    rid1 = "test::Resource[agent1,key=key]"
+    rid2 = "test::Resource[agent1,key=key2]"
+
+    # Set rid1 to "actual_value"
+    resources = [
+        {
+            "key": "key",
+            "value": "actual_value",
+            "id": f"{rid1},v={version}",
+            "requires": [],
+            "purged": False,
+            "send_event": False,
+            "receive_events": False,
+        },
+    ]
+    await clienthelper.set_auto_deploy(True)
+    await clienthelper.put_version_simple(resources, version, wait_for_released=True)
+    await clienthelper.wait_for_deployed(version=version)
+    scheduler = agent.scheduler
+
+    assert scheduler._state.resource_state[rid1] == ResourceState(
+        compliance=Compliance.COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        blocked=Blocked.NOT_BLOCKED,
+        last_deployed=scheduler._state.resource_state[rid1].last_deployed,  # ignore
+        last_handler_run_compliant=True,
+    )
+
+    # Make rid1 reporting and change the desired state
+    version = await clienthelper.get_version()
+    resources = [
+        {
+            "key": "key",
+            "value": "diff_value",
+            "id": f"{rid1},v={version}",
+            "requires": [],
+            "purged": False,
+            "send_event": False,
+            "receive_events": False,
+            "report_only": True,
+        },
+        {
+            "key": "key2",
+            "value": "value",
+            "id": f"{rid2},v={version}",
+            "requires": [rid1],
+            "purged": False,
+            "send_event": True,
+            "receive_events": False,
+        },
+    ]
+    await clienthelper.set_auto_deploy(True)
+    await clienthelper.put_version_simple(resources, version, wait_for_released=True)
+    await clienthelper.wait_for_deployed(version=version)
+
+    assert scheduler._state.resource_state[rid1] == ResourceState(
+        compliance=Compliance.NON_COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        blocked=Blocked.NOT_BLOCKED,
+        last_deployed=scheduler._state.resource_state[rid1].last_deployed,  # ignore
+        last_handler_run_compliant=False,
+    )
+    assert scheduler._state.resource_state[rid2] == ResourceState(
+        compliance=Compliance.NON_COMPLIANT,
+        last_handler_run=HandlerResult.SKIPPED,
+        blocked=Blocked.TEMPORARILY_BLOCKED,
+        last_deployed=scheduler._state.resource_state[rid2].last_deployed,  # ignore
+        last_handler_run_compliant=False,
+    )
+
+    # Make report succeed again
+    version = await clienthelper.get_version()
+    resources = [
+        {
+            "key": "key",
+            "value": "actual_value",
+            "id": f"{rid1},v={version}",
+            "requires": [],
+            "purged": False,
+            "send_event": False,
+            "receive_events": False,
+            "report_only": True,
+        },
+        {
+            "key": "key2",
+            "value": "value",
+            "id": f"{rid2},v={version}",
+            "requires": [rid1],
+            "purged": False,
+            "send_event": True,
+            "receive_events": False,
+        },
+    ]
+    await clienthelper.set_auto_deploy(True)
+    await clienthelper.put_version_simple(resources, version, wait_for_released=True)
+    await clienthelper.wait_for_deployed(version=version)
+
+    assert scheduler._state.resource_state[rid1] == ResourceState(
+        compliance=Compliance.COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        blocked=Blocked.NOT_BLOCKED,
+        last_deployed=scheduler._state.resource_state[rid1].last_deployed,  # ignore
+        last_handler_run_compliant=True,
+    )
+
+    def resource_state_rid2_converged() -> bool:
+        return scheduler._state.resource_state[rid2] == ResourceState(
+            compliance=Compliance.COMPLIANT,
+            last_handler_run=HandlerResult.SUCCESSFUL,
+            blocked=Blocked.NOT_BLOCKED,
+            last_deployed=scheduler._state.resource_state[rid2].last_deployed,  # ignore
+            last_handler_run_compliant=True,
+        )
+
+    # Run this check as retry_limited, because wait_for_deployed() only tracks
+    # resources that are deploying or have a new desired state.
+    await retry_limited(resource_state_rid2_converged, timeout=3)
 
 
 async def test_redeploy_after_dependency_recovered(resource_container, server, client, clienthelper, environment, agent):
@@ -1435,7 +2176,7 @@ async def test_redeploy_after_dependency_recovered(resource_container, server, c
         {
             "key": "key",
             "value": "value",
-            "id": f"{rid1},v={version}",
+            "id": f"{rid1}",
             "requires": [],
             "purged": False,
             "send_event": False,
@@ -1444,7 +2185,7 @@ async def test_redeploy_after_dependency_recovered(resource_container, server, c
         {
             "key": "key2",
             "value": "value",
-            "id": f"{rid2},v={version}",
+            "id": f"{rid2}",
             "requires": [rid1],
             "purged": False,
             "send_event": False,
@@ -1458,15 +2199,17 @@ async def test_redeploy_after_dependency_recovered(resource_container, server, c
     scheduler = agent.scheduler
     assert scheduler._state.resource_state[rid2] == ResourceState(
         compliance=Compliance.NON_COMPLIANT,
-        last_deploy_result=DeployResult.SKIPPED,
+        last_handler_run=HandlerResult.SKIPPED,
         blocked=Blocked.TEMPORARILY_BLOCKED,
         last_deployed=scheduler._state.resource_state[rid2].last_deployed,  # ignore
+        last_handler_run_compliant=False,
     )
     assert scheduler._state.resource_state[rid1] == ResourceState(
         compliance=Compliance.NON_COMPLIANT,
-        last_deploy_result=DeployResult.FAILED,
+        last_handler_run=HandlerResult.FAILED,
         blocked=Blocked.NOT_BLOCKED,
         last_deployed=scheduler._state.resource_state[rid1].last_deployed,  # ignore
+        last_handler_run_compliant=False,
     )
 
     # Trigger deploy without incrementing version
@@ -1475,16 +2218,18 @@ async def test_redeploy_after_dependency_recovered(resource_container, server, c
     async def wait_for_resource_state() -> bool:
         if scheduler._state.resource_state[rid1] != ResourceState(
             compliance=Compliance.COMPLIANT,
-            last_deploy_result=DeployResult.DEPLOYED,
+            last_handler_run=HandlerResult.SUCCESSFUL,
             blocked=Blocked.NOT_BLOCKED,
             last_deployed=scheduler._state.resource_state[rid1].last_deployed,  # ignore
+            last_handler_run_compliant=True,
         ):
             return False
         if scheduler._state.resource_state[rid2] != ResourceState(
             compliance=Compliance.COMPLIANT,
-            last_deploy_result=DeployResult.DEPLOYED,
+            last_handler_run=HandlerResult.SUCCESSFUL,
             blocked=Blocked.NOT_BLOCKED,
             last_deployed=scheduler._state.resource_state[rid2].last_deployed,  # ignore
+            last_handler_run_compliant=True,
         ):
             return False
         return True

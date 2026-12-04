@@ -16,6 +16,7 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import gc
 import os
 import re
 from itertools import groupby
@@ -23,6 +24,8 @@ from itertools import groupby
 import pytest
 
 import inmanta.compiler as compiler
+import inmanta.compiler.config as compiler_config
+from inmanta import config
 from inmanta.ast import AttributeException, RuntimeException
 
 
@@ -37,7 +40,7 @@ def setup_project_for(snippetcompiler):
 
 def test_compile_test_1(setup_project_for):
     setup_project_for("compile_test_1")
-    (types, _) = compiler.do_compile()
+    types, _ = compiler.do_compile()
     instances = types["__config__::Host"].get_all_instances()
     assert len(instances) == 1
     i = instances[0]
@@ -47,7 +50,7 @@ def test_compile_test_1(setup_project_for):
 
 def test_compile_test_2(setup_project_for):
     setup_project_for("compile_test_2")
-    (types, _) = compiler.do_compile()
+    types, _ = compiler.do_compile()
     instances = types["__config__::ManagedDevice"].get_all_instances()
     assert sorted([i.get_attribute("name").get_value() for i in instances]) == [1, 2, 3, 4, 5]
 
@@ -60,7 +63,7 @@ def test_compile_test_index_collission(setup_project_for):
 
 def test_compile_test_index(setup_project_for):
     setup_project_for("compile_test_index")
-    (_, scopes) = compiler.do_compile()
+    _, scopes = compiler.do_compile()
     variables = {k: x.get_value() for k, x in scopes.get_child("__config__").scope.slots.items()}
 
     p = re.compile(r"(f\d+h\d+)(a\d+)?")
@@ -96,7 +99,7 @@ def test_compile_test_double_assign(setup_project_for):
 
 def test_compile_138(setup_project_for):
     setup_project_for("compile_138")
-    (types, _) = compiler.do_compile()
+    types, _ = compiler.do_compile()
     assert (
         types["std::Host"].get_all_instances()[0].get_attribute("agent").get_value().get_attribute("names").get_value()
         is not None
@@ -105,7 +108,7 @@ def test_compile_138(setup_project_for):
 
 def test_compile_plugin_typing(setup_project_for):
     setup_project_for("compile_plugin_typing")
-    (_, scopes) = compiler.do_compile()
+    _, scopes = compiler.do_compile()
     root = scopes.get_child("__config__")
 
     def verify(name):
@@ -131,9 +134,69 @@ def test_compile_plugin_typing_invalid(setup_project_for):
     text = e.value.format_trace(indent="  ")
     print(text)
     assert text == (
-        "Return value ['a', 'b', 'c'] of plugin test::badtype has incompatible type. Expected type: test::Item[]"
-        " (reported in test::badtype(c1.items) ({dir}/invalid.cf:16))"
+        "Return value ['a', 'b', 'c'] of plugin plugin_typing::badtype has incompatible type."
+        " Expected type: plugin_typing::Item[]"
+        " (reported in plugin_typing::badtype(c1.items) ({dir}/invalid.cf:16:5))"
         "\ncaused by:"
-        "\n  Invalid type for value 'a', should be type test::Item (reported in test::badtype(c1.items)"
-        " ({dir}/invalid.cf:16))"
+        "\n  Invalid type for value 'a', should be type plugin_typing::Item"
+        " (reported in plugin_typing::badtype(c1.items)"
+        " ({dir}/invalid.cf:16:5))"
     ).format(dir=project.project_path)
+
+
+def test_relaxed_gc_thresholds_scoped_to_compile():
+    """The relaxed GC thresholds are applied inside the block and always restored."""
+    original = gc.get_threshold()
+    expected = (compiler_config.gc_gen0_threshold.get(), *compiler.COMPILE_GC_OLD_GEN_THRESHOLDS)
+
+    with compiler.relaxed_gc_thresholds():
+        assert gc.get_threshold() == expected
+        # collection must stay enabled, we only make it less frequent
+        assert gc.isenabled()
+    assert gc.get_threshold() == original
+
+    with pytest.raises(RuntimeError):
+        with compiler.relaxed_gc_thresholds():
+            raise RuntimeError("compile failed")
+    assert gc.get_threshold() == original
+
+
+def test_relaxed_gc_thresholds_gen0_configurable():
+    """The gen0 threshold follows the config option, the older generations do not."""
+    original = gc.get_threshold()
+
+    config.Config.set("compiler", "gc_gen0_threshold", "700")
+    try:
+        with compiler.relaxed_gc_thresholds():
+            # 700 is the CPython default: opting out of the memory trade-off must still
+            # leave the older generations relaxed, since those are what cost no memory.
+            assert gc.get_threshold() == (700, *compiler.COMPILE_GC_OLD_GEN_THRESHOLDS)
+    finally:
+        config.Config.load_config()
+    assert gc.get_threshold() == original
+
+
+def test_gc_gen0_threshold_rejects_values_below_cpython_default():
+    """Values below 700 are refused: 0 would disable collection entirely."""
+    config.Config.set("compiler", "gc_gen0_threshold", "0")
+    try:
+        with pytest.raises(ValueError):
+            compiler_config.gc_gen0_threshold.get()
+    finally:
+        config.Config.load_config()
+
+
+def test_do_compile_restores_gc_thresholds(snippetcompiler):
+    """A real compile must not leak its GC settings into the calling process."""
+    original = gc.get_threshold()
+    snippetcompiler.setup_for_snippet("""
+        entity A:
+        end
+        implementation a for A:
+        end
+        implement A using a
+        A()
+        """)
+    compiler.do_compile()
+    assert gc.get_threshold() == original
+    assert gc.isenabled()

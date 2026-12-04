@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import pathlib
+import platform
 import shutil
 import typing
 import uuid
@@ -41,17 +42,15 @@ from inmanta.agent import config as cfg
 from inmanta.agent import resourcepool
 from inmanta.agent.handler import HandlerContext
 from inmanta.const import Change
-from inmanta.data import LogLine
-from inmanta.data.model import AttributeStateChange, PipConfig
-from inmanta.env import PythonEnvironment
-from inmanta.loader import ModuleSource
+from inmanta.dto.code import ModuleSource
+from inmanta.dto.diff import AttributeStateChange
+from inmanta.dto.install import PipConfig
+from inmanta.dto.log import LogLine
+from inmanta.env import LocalPackagePath, PythonEnvironment
 from inmanta.resources import Id
-from inmanta.types import JsonType, ResourceIdStr, ResourceType, ResourceVersionIdStr
+from inmanta.types import FailedInmantaModules, JsonType, ResourceIdStr, ResourceVersionIdStr
 
 LOGGER = logging.getLogger(__name__)
-
-
-FailedResources: typing.TypeAlias = dict[ResourceType, Exception]
 
 
 class AgentInstance(abc.ABC):
@@ -102,31 +101,107 @@ class ResourceDetails:
         return ResourceDetails(resource_dict["id"], resource_dict["model"], resource_dict["attributes"])
 
 
+def get_libc_version() -> str:
+    """
+    Return a string of the form "{lib}:{version}", where lib is the name
+    of the c library and the version its version number. Return an empty
+    string if the libc version cannot be determined. That can happen on
+    operating systems that don't rely on libc.
+    """
+    lib, version = platform.libc_ver()
+    if not lib or not version:
+        return ""
+    return f"{lib}:{version}"
+
+
+@dataclasses.dataclass(frozen=True)
+class EditableModuleInstall:
+    """
+    An inmanta module whose files are transported to the agent, because no package index can provide it: a module that
+    was installed in editable mode in the compiler venv, or a V1 module. It is rebuilt as an installable python package
+    from those files, each written at its path in the module's python package tree, and pip installed in editable mode
+    in the executor's venv.
+
+    :param name: the inmanta module name (e.g. "std").
+    :param version: the version registered for this module. The name, version and extras together are the module's
+        contribution to the venv identity. This class does not check the version against the files. The caller must make
+        sure that any change to the files, e.g. to the python requirements in the setup.cfg, comes with a new version, or
+        the venv built for the old files is reused.
+    :param files: every file of the module, as (path in the module's python package tree, content) pairs: its python
+        files and its packaging files (setup.cfg and pyproject.toml).
+    :param extras: the extras of this module that the project selected, to install along with it. The module's
+        setup.cfg declares what each of them requires. Stored deduplicated and sorted, so that the order in which they
+        are given doesn't affect the venv's identity.
+
+    The files are not validated here: registering the module rejects one without a setup.cfg or a pyproject.toml. If
+    the files are incomplete anyway, e.g. because some are missing from the database, pip refuses a tree without a
+    pyproject.toml, and installs a tree without a setup.cfg without its python requirements.
+    """
+
+    name: str
+    version: str
+    files: Sequence[tuple[str, bytes]]
+    extras: Sequence[str] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "extras", tuple(sorted(set(self.extras))))
+
+    def identity(self) -> tuple[str, str, tuple[str, ...]]:
+        """The (name, version, extras) triple that fully identifies this editable module for venv pooling purposes."""
+        return (self.name, self.version, tuple(self.extras))
+
+
 @dataclasses.dataclass
 class EnvBlueprint:
-    """Represents a blueprint for creating virtual environments with specific pip configurations and requirements."""
+    """Represents a blueprint for creating virtual environments
+    with specific pip configurations, requirements and constraints."""
 
+    environment_id: uuid.UUID
     pip_config: PipConfig
     requirements: Sequence[str]
-    _hash_cache: Optional[str] = dataclasses.field(default=None, init=False, repr=False)
+    _hash_cache: str | None = dataclasses.field(default=None, init=False, repr=False)
     python_version: tuple[int, int]
+    # The constraints pip enforces on every install in this venv, one per line.
+    constraints: str | None = dataclasses.field(default=None, kw_only=True)
+    # The libc version determines which python packages are compatible with the machine they run on.
+    # If this version is updated, pip might select different packages.
+    libc_version: str = dataclasses.field(default_factory=get_libc_version, kw_only=True)
+    # Inmanta modules whose files are transported. They are rebuilt as installable python packages and pip installed in
+    # editable mode when the venv is created. Their identity, i.e. name, version and extras, is part of the venv identity:
+    # changing a module or its extras yields a new venv instead of mutating an existing, possibly shared, one.
+    editable_modules: Sequence[EditableModuleInstall] = dataclasses.field(default=(), kw_only=True)
 
     def __post_init__(self) -> None:
         # remove duplicates and make uniform
         self.requirements = sorted(set(self.requirements))
+        self.editable_modules = sorted(
+            {editable_module.identity(): editable_module for editable_module in self.editable_modules}.values(),
+            key=lambda editable_module: editable_module.identity(),
+        )
+        # Each editable module is written to a directory named after it, so two versions of the same module would
+        # overwrite each other. A model version pins a single version per module name, which rules this out.
+        names: list[str] = [editable_module.name for editable_module in self.editable_modules]
+        if len(set(names)) != len(names):
+            raise ValueError(f"Can not install several versions of the same inmanta module: {names}")
 
     def blueprint_hash(self) -> str:
         """
-        Generate a stable hash for an EnvBlueprint instance by serializing its pip_config
-        and requirements in a sorted, consistent manner. This ensures that the hash value is
-        independent of the order of requirements and consistent across interpreter sessions.
+        Generate a stable hash for an EnvBlueprint instance by serializing its pip_config, requirements
+        and constraints in a sorted, consistent manner. This ensures that the hash value is
+        independent of the order of requirements/constraints and consistent across interpreter sessions.
         Also cache the hash to only compute it once.
         """
         if self._hash_cache is None:
             blueprint_dict: Dict[str, Any] = {
+                "environment_id": str(self.environment_id),
                 "pip_config": self.pip_config.model_dump(),
                 "requirements": self.requirements,
                 "python_version": self.python_version,
+                "constraints": self.constraints,
+                "libc_version": self.libc_version,
+                # The version hashes the module's files, so its identity covers any change to them. The extras are part
+                # of the identity as well: they change what gets installed.
+                "editable_modules": [editable_module.identity() for editable_module in self.editable_modules],
             }
 
             # Serialize the blueprint dictionary to a JSON string, ensuring consistent ordering
@@ -140,10 +215,22 @@ class EnvBlueprint:
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, EnvBlueprint):
             return False
-        return (self.pip_config, set(self.requirements), self.python_version) == (
+        return (
+            self.environment_id,
+            self.pip_config,
+            set(self.requirements),
+            self.python_version,
+            self.constraints,
+            self.libc_version,
+            [editable_module.identity() for editable_module in self.editable_modules],
+        ) == (
+            other.environment_id,
             other.pip_config,
             set(other.requirements),
             other.python_version,
+            other.constraints,
+            other.libc_version,
+            [editable_module.identity() for editable_module in other.editable_modules],
         )
 
     def __hash__(self) -> int:
@@ -151,35 +238,79 @@ class EnvBlueprint:
 
     def __str__(self) -> str:
         req = ",".join(str(req) for req in self.requirements)
-        return f"EnvBlueprint(requirements=[{str(req)}], pip={self.pip_config}, python_version={self.python_version}]"
+        constraints = ",".join(self.constraints.split("\n")) if self.constraints else ""
+        editable = ",".join(editable_module.name for editable_module in self.editable_modules)
+        return (
+            f"EnvBlueprint(environment_id={self.environment_id}, requirements=[{str(req)}], "
+            f"constraints=[{constraints}], pip={self.pip_config}, python_version={self.python_version}, "
+            f"libc_version={self.libc_version}, editable_modules=[{editable}])"
+        )
 
 
 @dataclasses.dataclass
 class ExecutorBlueprint(EnvBlueprint):
-    """Extends EnvBlueprint to include sources for the executor environment."""
+    """
+    Extends EnvBlueprint to include the code the executor loads, and the code it installs on disk (i.e. outside of its
+    venv). A single executor can do both: which mechanism a module uses is a property of that module, not of the
+    executor.
 
-    sources: Sequence[ModuleSource]
+    :param inmanta_modules_to_load: The names of the inmanta modules whose python code this executor imports. A module
+        installed in the venv, editable or package, is imported by discovering its python files there. A module
+        installed on disk is imported from the sources in legacy_on_disk_module_sources.
+    :param legacy_on_disk_module_sources: The python files this executor has to install on disk, outside of its venv,
+        and import through the PluginModuleFinder. Only the modules of a model version that was exported by an iso<10
+        orchestrator reach an executor this way: their install mode is unknown, so neither a pip install from the index
+        nor an editable install of a rebuilt source tree can be relied on. This compatibility layer can be dropped in
+        iso11 (#10592).
+    """
+
     _hash_cache: Optional[str] = dataclasses.field(default=None, init=False, repr=False)
+    inmanta_modules_to_load: Sequence[str] = dataclasses.field(default=(), kw_only=True)
+    legacy_on_disk_module_sources: Sequence[ModuleSource] = dataclasses.field(default=(), kw_only=True)
 
     def __post_init__(self) -> None:
         super().__post_init__()
         # remove duplicates and make uniform
-        self.sources = sorted(set(self.sources))
+        self.inmanta_modules_to_load = sorted(set(self.inmanta_modules_to_load))
+        self.legacy_on_disk_module_sources = sorted(
+            set(self.legacy_on_disk_module_sources), key=lambda source: source.metadata.sort_key()
+        )
 
     @classmethod
-    def from_specs(cls, code: typing.Collection["ResourceInstallSpec"]) -> "ExecutorBlueprint":
+    def from_specs(cls, code: typing.Collection["InmantaModuleInstallSpec"]) -> "ExecutorBlueprint":
         """
-        Create a single ExecutorBlueprint by combining the blueprint(s) of several
-        ResourceInstallSpec by merging respectively their module sources and their
-        requirements and making sure they all share the same pip config.
+        Create a single ExecutorBlueprint by combining the blueprint(s) of several InmantaModuleInstallSpec by merging
+        respectively the code they install, the inmanta modules they load and their requirements and making sure they
+        all share the same pip config.
         """
 
         if not code:
             raise ValueError("from_specs expects at least one resource install spec")
-        sources = list({source for cd in code for source in cd.blueprint.sources})
-        requirements = list({req for cd in code for req in cd.blueprint.requirements})
-        pip_configs = [cd.blueprint.pip_config for cd in code]
-        python_versions = [cd.blueprint.python_version for cd in code]
+        env_ids = {cd.blueprint.environment_id for cd in code}
+        assert len(env_ids) == 1
+        legacy_on_disk_module_sources: set[ModuleSource] = set()
+        requirements: set[str] = set()
+        editable_modules: list[EditableModuleInstall] = []
+        inmanta_modules_to_load: set[str] = set()
+        all_constraints: set[str | None] = set()
+        pip_configs: list[PipConfig] = []
+        python_versions: list[tuple[int, int]] = []
+
+        for module_install_spec in code:
+            # The blueprint of each spec carries everything needed to install and load its own module, so merging the
+            # specs is a plain union of their parts.
+            legacy_on_disk_module_sources.update(module_install_spec.blueprint.legacy_on_disk_module_sources)
+            inmanta_modules_to_load.update(module_install_spec.blueprint.inmanta_modules_to_load)
+            editable_modules.extend(module_install_spec.blueprint.editable_modules)
+            requirements.update(module_install_spec.blueprint.requirements)
+            all_constraints.add(module_install_spec.blueprint.constraints)
+            pip_configs.append(module_install_spec.blueprint.pip_config)
+            python_versions.append(module_install_spec.blueprint.python_version)
+
+        # Check that all specs carry the same constraints
+        assert len(all_constraints) == 1
+        constraints = all_constraints.pop()
+
         if not pip_configs:
             raise Exception("No Pip config available, aborting")
         if not python_versions:
@@ -193,26 +324,33 @@ class ExecutorBlueprint(EnvBlueprint):
                 python_version == base_python_version
             ), f"One agent is using multiple python versions: {base_python_version} {python_version}"
         return ExecutorBlueprint(
+            environment_id=env_ids.pop(),
             pip_config=base_pip,
-            sources=sources,
-            requirements=requirements,
+            inmanta_modules_to_load=list(inmanta_modules_to_load),
+            requirements=list(requirements),
             python_version=base_python_version,
+            constraints=constraints,
+            editable_modules=editable_modules,
+            legacy_on_disk_module_sources=list(legacy_on_disk_module_sources),
         )
 
     def blueprint_hash(self) -> str:
         """
-        Generate a stable hash for an ExecutorBlueprint instance by serializing its pip_config, sources
-        and requirements in a sorted, consistent manner. This ensures that the hash value is
-        independent of the order of requirements and consistent across interpreter sessions.
+        Generate a stable hash for an ExecutorBlueprint instance: the hash of the venv it runs in, extended with the
+        inmanta modules it loads and the code it installs on disk, serialized in a sorted, consistent manner. This
+        ensures that the hash value is consistent across interpreter sessions.
         Also cache the hash to only compute it once.
         """
         if self._hash_cache is None:
             blueprint_dict = {
-                "pip_config": self.pip_config.model_dump(),
-                "requirements": self.requirements,
-                # Use the hash values and name to create a stable identity
-                "sources": [[source.hash_value, source.name, source.is_byte_code] for source in self.sources],
-                "python_version": self.python_version,
+                "venv": self.to_env_blueprint().blueprint_hash(),
+                # Two executors that install the same venv but load a different set of inmanta modules out of it are
+                # distinct: sharing a single executor process would make its loaded modules depend on which agent won
+                # the creation race.
+                "inmanta_modules_to_load": self.inmanta_modules_to_load,
+                # Two executors that install different code on disk are distinct: that code is written outside of the
+                # venv, so the venv identity doesn't cover it.
+                "legacy_on_disk_module_sources": [source.metadata.sort_key() for source in self.legacy_on_disk_module_sources],
             }
 
             # Serialize the extended blueprint dictionary to a JSON string, ensuring consistent ordering
@@ -225,18 +363,34 @@ class ExecutorBlueprint(EnvBlueprint):
 
     def to_env_blueprint(self) -> EnvBlueprint:
         """
-        Converts this ExecutorBlueprint instance into an EnvBlueprint instance.
+        Converts this ExecutorBlueprint instance into an EnvBlueprint instance, which identifies the venv this executor
+        runs in.
+
+        The venv identity only covers what gets installed in the venv, not which modules the executor loads. That way,
+        executors that load a different set of modules can share a single venv. Per kind of module:
+          - a package install module is covered by the pip requirement that installs it, which is part of the
+            requirements.
+          - an editable module is carried over explicitly: it is installed from a rebuilt source tree, which no
+            requirement identifies.
+          - an on disk install module is not part of it: its source is written outside of the venv.
         """
-        return EnvBlueprint(pip_config=self.pip_config, requirements=self.requirements, python_version=self.python_version)
+        return EnvBlueprint(
+            environment_id=self.environment_id,
+            pip_config=self.pip_config,
+            requirements=self.requirements,
+            python_version=self.python_version,
+            constraints=self.constraints,
+            libc_version=self.libc_version,
+            editable_modules=self.editable_modules,
+        )
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, ExecutorBlueprint):
             return False
-        return (self.pip_config, self.requirements, self.sources, self.python_version) == (
-            other.pip_config,
-            other.requirements,
-            other.sources,
-            other.python_version,
+        return (self.to_env_blueprint(), self.inmanta_modules_to_load, self.legacy_on_disk_module_sources) == (
+            other.to_env_blueprint(),
+            other.inmanta_modules_to_load,
+            other.legacy_on_disk_module_sources,
         )
 
     def __hash__(self) -> int:
@@ -270,18 +424,20 @@ class ExecutorId:
 
 
 @dataclass(frozen=True)
-class ResourceInstallSpec:
+class InmantaModuleInstallSpec:
     """
-    This class encapsulates the requirements for a specific resource type for a specific model version.
+    This class encapsulates the requirements for a specific (inmanta_module_name, inmanta_module_version).
 
-    :ivar resource_type: fully qualified name for this resource type e.g. std::testing::NullResource
-    :ivar model_version: the version of the model to use
-    :ivar blueprint: the associate install blueprint
-
+    :ivar module_name: fully qualified name for this Inmanta module
+    :ivar module_version: the version of the module to use
+    :ivar blueprint: the associated install blueprint. It carries this module's code according to how it reaches the
+        agent: a module whose files are transported is rebuilt and pip installed in editable mode, a package module is
+        pip installed from the index, and a module of a model version exported by an iso<10 orchestrator has its source
+        written to disk outside of the venv.
     """
 
-    resource_type: ResourceType
-    model_version: int
+    module_name: str
+    module_version: str
     blueprint: ExecutorBlueprint
 
 
@@ -296,11 +452,87 @@ class ExecutorVirtualEnvironment(PythonEnvironment, resourcepool.PoolMember[str]
     def __init__(self, env_path: str, io_threadpool: ThreadPoolExecutor):
         PythonEnvironment.__init__(self, env_path=env_path)
         resourcepool.PoolMember.__init__(self, my_id=os.path.basename(env_path))
-        self.inmanta_venv_status_file: pathlib.Path = pathlib.Path(self.env_path) / const.INMANTA_VENV_STATUS_FILENAME
-        self.folder_name: str = pathlib.Path(self.env_path).name
+
+        # The .inmanta dir contains
+        #   - a status file for bookkeeping. Its presence indicates the successful creation
+        #     of the ExecutorVirtualEnvironment and its age determines if this env can be cleaned up.
+        #   - a requirements.txt file, if the blueprint of this venv has constraints. It holds those constraints, which
+        #     are enforced on the agent when installing code.
+        #   - an editable/ dir, if this venv has editable inmanta modules. It holds their rebuilt source trees, which are
+        #     pip installed in editable mode in this venv.
+        self.inmanta_storage: pathlib.Path = pathlib.Path(self.env_path) / ".inmanta"
+
+        self.inmanta_venv_status_file: pathlib.Path = self.inmanta_storage / const.INMANTA_VENV_STATUS_FILENAME
+
+        # Directory holding the rebuilt source trees of the editable modules installed in this venv. It lives inside the
+        # venv so its lifetime is tied to the venv: it is removed together with the venv (remove_venv).
+        self.inmanta_editable_dir: pathlib.Path = self.inmanta_storage / "editable"
+
         self.io_threadpool = io_threadpool
 
-    async def create_and_install_environment(self, blueprint: EnvBlueprint) -> None:
+    def ensure_disk_layout_backwards_compatibility(self) -> None:
+        """
+        Backwards compatibility helper: move files that used to live in the
+        top-level dir of the venv into the dedicated storage dir.
+
+        This upgrades from the layout prior to september 2025
+
+        it should be called under the lock of the VirtualEnvironmentManager
+        """
+        created_storage = False
+
+        for file_name in ["requirements.txt", const.INMANTA_VENV_STATUS_FILENAME]:
+            legacy_path: pathlib.Path = pathlib.Path(self.env_path) / file_name
+            if legacy_path.exists():
+                new_path: pathlib.Path = pathlib.Path(self.inmanta_storage) / file_name
+                if not new_path.exists():
+                    if not created_storage:
+                        os.makedirs(self.inmanta_storage, exist_ok=True)
+                        created_storage = True
+                    # Use copy2 to preserve last access time metadata (for the status file).
+                    shutil.copy2(src=legacy_path, dst=new_path)
+                os.remove(legacy_path)
+
+    def _write_constraint_file(self, blueprint: EnvBlueprint) -> str | None:
+        """
+        Write the constraint file defined in the blueprint to disk and return the path
+        to it, or None if no such constraint file is defined.
+        """
+        if blueprint.constraints is not None:
+            constraint_file_path = self.inmanta_storage / "requirements.txt"
+            with constraint_file_path.open("w") as f:
+                f.write(blueprint.constraints)
+            return str(constraint_file_path)
+
+        return None
+
+    def _write_editable_modules(self, editable_modules: Sequence[EditableModuleInstall]) -> list[str]:
+        """
+        Write the files of all the given editable inmanta modules to disk, each laid out as an installable python package,
+        and return the path to the root of each of them, in the same order.
+
+        This method writes every file of every given module, so it must be called on a threadpool to not block the
+        ioloop.
+        """
+        return [self._write_editable_module(editable_module) for editable_module in editable_modules]
+
+    def _write_editable_module(self, editable_module: EditableModuleInstall) -> str:
+        """
+        Write the files of the given editable inmanta module to disk, laid out as an installable python package, in this
+        venv's storage directory, and return the path to its root (suitable for a pip editable install).
+
+        Every file is written at the path it has in the module's python package tree, so the written tree is laid out
+        exactly like the one the module was exported from.
+        """
+        module_root: pathlib.Path = self.inmanta_editable_dir / editable_module.name
+        module_root.mkdir(parents=True, exist_ok=True)
+        for path, content in editable_module.files:
+            target: pathlib.Path = module_root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        return str(module_root)
+
+    async def _create_and_install_environment(self, blueprint: EnvBlueprint) -> None:
         """
         Creates and configures the virtual environment according to the provided blueprint.
 
@@ -308,14 +540,41 @@ class ExecutorVirtualEnvironment(PythonEnvironment, resourcepool.PoolMember[str]
             the pip installation and the requirements to install.
         """
         req: list[str] = list(blueprint.requirements)
-        await asyncio.get_running_loop().run_in_executor(self.io_threadpool, self.init_env)
-        if len(req):  # install_for_config expects at least 1 requirement or a path to install
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(self.io_threadpool, self.init_env)
+        # Ensure our storage folder exists
+        os.makedirs(self.inmanta_storage, exist_ok=True)
+
+        constraint_file: str | None = self._write_constraint_file(blueprint)
+
+        # Rebuild the editable modules on disk and install them in editable mode alongside the requirements. Rebuilding
+        # writes every file of every module, so it runs on the io threadpool.
+        module_roots: list[str] = await loop.run_in_executor(
+            self.io_threadpool, self._write_editable_modules, blueprint.editable_modules
+        )
+        editable_paths: list[LocalPackagePath] = [
+            LocalPackagePath(path=module_root, editable=True, extras=editable_module.extras)
+            for editable_module, module_root in zip(blueprint.editable_modules, module_roots, strict=True)
+        ]
+
+        if blueprint.editable_modules:
+            # A package installed module is identified by the pip requirement that installs it; log the editable ones
+            # explicitly, since they are installed from a rebuilt source tree rather than from the package index.
+            LOGGER.info(
+                "Installing %d inmanta module(s) in editable mode: %s",
+                len(blueprint.editable_modules),
+                ", ".join(sorted(editable_module.name for editable_module in blueprint.editable_modules)),
+            )
+
+        if req or editable_paths:  # install_for_config expects at least 1 requirement or a path to install
             await self.async_install_for_config(
                 requirements=[packaging.requirements.Requirement(requirement_string=e) for e in req],
                 config=blueprint.pip_config,
+                constraint_files=[constraint_file] if constraint_file else None,
+                # pip builds the rebuilt editable modules in isolation, like any package it builds from source, so it
+                # fetches their build backend (setuptools) from the index.
+                paths=editable_paths,
             )
-
-        self.touch()
 
     def is_correctly_initialized(self) -> bool:
         """
@@ -349,10 +608,19 @@ class ExecutorVirtualEnvironment(PythonEnvironment, resourcepool.PoolMember[str]
 
     def remove_venv(self) -> None:
         """
-        Remove the venv of the executor
+        Remove the venv of the executor.
+
+        This method must be called on a threadpool to not block the ioloop.
         """
         try:
+            # Remove the status file first. Like this we will rebuild the venv on use
+            # if the rmtree() call was interrupted because of a system failure.
+            os.remove(self.inmanta_venv_status_file)
+        except Exception:
+            pass
+        try:
             LOGGER.debug("Removing venv %s", self.env_path)
+            # Will also delete .inmanta storage dir
             shutil.rmtree(self.env_path)
         except Exception:
             LOGGER.exception(
@@ -362,10 +630,11 @@ class ExecutorVirtualEnvironment(PythonEnvironment, resourcepool.PoolMember[str]
 
     def reset(self) -> None:
         """
-        Remove the venv of the executor and recreate the directory of the venv
+        Remove the venv of the executor and recreate the directory of the venv.
+
+        This method must be called on a threadpool to not block the ioloop.
         """
         self.remove_venv()
-        os.makedirs(self.env_path)
 
 
 class VirtualEnvironmentManager(resourcepool.TimeBasedPoolManager[EnvBlueprint, str, ExecutorVirtualEnvironment]):
@@ -404,6 +673,34 @@ class VirtualEnvironmentManager(resourcepool.TimeBasedPoolManager[EnvBlueprint, 
     def get_lock_name_for(self, member_id: str) -> str:
         return member_id
 
+    async def remove_all_venvs(self) -> None:
+        """
+        Removes all the venvs from disk. It's the responsibility of the caller
+        to make sure the venvs are no longer used.
+        """
+        folders = [file for file in self.envs_dir.iterdir() if file.is_dir()]
+        for folder in folders:
+            if folder.name in self.pool:
+                # The ExecutorVirtualEnvironment is managed by this VirtualEnvironmentManager.
+                # Rely on the normal shutdown flow to clean up all datastructures correctly.
+                virtual_environment = self.pool[folder.name]
+                future: asyncio.Future[None] = asyncio.Future()
+
+                async def venv_cleanup_is_done(exec_virt_env: resourcepool.PoolMember[resourcepool.TPoolID]) -> None:
+                    future.set_result(None)
+
+                virtual_environment.termination_listeners.append(venv_cleanup_is_done)
+                await virtual_environment.request_shutdown()
+                await future
+            else:
+                # This should normally not happen, unless somebody added a directory manually
+                # to the venv directory while the server was running. Let's clean it up anyway.
+                fq_path = os.path.join(self.envs_dir, folder.name)
+                try:
+                    await asyncio.get_running_loop().run_in_executor(self.thread_pool, shutil.rmtree, fq_path)
+                except Exception:
+                    LOGGER.exception("An error occurred while removing the venv located %s", fq_path)
+
     async def init_environment_map(self) -> None:
         """
         Initialize the environment map of the VirtualEnvironmentManager: It will read everything on disk to reconstruct a
@@ -412,8 +709,12 @@ class VirtualEnvironmentManager(resourcepool.TimeBasedPoolManager[EnvBlueprint, 
         folders = [file for file in self.envs_dir.iterdir() if file.is_dir()]
         for folder in folders:
             # No lock here, singe shot prior to start
-            current_folder = self.envs_dir / folder
-            self.pool[folder.name] = ExecutorVirtualEnvironment(env_path=str(current_folder), io_threadpool=self.thread_pool)
+            virtual_environment = ExecutorVirtualEnvironment(env_path=str(folder), io_threadpool=self.thread_pool)
+            virtual_environment.ensure_disk_layout_backwards_compatibility()
+            if virtual_environment.is_correctly_initialized():
+                self.pool[folder.name] = virtual_environment
+            else:
+                await asyncio.get_running_loop().run_in_executor(self.thread_pool, virtual_environment.remove_venv)
 
     async def get_environment(self, blueprint: EnvBlueprint) -> ExecutorVirtualEnvironment:
         """
@@ -447,7 +748,7 @@ class VirtualEnvironmentManager(resourcepool.TimeBasedPoolManager[EnvBlueprint, 
                 env_dir,
                 internal_id,
             )
-            is_new = False  # Returning the path and False for existing directory
+            is_new = False
 
         process_environment = ExecutorVirtualEnvironment(env_dir, self.thread_pool)
 
@@ -466,7 +767,9 @@ class VirtualEnvironmentManager(resourcepool.TimeBasedPoolManager[EnvBlueprint, 
 
         if is_new:
             LOGGER.info("Creating venv for content %s, content hash: %s", str(member_id), internal_id)
-            await process_environment.create_and_install_environment(member_id)
+            await process_environment._create_and_install_environment(member_id)
+
+        process_environment.touch()
         return process_environment
 
 
@@ -547,8 +850,6 @@ class Executor(abc.ABC):
     :param storage: File system path to where the executor's resources are stored.
     """
 
-    failed_resources: FailedResources
-
     @abc.abstractmethod
     async def execute(
         self,
@@ -607,25 +908,40 @@ class ExecutorManager(abc.ABC, typing.Generic[E]):
     """
 
     @abc.abstractmethod
-    async def get_executor(self, agent_name: str, agent_uri: str, code: typing.Collection[ResourceInstallSpec]) -> E:
+    async def get_executor(self, agent_name: str, agent_uri: str, code: typing.Collection[InmantaModuleInstallSpec]) -> E:
         """
         Retrieves an Executor for a given agent with the relevant handler code loaded in its venv.
         If an Executor does not exist for the given configuration, a new one is created.
 
         :param agent_name: The name of the agent for which an Executor is being retrieved or created.
         :param agent_uri: The name of the host on which the agent is running.
-        :param code: Collection of ResourceInstallSpec defining the configuration for the Executor i.e.
+        :param code: Collection of InmantaModuleInstallSpec defining the configuration for the Executor i.e.
             which resource types it can act on and all necessary information to install the relevant
             handler code in its venv. Must have at least one element.
         :return: An Executor instance
         """
 
     @abc.abstractmethod
+    def get_environment_manager(self) -> VirtualEnvironmentManager | None:
+        """
+        Returns the VirtualEnvironmentManager used by this ExecutorManager or None if this
+        ExecutorManager doesn't have a VirtualEnvironmentManager.
+        """
+
+    @abc.abstractmethod
+    async def stop_all_executors(self) -> list[E]:
+        """
+        Stop all executors started by the ExecutorManager.
+        """
+        pass
+
+    @abc.abstractmethod
     async def stop_for_agent(self, agent_name: str) -> list[E]:
         """
         Indicate that all executors for this agent can be stopped.
 
-        This is considered to be a hint , the manager can choose to follow or not
+        Because multiple agents can run on the same executor, this method only stops the executor if no more
+        agents are running on it.
 
         If executors are stopped, they are returned
         """
@@ -655,3 +971,76 @@ class ExecutorManager(abc.ABC, typing.Generic[E]):
         Any threadpools that need to be closed can be handed of to the parent via thread_pool_finalizer
         """
         pass
+
+
+class ModuleLoadingException(Exception):
+    """
+    This exception is raised when some Inmanta modules couldn't be loaded on a given agent.
+    """
+
+    def __init__(self, failed_modules: FailedInmantaModules) -> None:
+        """
+        :param failed_modules: Data for all module loading errors as a nested map of
+            inmanta module name -> python module name -> Exception.
+        """
+        self.failed_modules = failed_modules
+
+    def _format_module_loading_errors(self) -> str:
+        """
+        Helper method to display module loading failures.
+        """
+        formatted_module_loading_errors = ""
+        N_FAILURES = sum(len(v) for v in self.failed_modules.values())
+        failure_index = 1
+
+        for _, failed_modules_data in self.failed_modules.items():
+            for python_module, exception in failed_modules_data.items():
+                formatted_module_loading_errors += f"Error {failure_index}/{N_FAILURES}:\n"
+                formatted_module_loading_errors += f"In module {python_module}:\n"
+                formatted_module_loading_errors += str(exception)
+                failure_index += 1
+
+        return formatted_module_loading_errors
+
+    def create_log_line_for_failed_modules(
+        self, agent: str, level: int = logging.ERROR, *, verbose_message: bool = False
+    ) -> LogLine:
+        """
+        Helper method to convert this Exception into a LogLine.
+
+        :param agent: Name of the agent for which module loading was unsuccessful
+        :param level: The log level for the resulting LogLine
+        :param verbose_message: Whether to include the full formatted error output in the LogLine message.
+            When displayed on the webconsole, the full formatted error output will be displayed in its own section
+            regardless of this flag's value.
+
+        """
+        message = "Agent %s failed to load the following modules: %s." % (
+            agent,
+            ", ".join(self.failed_modules.keys()),
+        )
+
+        formatted_module_loading_errors = self._format_module_loading_errors()
+
+        if verbose_message:
+            message += f"\n{formatted_module_loading_errors}"
+        return LogLine.log(
+            level=level,
+            msg=message,
+            timestamp=None,
+            errors=formatted_module_loading_errors,
+        )
+
+    def log_resource_action_to_scheduler_log(
+        self, agent: str, rid: ResourceVersionIdStr, *, include_exception_info: bool
+    ) -> None:
+        """
+        Helper method to log module loading failures to the scheduler's resource action log.
+
+        This method does not write anything to the 'resourceaction' table, which is what is ultimately displayed in the
+        'Logs' tab of the 'Resource Details' page in the web console. Therefore, the caller is responsible
+        for making sure that the scheduler's resource action log and the web console logs remain somewhat in sync.
+
+        """
+        log_line = self.create_log_line_for_failed_modules(agent=agent, verbose_message=True)
+        log_line.write_to_logger_for_resource(agent=agent, resource_version_string=rid, exc_info=include_exception_info)

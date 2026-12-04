@@ -23,6 +23,7 @@ import pytest
 import inmanta.compiler as compiler
 from inmanta.ast import Namespace
 from inmanta.ast.variables import AttributeReference, Reference
+from inmanta.config import Config
 from test_parser import parse_code
 
 
@@ -33,7 +34,7 @@ var = 42
 str = \"\"\"var == {{   var }}\"\"\"
         """,
     )
-    (_, scopes) = compiler.do_compile()
+    _, scopes = compiler.do_compile()
     root: Namespace = scopes.get_child("__config__")
     assert root.lookup("str").get_value() == "var == 42"
 
@@ -139,7 +140,7 @@ std::print(test_string_10)
 std::print(test_string_11)
 
 ''',
-        ministd=True,
+        autostd=True,
     )
     compiler.do_compile()
 
@@ -155,12 +156,31 @@ test_string_2 = "single hello\nworld"
 std::print(test_string_1)
 std::print(test_string_2)
 ''',
-        ministd=True,
+        autostd=True,
     )
     expected = r"""trippel hello
 world
 single hello
 world
+"""
+    compiler.do_compile()
+    out, err = capsys.readouterr()
+    assert expected == out
+
+
+def test_escaping_rules_fstrings(snippetcompiler, capsys):
+    """
+    Check that new line characters are correctly interpreted in f-strings
+    """
+    snippetcompiler.setup_for_snippet(
+        r"""
+a = 1
+std::print(f"test\ntest{a}")
+""",
+        autostd=True,
+    )
+    expected = r"""test
+test1
 """
     compiler.do_compile()
     out, err = capsys.readouterr()
@@ -174,7 +194,7 @@ arg = 12.23455
 z=f"{arg:.4f}"
 std::print(z)
         """,
-        ministd=True,
+        autostd=True,
     )
     expected = "12.2346\n"
 
@@ -203,7 +223,7 @@ width = 10
 z={f_string}
 std::print(z)
         """,
-        ministd=True,
+        autostd=True,
     )
     compiler.do_compile()
     out, err = capsys.readouterr()
@@ -211,10 +231,14 @@ std::print(z)
 
 
 def test_fstring_expected_error(snippetcompiler, capsys):
+    # The snippets rewrite main.cf within milliseconds, so consecutive versions can share an mtime.
+    # The parser cache only checks the mtime, so it could return the AST of the previous snippet.
+    Config.set("compiler", "cache", "false")
+
     snippetcompiler.setup_for_error(
         'std::print(f"{unknown}")',
         "variable unknown not found (reported in '{{unknown}}' ({dir}/main.cf:1:12))",
-        ministd=True,
+        autostd=True,
     )
 
     snippetcompiler.setup_for_error(
@@ -282,7 +306,7 @@ c = C()
 
 std::print(f"{  a .b . c . n_c }")
         """,
-        ministd=True,
+        autostd=True,
     )
 
     compiler.do_compile()
@@ -300,15 +324,13 @@ def test_fstring_numbering_logic():
     """
     Check that variable ranges in f-strings are correctly computed
     """
-    statements = parse_code(
-        """
+    statements = parse_code("""
 #        10        20        30        40        50        60        70        80
 #        |         |         |         |         |         |         |         |
 std::print(f"---{s}{mm} - {sub.attr} - {  padded  } - {  \tpadded.sub.attr   }")
 #                |   |           |           |                          |
 #               [-][--]       [----]     [------]                    [----]    <--- expected ranges
-        """
-    )
+        """)
 
     # Ranges are 1-indexed [start:end[
     ranges = [
@@ -331,13 +353,11 @@ def test_fstring_numbering_logic_multiple_refs():
     """
     Check that variable ranges in f-strings are correctly computed
     """
-    statements = parse_code(
-        """
+    statements = parse_code("""
 std::print(f"---{s}----{s}")
 #                |      |
 #               [-]    [-] <--- expected ranges
-        """
-    )
+        """)
 
     # Ranges are 1-indexed [start:end[
     ranges = [
@@ -359,7 +379,7 @@ arg = 12.34567
 z=f"result: {arg:{width}.{precision}f}"
 std::print(z)
         """,
-        ministd=True,
+        autostd=True,
     )
     expected = "result:      12.35\n"
 
@@ -374,7 +394,7 @@ def test_fstring_double_brackets(snippetcompiler, capsys):
 z=f"not {{replaced}}"
 std::print(z)
         """,
-        ministd=True,
+        autostd=True,
     )
     expected = "not {replaced}\n"
     compiler.do_compile()
@@ -383,11 +403,9 @@ std::print(z)
 
 
 def test_fstring_numbering_logic_complex():
-    statements = parse_code(
-        """
+    statements = parse_code("""
 std::print(f"-{arg:{width}.{precision}}{other}-text-{a:{w}.{p}}-----{w}")
-        """
-    )
+        """)
 
     # Ranges are 1-indexed [start:end[
     ranges = [

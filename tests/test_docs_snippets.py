@@ -16,8 +16,6 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
-import inmanta.types
-
 """
 Tests to verify correctness/compatibility of code snippets in the docs.
 """
@@ -30,15 +28,69 @@ from collections import abc, defaultdict
 import py
 import pytest
 
-from inmanta import data
-from utils import v1_module_from_template, wait_until_deployment_finishes
+import inmanta.types
+from inmanta import compiler, data
+from inmanta.env import LocalPackagePath
+from utils import module_from_template, wait_until_deployment_finishes
 
 DOCS_DIR: str = os.path.join(os.path.dirname(__file__), "..", "docs")
 
 
 @pytest.mark.slowtest
+async def test_docs_snippets_language_unknowns(snippetcompiler, capsys) -> None:
+    """
+    Test the code snippets that explain how unknowns flow through the model.
+    """
+    with open(os.path.join(os.path.dirname(__file__), "../docs/language/unknowns_simple.cf")) as fh:
+        simple_model: str = fh.read()
+
+    with open(os.path.join(os.path.dirname(__file__), "../docs/language/unknowns_multi.cf")) as fh:
+        list_model: str = fh.read()
+
+    # TODO: convert_unknowns typing port
+    model = textwrap.dedent(f"""\
+        {simple_model}
+
+        import tests
+
+        assert = true
+        assert = std::is_unknown(a)
+        assert = [1, 2, "?", 3] == tests::convert_unknowns(b, "?")
+        assert = std::is_unknown(c)
+        assert = d
+        assert = std::is_unknown(e)
+        assert = std::is_unknown(f)
+        assert = std::is_unknown(g)
+        assert = [1, 2, "?"] == [x == "?" ? x : x.n for x in tests::convert_unknowns(h, "?")]
+        assert = [1, 2] == [x.n for x in i]
+        """)
+    snippetcompiler.setup_for_snippet(model, autostd=True)
+    compiler.do_compile()
+
+    out, _ = capsys.readouterr()
+    assert out == textwrap.dedent("""\
+        This message is printed twice! x=1
+        This message is printed twice! x=2
+        """)
+
+    model = textwrap.dedent(f"""\
+        {list_model}
+
+        import tests
+
+        assert = true
+        assert = ["?", 3, "?", 5] == tests::convert_unknowns(a, "?")
+        assert = std::is_unknown(b)
+        assert = ["?", "?"] == tests::convert_unknowns(c, "?")
+        assert = std::is_unknown(d)
+        """)
+    snippetcompiler.setup_for_snippet(model, autostd=True)
+    compiler.do_compile()
+
+
+@pytest.mark.slowtest
 async def test_docs_snippet_partial_compile(
-    tmpdir: py.path.local, snippetcompiler, modules_dir: str, server, client, environment: str
+    tmpdir: py.path.local, snippetcompiler, modules_v2_dir: str, server, client, environment: str
 ) -> None:
     """
     Verify that the partial compile example model is valid and is in fact equivalent to the full model it is compared to.
@@ -48,12 +100,11 @@ async def test_docs_snippet_partial_compile(
     version: int
 
     handler_module_name: str = "host_handlers"
-    v1_module_from_template(
-        os.path.join(modules_dir, "minimalv1module"),
+    module_from_template(
+        os.path.join(modules_v2_dir, "minimalv2module"),
         str(tmpdir.join(handler_module_name)),
         new_name=handler_module_name,
-        new_content_init_py=textwrap.dedent(
-            """
+        new_content_init_py=textwrap.dedent("""
             from inmanta.execute.proxy import DynamicProxy
             from inmanta.export import Exporter
             from inmanta.resources import Resource, resource
@@ -70,30 +121,29 @@ async def test_docs_snippet_partial_compile(
 
                 def get_full_id(exporter: Exporter, obj: DynamicProxy) -> tuple[int, str]:
                     return (Host.get_network_id(exporter, obj), Host.get_host_id(exporter, obj))
-            """.strip(
-                "\n"
-            )
-        ),
+            """.strip("\n")),
     )
 
     def setup_model(base: str) -> None:
         """
         Add handlers for the base model and set up the snippetcompiler.
         """
-        handlers_addition: str = (
-            f"""
+        handlers_addition: str = f"""
             import {handler_module_name} as handler
 
             # add dummy agent attribute for the handler
-            Host.agent [1] -- std::AgentConfig
+            Host.agent [1] -- std::testing::NullResource
             implementation bind_agent for Host:
-                self.agent = std::AgentConfig[agentname="host_agent"]
+                self.agent = std::testing::NullResource[agentname="host_agent", name="shared"]
             end
             implement Host using bind_agent
         """.strip()
-        )
         full_model: str = "\n".join((base, handlers_addition))
-        snippetcompiler.setup_for_snippet(full_model, add_to_module_path=[str(tmpdir)], autostd=True)
+        snippetcompiler.setup_for_snippet(
+            full_model,
+            install_v2_modules=[LocalPackagePath(path=str(tmpdir.join(handler_module_name)))],
+            autostd=True,
+        )
 
     async def get_hosts_by_network(version: int) -> abc.Mapping[int, abc.Set[int]]:
         resources: abc.Sequence[data.Resource] = await data.Resource.get_resources_for_version(env_id, version)
@@ -131,7 +181,7 @@ async def test_docs_snippet_partial_compile(
 
 @pytest.mark.slowtest
 async def test_docs_snippets_unmanaged_resources_basic(
-    tmpdir: py.path.local, snippetcompiler, modules_dir: str, server, client, environment: str, agent, clienthelper
+    tmpdir: py.path.local, snippetcompiler, modules_v2_dir: str, server, client, environment: str, agent, clienthelper
 ) -> None:
     """
     Test the basic_example code snippets used in the documentation to explain the usage of unmanaged_resources.
@@ -151,25 +201,31 @@ async def test_docs_snippets_unmanaged_resources_basic(
         init_py_content = fh.read()
     init_py_content = init_py_content.replace("raise NotImplementedError()", f"return {attributes_discovered_resources}")
 
-    module_name = "my_module"
-    v1_module_from_template(
-        source_dir=os.path.join(modules_dir, "minimalv1module"),
+    # The snippet tests share one venv. A module reinstalled there in editable mode from another directory keeps
+    # serving its first source in this process, so each test uses its own module name.
+    module_name = "unmanaged_basic"
+    init_py_content = init_py_content.replace("my_module::", f"{module_name}::")
+    module_from_template(
+        source_dir=os.path.join(modules_v2_dir, "minimalv2module"),
         dest_dir=str(tmpdir.join(module_name)),
         new_name=module_name,
         new_content_init_cf=cf_file_content,
         new_content_init_py=init_py_content,
     )
 
-    model = textwrap.dedent(
-        """
-        import ip
-        import my_module
+    model = textwrap.dedent("""
+        import unmanaged_basic
 
-        host = ip::Host(ip="127.0.0.1", name="agent1", os=std::linux)
-        my_module::InterfaceDiscovery(host=host)
-        """
+        host = std::Host(ip="127.0.0.1", name="agent1", os=std::linux)
+        unmanaged_basic::InterfaceDiscovery(host=host)
+        """)
+    snippetcompiler.setup_for_snippet(
+        model,
+        # Editable, so that the agent gets the module's code from the server rather than from a package index
+        install_v2_modules=[LocalPackagePath(path=str(tmpdir.join(module_name)), editable=True)],
+        use_pip_config_file=True,
+        autostd=True,
     )
-    snippetcompiler.setup_for_snippet(model, add_to_module_path=[str(tmpdir)], use_pip_config_file=True, autostd=True)
     version, _ = await snippetcompiler.do_export_and_deploy()
 
     await clienthelper.wait_for_released(version)
@@ -178,13 +234,13 @@ async def test_docs_snippets_unmanaged_resources_basic(
     result = await client.discovered_resources_get_batch(tid=environment)
     assert result.code == 200
     assert len(result.result["data"]) == 1
-    assert result.result["data"][0]["discovered_resource_id"] == "my_module::Interface[localhost,interface_name=eth0]"
+    assert result.result["data"][0]["discovered_resource_id"] == f"{module_name}::Interface[localhost,interface_name=eth0]"
     assert result.result["data"][0]["values"] == attributes_discovered_resources[0]
 
 
 @pytest.mark.slowtest
 async def test_docs_snippets_unmanaged_resources_shared_attributes(
-    tmpdir: py.path.local, snippetcompiler, modules_dir: str, server, client, environment: str, agent, clienthelper
+    tmpdir: py.path.local, snippetcompiler, modules_v2_dir: str, server, client, environment: str, agent, clienthelper
 ) -> None:
     """
     Test the shared_attributes_example code snippets used in the documentation to explain the usage of unmanaged_resources.
@@ -210,26 +266,32 @@ async def test_docs_snippets_unmanaged_resources_shared_attributes(
     init_py_content = init_py_content.replace("raise NotImplementedError()", "pass", 6)
     init_py_content = init_py_content.replace("raise NotImplementedError()", f"return {attributes_discovered_resources}")
 
-    module_name = "my_module"
-    v1_module_from_template(
-        source_dir=os.path.join(modules_dir, "minimalv1module"),
+    # The snippet tests share one venv. A module reinstalled there in editable mode from another directory keeps
+    # serving its first source in this process, so each test uses its own module name.
+    module_name = "unmanaged_shared_attributes"
+    init_py_content = init_py_content.replace("my_module::", f"{module_name}::")
+    module_from_template(
+        source_dir=os.path.join(modules_v2_dir, "minimalv2module"),
         dest_dir=str(tmpdir.join(module_name)),
         new_name=module_name,
         new_content_init_cf=cf_file_content,
         new_content_init_py=init_py_content,
     )
 
-    model = textwrap.dedent(
-        """
-        import ip
-        import my_module
+    model = textwrap.dedent("""
+        import unmanaged_shared_attributes
 
-        host = ip::Host(ip="127.0.0.1", name="agent1", os=std::linux)
-        credentials = my_module::Credentials(username="test", password="test")
-        my_module::InterfaceDiscovery(name_filter="eth[1-9]", host=host, credentials=credentials)
-        """
+        host = std::Host(ip="127.0.0.1", name="agent1", os=std::linux)
+        credentials = unmanaged_shared_attributes::Credentials(username="test", password="test")
+        unmanaged_shared_attributes::InterfaceDiscovery(name_filter="eth[1-9]", host=host, credentials=credentials)
+        """)
+    snippetcompiler.setup_for_snippet(
+        model,
+        # Editable, so that the agent gets the module's code from the server rather than from a package index
+        install_v2_modules=[LocalPackagePath(path=str(tmpdir.join(module_name)), editable=True)],
+        use_pip_config_file=True,
+        autostd=True,
     )
-    snippetcompiler.setup_for_snippet(model, add_to_module_path=[str(tmpdir)], use_pip_config_file=True)
     version, _ = await snippetcompiler.do_export_and_deploy()
 
     await clienthelper.wait_for_released(version)
@@ -239,5 +301,5 @@ async def test_docs_snippets_unmanaged_resources_shared_attributes(
     result = await client.discovered_resources_get_batch(tid=environment)
     assert result.code == 200
     assert len(result.result["data"]) == 1
-    assert result.result["data"][0]["discovered_resource_id"] == "my_module::Interface[localhost,interface_name=eth1]"
+    assert result.result["data"][0]["discovered_resource_id"] == f"{module_name}::Interface[localhost,interface_name=eth1]"
     assert result.result["data"][0]["values"] == attributes_discovered_resources[1]

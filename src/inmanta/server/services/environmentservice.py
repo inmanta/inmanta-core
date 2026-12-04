@@ -19,6 +19,7 @@ Contact: code@inmanta.com
 import asyncio
 import base64
 import binascii
+import datetime
 import logging
 import os
 import re
@@ -34,10 +35,21 @@ from typing import Optional, cast
 import asyncpg
 from asyncpg import StringDataRightTruncationError
 
-from inmanta import config, data
-from inmanta.data import AUTOSTART_AGENT_DEPLOY_INTERVAL, AUTOSTART_AGENT_REPAIR_INTERVAL, Setting, model
+from inmanta import config, const, data
+from inmanta.data import AUTOSTART_AGENT_DEPLOY_INTERVAL, AUTOSTART_AGENT_REPAIR_INTERVAL, Setting
+from inmanta.data.sqlalchemy import Token, TokenRepository
+from inmanta.dto import auth as dto_auth
+from inmanta.dto.desiredstate import ModelMetadata
+from inmanta.dto.environment import (
+    Environment,
+    EnvironmentSettingDetails,
+    EnvironmentSettingsReponse,
+    EnvSettingType,
+    ProtectedBy,
+)
 from inmanta.protocol import encode_token, handle, methods, methods_v2
-from inmanta.protocol.common import ReturnValue, attach_warnings
+from inmanta.protocol.auth import auth
+from inmanta.protocol.common import CallContext, ReturnValue, attach_warnings
 from inmanta.protocol.exceptions import BadRequest, Forbidden, NotFound, ServerError
 from inmanta.server import (
     SLICE_AGENT_MANAGER,
@@ -50,8 +62,9 @@ from inmanta.server import (
     SLICE_SERVER,
     SLICE_TRANSPORT,
     agentmanager,
-    protocol,
 )
+from inmanta.server import config as server_config
+from inmanta.server import protocol
 from inmanta.server.server import Server
 from inmanta.server.services import orchestrationservice, resourceservice
 from inmanta.server.services.environmentlistener import (  # These were moved from this module, important to keep them in place
@@ -63,7 +76,7 @@ from inmanta.types import Apireturn, JsonType, Warnings
 LOGGER = logging.getLogger(__name__)
 
 
-def rename_fields(env: model.Environment) -> JsonType:
+def rename_fields(env: Environment) -> JsonType:
     env_dict = env.model_dump()
     env_dict["project"] = env_dict["project_id"]
     del env_dict["project_id"]
@@ -124,7 +137,21 @@ class EnvironmentService(protocol.ServerSlice):
 
     async def start(self) -> None:
         await super().start()
+        await data.Environment.store_missing_setting_defaults()
         await self._enable_schedules_all_envs()
+        # Periodically prune stale token-registry entries (tokens that expired or were revoked longer ago
+        # than the retention window) and the in-process jti cache so neither grows unbounded. Note:
+        # unrevoked, non-expiring (eternal) tokens are valid and are kept by design; revoke them (or
+        # issue tokens with an expiry) to remove them from the registry.
+        self.schedule(self._cleanup_tokens, 3600, initial_delay=0, cancel_on_stop=False)
+
+    async def _cleanup_tokens(self) -> None:
+        retention = datetime.timedelta(seconds=server_config.server_token_retention.get())
+        cutoff = datetime.datetime.now().astimezone() - retention
+        async with data.get_session() as session:
+            await TokenRepository(session).delete_stale(cutoff=cutoff)
+            await session.commit()
+        auth.prune_jti_cache()
 
     async def _enable_schedules_all_envs(self) -> None:
         """
@@ -157,9 +184,7 @@ class EnvironmentService(protocol.ServerSlice):
         warnings = None
         if setting.recompile:
             LOGGER.info("Environment setting %s changed. Recompiling with update = %s", key, setting.update)
-            metadata = model.ModelMetadata(
-                message="Recompile for modified setting", type="setting", extra_data={"setting": key}
-            )
+            metadata = ModelMetadata(message="Recompile for modified setting", type="setting", extra_data={"setting": key})
             warnings = await self.server_slice._async_recompile(env, setting.update, metadata=metadata.model_dump())
 
         if setting.agent_restart:
@@ -189,28 +214,6 @@ class EnvironmentService(protocol.ServerSlice):
     @handle(methods.modify_environment, environment_id="id")
     async def modify_environment(self, environment_id: uuid.UUID, name: str, repository: str, branch: str) -> Apireturn:
         return 200, {"environment": rename_fields(await self.environment_modify(environment_id, name, repository, branch))}
-
-    @handle(methods.get_environment, environment_id="id", api_version=1)
-    async def get_environment(
-        self, environment_id: uuid.UUID, versions: Optional[int] = None, resources: Optional[int] = None
-    ) -> Apireturn:
-        versions = 0 if versions is None else int(versions)
-        resources = 0 if resources is None else int(resources)
-
-        env = await data.Environment.get_by_id(environment_id)
-
-        if env is None:
-            raise NotFound("The environment id does not exist.")
-
-        env_dict = env.to_dict()
-
-        if versions > 0:
-            env_dict["versions"] = await data.ConfigurationModel.get_versions(environment_id, limit=versions)
-
-        if resources > 0:
-            env_dict["resources"] = await data.Resource.get_resources_report(environment=environment_id)
-
-        return 200, {"environment": env_dict}
 
     @handle(methods.list_environments)
     async def list_environments(self) -> Apireturn:
@@ -252,6 +255,10 @@ class EnvironmentService(protocol.ServerSlice):
 
                 await refreshed_env.update_fields(halted=True, connection=con)
                 await self.agent_manager.halt_agents(refreshed_env, connection=con)
+        # Send RPC notifications to the agent after the transaction is committed.
+        # This must be outside the transaction to avoid deadlocks: the agent's RPC handler
+        # queries the DB which would block on locks held by an uncommitted transaction.
+        await self.agent_manager.halt_agents_notify(refreshed_env)
         await self.autostarted_agent_manager.stop_agents(refreshed_env, delete_venv=delete_agent_venv)
 
     @handle(methods_v2.resume_environment, env="tid")
@@ -285,19 +292,30 @@ class EnvironmentService(protocol.ServerSlice):
         return 200
 
     @handle(methods.create_token, env="tid")
-    async def create_token(self, env: data.Environment, client_types: list[str], idempotent: bool) -> Apireturn:
+    async def create_token(
+        self, env: data.Environment, client_types: list[str], idempotent: bool, context: CallContext
+    ) -> Apireturn:
         """
         Create a new auth token for this environment
         """
-        return 200, {"token": await self.environment_create_token(env, client_types, idempotent)}
+        return 200, {"token": await self.environment_create_token(env, client_types, idempotent, expire=None, context=context)}
 
     @handle(methods.list_settings, env="tid")
     async def list_settings(self, env: data.Environment) -> Apireturn:
-        settings = {k: env.settings[k] for k in sorted(env.settings.keys()) if k in data.Environment._settings.keys()}
-        return 200, {"settings": settings, "metadata": dict(sorted(data.Environment._settings.items()))}
+        setting_details: dict[str, EnvironmentSettingDetails] = {
+            k: env.settings.get(k) for k in sorted(env.settings.settings.keys()) if k in data.Environment._settings.keys()
+        }
+        settings = {setting_name: details.value for setting_name, details in setting_details.items()}
+        setting_definitions = dict(sorted(data.Environment.get_setting_definitions_for_api(setting_details).items()))
+        return 200, {"settings": settings, "metadata": setting_definitions}
 
     @handle(methods.set_setting, env="tid", key="id")
-    async def set_setting(self, env: data.Environment, key: str, value: model.EnvSettingType) -> Apireturn:
+    async def set_setting(self, env: data.Environment, key: str, value: EnvSettingType) -> Apireturn:
+        if env.settings.is_protected(key):
+            raise Forbidden(
+                f"Cannot update environment setting {key} because it's protected"
+                f" (reason={env.settings.get_protected_by_description(key)})."
+            )
         try:
             original_env = env.to_dto()
             await env.set(key, value)
@@ -312,10 +330,15 @@ class EnvironmentService(protocol.ServerSlice):
     @handle(methods.get_setting, env="tid", key="id")
     async def get_setting(self, env: data.Environment, key: str) -> Apireturn:
         setting = await self.environment_setting_get(env, key)
-        return 200, {"value": setting.settings[key], "metadata": data.Environment._settings}
+        return 200, {"value": setting.settings[key], "metadata": setting.definition}
 
     @handle(methods.delete_setting, env="tid", key="id")
     async def delete_setting(self, env: data.Environment, key: str) -> Apireturn:
+        if env.settings.is_protected(key):
+            raise Forbidden(
+                f"Cannot delete environment setting {key} because it's protected"
+                f" (reason={env.settings.get_protected_by_description(key)})."
+            )
         try:
             original_env = env.to_dto()
             await env.unset(key)
@@ -336,7 +359,7 @@ class EnvironmentService(protocol.ServerSlice):
         environment_id: Optional[uuid.UUID],
         description: str = "",
         icon: str = "",
-    ) -> model.Environment:
+    ) -> Environment:
         # check if an environment with this name is already defined in this project
         envs = await data.Environment.get_list(project=project_id, name=name)
         if len(envs) > 0:
@@ -347,10 +370,9 @@ class EnvironmentService(protocol.ServerSlice):
 
         if (repository is None and branch is not None) or (repository is not None and branch is None):
             raise BadRequest("Repository and branch should be set together.")
-        if repository is None:
-            repository = ""
-        if branch is None:
-            branch = ""
+
+        repository = repository.strip() if repository else ""
+        branch = branch.strip() if branch else ""
 
         # fetch the project first
         project = await data.Project.get_by_id(project_id)
@@ -372,6 +394,7 @@ class EnvironmentService(protocol.ServerSlice):
             repo_branch=branch,
             description=description,
             icon=icon,
+            settings=data.EnvironmentSettingsContainer(settings=data.Environment.get_default_settings()),
         )
         try:
             await env.insert()
@@ -405,7 +428,7 @@ class EnvironmentService(protocol.ServerSlice):
         project_id: Optional[uuid.UUID] = None,
         description: Optional[str] = None,
         icon: Optional[str] = None,
-    ) -> model.Environment:
+    ) -> Environment:
         env = await data.Environment.get_by_id(environment_id)
         if env is None:
             raise NotFound("The environment id does not exist.")
@@ -420,10 +443,10 @@ class EnvironmentService(protocol.ServerSlice):
 
         fields: dict[str, str | int | uuid.UUID] = {"name": name}
         if repository is not None:
-            fields["repo_url"] = repository
+            fields["repo_url"] = repository.strip()
 
         if branch is not None:
-            fields["repo_branch"] = branch
+            fields["repo_branch"] = branch.strip()
 
         # Update the project field if requested and the project exists
         if project_id is not None:
@@ -447,7 +470,7 @@ class EnvironmentService(protocol.ServerSlice):
         return env.to_dto()
 
     @handle(methods_v2.environment_get, environment_id="id", api_version=2)
-    async def environment_get(self, environment_id: uuid.UUID, details: bool = False) -> model.Environment:
+    async def environment_get(self, environment_id: uuid.UUID, details: bool = False) -> Environment:
         env = await data.Environment.get_by_id(environment_id, details=details)
 
         if env is None:
@@ -456,7 +479,7 @@ class EnvironmentService(protocol.ServerSlice):
         return env.to_dto()
 
     @handle(methods_v2.environment_list)
-    async def environment_list(self, details: bool = False) -> list[model.Environment]:
+    async def environment_list(self, details: bool = False) -> list[Environment]:
         # data access framework does not support multi-column order by, but multi-environment projects are rare
         # (and discouraged)
         # => sort by primary column in SQL, then do full sort in Python, cheap because mostly sorted already by this point
@@ -531,23 +554,109 @@ class EnvironmentService(protocol.ServerSlice):
                     await self._resume(env, connection=connection)
 
     @handle(methods_v2.environment_create_token, env="tid")
-    async def environment_create_token(self, env: data.Environment, client_types: list[str], idempotent: bool) -> str:
+    async def environment_create_token(
+        self, env: data.Environment, client_types: list[str], idempotent: bool, expire: int | None, context: CallContext
+    ) -> str:
         """
         Create a new auth token for this environment
         """
         if not config.Config.getboolean("server", "auth", False):
             raise BadRequest("Authentication is disabled, generating a token is not allowed")
-        return encode_token(client_types, str(env.id), idempotent)
+        if expire is not None and expire <= 0:
+            raise BadRequest("expire must be a positive number of seconds")
+        if expire is not None and idempotent:
+            raise BadRequest("An idempotent token cannot have an expiry: such tokens carry no time-based claims")
+        # Attribute the token to the user that created it so that actions performed with it are not
+        # anonymous in the access log. When the token is minted using another attributed token rather
+        # than an interactive session, carry over its creator so attribution survives token chains.
+        # This is a claim only; it is deliberately not stored in sub because the policy engine
+        # authorizes on sub.
+        created_by = context.auth_username
+        if not created_by and context.auth_token is not None:
+            inherited_creator = context.auth_token.get(const.INMANTA_CREATED_BY_URN)
+            if isinstance(inherited_creator, str):
+                created_by = inherited_creator
+        custom_claims: dict[str, str] = {}
+        if created_by:
+            custom_claims[const.INMANTA_CREATED_BY_URN] = created_by
+
+        if idempotent:
+            # Idempotent tokens are reproducible and stateless: they carry no jti, are not tracked in
+            # the registry, and cannot be individually revoked (legacy behavior, kept unchanged so
+            # existing automation that relies on a stable token keeps working).
+            return encode_token(client_types, str(env.id), idempotent, custom_claims=custom_claims or None)
+
+        # A non-idempotent token is unique; give it a jti and register it so it can be listed and
+        # individually revoked without rotating the signing key.
+        jti = uuid.uuid4()
+        custom_claims["jti"] = str(jti)
+        # Resolve the effective lifetime once and feed it to both the token and the registry, so the JWT
+        # exp claim and the recorded expires_at cannot drift: an explicit expire wins, otherwise the
+        # signing config's expire governs, and if neither applies the token never expires. The expires_at
+        # field is informational (for listing and cleanup); token expiry itself is enforced by the exp
+        # claim, not by the registry.
+        sign_cfg = auth.AuthJWTConfig.get_sign_config()
+        effective_expire: int | None
+        match expire, sign_cfg:
+            case int() as explicit_expire, _:
+                effective_expire = explicit_expire
+            case None, cfg if cfg is not None and cfg.expire > 0:
+                effective_expire = cfg.expire
+            case _:
+                effective_expire = None
+        token = encode_token(client_types, str(env.id), idempotent, expire=effective_expire, custom_claims=custom_claims)
+        now = datetime.datetime.now(tz=datetime.timezone.utc)
+        expires_at = now + datetime.timedelta(seconds=effective_expire) if effective_expire is not None else None
+        async with data.get_session() as session:
+            await TokenRepository(session).add(
+                Token(
+                    jti=jti,
+                    created_by=created_by,
+                    client_types=[const.ClientType(ct) for ct in client_types],
+                    environment=env.id,
+                    issued_at=now,
+                    expires_at=expires_at,
+                )
+            )
+            await session.commit()
+        return token
+
+    @handle(methods_v2.environment_token_list, env="tid")
+    async def environment_token_list(self, env: data.Environment) -> list[dto_auth.Token]:
+        """
+        List the registered (revocable) tokens for this environment.
+        """
+        async with data.get_session() as session:
+            tokens = await TokenRepository(session).list_for_environment(env.id)
+            return [token.to_dto() for token in tokens]
+
+    @handle(methods_v2.environment_token_revoke, env="tid")
+    async def environment_token_revoke(self, env: data.Environment, jti: uuid.UUID) -> None:
+        """
+        Revoke a registered token by its jti. The token is rejected on subsequent requests.
+        """
+        async with data.get_session() as session:
+            if not await TokenRepository(session).revoke(jti, env.id):
+                raise NotFound(f"No token with jti {jti} exists in environment {env.id}.")
+            await session.commit()
+        auth.invalidate_jti(jti)
 
     @handle(methods_v2.environment_settings_list, env="tid")
-    async def environment_settings_list(self, env: data.Environment) -> model.EnvironmentSettingsReponse:
-        return model.EnvironmentSettingsReponse(
-            settings=dict(sorted(env.settings.items())),
-            definition={k: v.to_dto() for k, v in sorted(data.Environment._settings.items())},
-        )
+    async def environment_settings_list(self, env: data.Environment) -> EnvironmentSettingsReponse:
+        setting_details: dict[str, EnvironmentSettingDetails] = {
+            k: env.settings.get(k) for k in sorted(env.settings.settings.keys()) if k in data.Environment._settings.keys()
+        }
+        settings = {setting_name: details.value for setting_name, details in setting_details.items()}
+        setting_definitions = dict(sorted(data.Environment.get_setting_definitions_for_api(setting_details).items()))
+        return EnvironmentSettingsReponse(settings=settings, definition=setting_definitions)
 
     @handle(methods_v2.environment_settings_set, env="tid", key="id")
-    async def environment_settings_set(self, env: data.Environment, key: str, value: model.EnvSettingType) -> ReturnValue[None]:
+    async def environment_settings_set(self, env: data.Environment, key: str, value: EnvSettingType) -> ReturnValue[None]:
+        if env.settings.is_protected(key):
+            raise Forbidden(
+                f"Cannot update environment setting {key} because it's protected"
+                f" (reason={env.settings.get_protected_by_description(key)})."
+            )
         try:
             original_env = env.to_dto()
             await env.set(key, value)
@@ -563,17 +672,24 @@ class EnvironmentService(protocol.ServerSlice):
             raise ServerError("Invalid value")
 
     @handle(methods_v2.environment_setting_get, env="tid", key="id")
-    async def environment_setting_get(self, env: data.Environment, key: str) -> model.EnvironmentSettingsReponse:
+    async def environment_setting_get(self, env: data.Environment, key: str) -> EnvironmentSettingsReponse:
         try:
             value = await env.get(key)
-            return model.EnvironmentSettingsReponse(
-                settings={key: value}, definition={k: v.to_dto() for k, v in data.Environment._settings.items()}
+            setting_definitions = data.Environment.get_setting_definitions_for_api(env.settings.get_all())
+            return EnvironmentSettingsReponse(
+                settings={key: value},
+                definition=setting_definitions,
             )
         except KeyError:
             raise NotFound()
 
     @handle(methods_v2.environment_setting_delete, env="tid", key="id")
     async def environment_setting_delete(self, env: data.Environment, key: str) -> ReturnValue[None]:
+        if env.settings.is_protected(key):
+            raise Forbidden(
+                f"Cannot delete environment setting {key} because it's protected"
+                f" (reason={env.settings.get_protected_by_description(key)})."
+            )
         try:
             original_env = env.to_dto()
             await env.unset(key)
@@ -585,6 +701,12 @@ class EnvironmentService(protocol.ServerSlice):
             return result
         except KeyError:
             raise NotFound()
+
+    @handle(methods_v2.protected_environment_settings_set_batch, env="tid")
+    async def protected_environment_settings_set_batch(
+        self, env: data.Environment, settings: dict[str, EnvSettingType], protected_by: ProtectedBy
+    ) -> None:
+        await env.set_protected_environment_settings(protected_settings=settings, protected_by=protected_by)
 
     def register_listener_for_multiple_actions(
         self, current_listener: EnvironmentListener, actions: Set[EnvironmentAction]
@@ -640,8 +762,8 @@ class EnvironmentService(protocol.ServerSlice):
     async def notify_listeners(
         self,
         action: EnvironmentAction,
-        updated_env: model.Environment,
-        original_env: Optional[model.Environment] = None,
+        updated_env: Environment,
+        original_env: Optional[Environment] = None,
     ) -> None:
         for current_listener in self.listeners[action]:
             try:

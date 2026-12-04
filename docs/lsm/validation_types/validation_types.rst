@@ -66,8 +66,8 @@ Syntax
 
 .. code-block:: inmanta
 
-    typedef <attr> as <type> matching self <cmp> <value> [(or | and) <comparison_2> ...]
-    typedef <attr> as <type> matching <value> <cmp> self [(or | and) <comparison_2> ...]
+    typedef <attr> as <type> matching self <cmp> <value> [and <comparison_2> ...]
+    typedef <attr> as <type> matching <value> <cmp> self [and <comparison_2> ...]
 
 Where:
 
@@ -86,7 +86,7 @@ Example
 std::validate_type()
 ~~~~~~~~~~~~~~~~~~~~
 
-The `std::validate_type() <../../reference/modules/std.html#std.validate_type>`_
+The `std::validate_type() <../../reference/modules/std/autodoc.html#std.validate_type>`_
 function allows for finer grained type definition.
 
 These three forms are supported:

@@ -19,9 +19,12 @@ Contact: code@inmanta.com
 import dataclasses
 import importlib
 import inspect
+import logging
 import typing
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union  # noqa: F401
 
+import inmanta.ast.attribute
 from inmanta import plugins
 from inmanta.ast import (
     CompilerException,
@@ -38,25 +41,24 @@ from inmanta.ast import (
     TypingException,
     WithComment,
 )
-from inmanta.ast.blocks import BasicBlock
 from inmanta.ast.statements.generator import SubConstructor
 from inmanta.ast.type import Any as inm_Any
 from inmanta.ast.type import Float, NamedType, NullableType, Type
 from inmanta.execute.runtime import Instance, QueueScheduler, Resolver, ResultVariable, dataflow
-from inmanta.execute.util import AnyType, NoneValue
+from inmanta.execute.util import AnyType, NoneValue, Unknown
+from inmanta.references import AttributeReference, PrimitiveTypes, Reference
 from inmanta.types import DataclassProtocol
-
-# pylint: disable-msg=R0902,R0904
-
 
 if TYPE_CHECKING:
     from inmanta.ast import Namespaced
     from inmanta.ast.attribute import Attribute, RelationAttribute  # noqa: F401
+    from inmanta.ast.blocks import BasicBlock
     from inmanta.ast.statements import ExpressionStatement, Statement  # noqa: F401
     from inmanta.ast.statements.define import DefineAttribute, DefineImport, DefineIndex  # noqa: F401
     from inmanta.execute.runtime import ExecutionContext  # noqa: F401
 
-import inmanta.ast.attribute
+
+LOGGER = logging.getLogger(__name__)
 
 
 class Entity(NamedType, WithComment):
@@ -65,6 +67,8 @@ class Entity(NamedType, WithComment):
 
     Each entity can contain attributes that are either data types or
     relations and each entity can inherit from parent entities.
+
+    Most methods may only be called after the entity definition evaluation stage (DefineEntity.evaluate()).
 
     :param name: The name of this entity. This name can not be changed
         after this object has been created
@@ -99,10 +103,19 @@ class Entity(NamedType, WithComment):
 
         self.normalized = False
 
+        # Lazy caches to avoid repeated parent-chain walks. Built on first access.
+        self._all_attributes_cache: Optional[Mapping[str, "Attribute"]] = None
+        self._default_values_cache: Optional[Mapping[str, "ExpressionStatement"]] = None
+        self._all_parent_entities_cache: Optional[Mapping["Entity", None]] = None
+
         self._paired_dataclass: type[DataclassProtocol] | None = None
+        self._paired_dataclass_field_types: dict[str, Type] = {}
         # Entities can be paired up to python dataclasses
         # If such a sibling exists, the type is kept here
         # Every instance of such entity can cary the associated python object in a slot called `DATACLASS_SELF_FIELD`
+
+    def is_entity(self) -> bool:
+        return True
 
     def normalize(self) -> None:
         self.normalized = True
@@ -137,6 +150,9 @@ class Entity(NamedType, WithComment):
         self.subc = [SubConstructor(self, i) for i in self.get_implements()]
         for sub in self.subc:
             sub.normalize()
+
+        if self._paired_dataclass:
+            self.pair_dataclass()
 
     def get_sub_constructor(self) -> list[SubConstructor]:
         return self.subc
@@ -222,11 +238,38 @@ class Entity(NamedType, WithComment):
 
         return parents
 
+    def _get_all_parent_entities_sorted(self) -> Mapping["Entity", None]:
+        """
+        Helper method to return the parent entities of this entity as the keys
+        of a dictionary. This method uses a dictionary to remove duplicates and
+        to keep track of order, since iterating over a dictionary respects
+        insertion order. Iterating over the returned dictionary sorts
+        the parent entities in parent-to-child and right-to-left order, so that
+        left overrides right and subclass overrides parent.
+
+        The returned mapping is cached and must not be modified by the caller.
+        """
+        if self._all_parent_entities_cache is None:
+            result: dict["Entity", None] = {}
+            for entity in reversed(self.parent_entities):
+                result.update(entity._get_all_parent_entities_sorted())
+                result[entity] = None
+            self._all_parent_entities_cache = result
+        return self._all_parent_entities_cache
+
     def get_all_parent_entities(self) -> "Set[Entity]":
-        parents = [x for x in self.parent_entities]
-        for entity in self.parent_entities:
-            parents.extend(entity.get_all_parent_entities())
-        return set(parents)
+        return set(self._get_all_parent_entities_sorted())
+
+    def get_all_parent_entities_sorted(self) -> "List[Entity]":
+        """
+        Return all the parent entities of this entity in parent-to-child
+        and right-to-left order. Each parent appears exactly once in the
+        returned list, even when it is reachable via multiple paths in the
+        inheritance hierarchy. Such a parent is positioned at its first
+        occurrence in the walk over the hierarchy. As such, every entity
+        in the returned list is preceded by all of its own parent entities.
+        """
+        return list(self._get_all_parent_entities_sorted())
 
     def get_all_child_entities(self) -> "Set[Entity]":
         children = [x for x in self.child_entities]
@@ -234,16 +277,27 @@ class Entity(NamedType, WithComment):
             children.extend(entity.get_all_child_entities())
         return set(children)
 
-    def get_all_attribute_names(self) -> "List[str]":
+    def get_all_attributes(self) -> Mapping[str, "Attribute"]:
         """
-        Return a list of all attribute names, including parents
+        Return a cached mapping of attribute name to Attribute for this entity and all parents.
+        In case an attribute is defined more than once in the inheritance hierarchy, the hierarchy
+        is traversed depth-first and from left to right and the first definition found for that
+        attribute is used. The cache is built lazily on first access.
         """
-        names = list(self._attributes.keys())
+        if self._all_attributes_cache is None:
+            cache: dict[str, "Attribute"] = {}
+            for parent in self.get_all_parent_entities_sorted():
+                cache.update(parent.get_attributes())
+            cache.update(self._attributes)
+            self._all_attributes_cache = cache
+        return self._all_attributes_cache
 
-        for parent in self.parent_entities:
-            names.extend(parent.get_all_attribute_names())
-
-        return names
+    def get_all_attribute_names(self) -> list[str]:
+        """
+        Return a list of all attribute names, including parents.
+        Delegates to get_all_attributes() to ensure consistent de-duplicated results.
+        """
+        return list(self.get_all_attributes().keys())
 
     def add_attribute(self, attribute: "Attribute") -> None:
         """
@@ -262,14 +316,11 @@ class Entity(NamedType, WithComment):
         """
         Get the attribute with the given name
         """
-        if name in self._attributes:
-            return self._attributes[name]
-        else:
-            for parent in self.parent_entities:
-                attr = parent.get_attribute(name)
-                if attr is not None:
-                    return attr
-        return None
+        cache = self._all_attributes_cache
+        if cache is None:
+            # also populates self._all_attributes_cache
+            cache = self.get_all_attributes()
+        return cache.get(name)
 
     def has_attribute(self, attribute: str) -> bool:
         """
@@ -320,14 +371,19 @@ class Entity(NamedType, WithComment):
         self.add_instance(out)
         return out
 
-    def is_subclass(self, subclass_candidate: "Entity", *, strict: bool = True) -> bool:
+    def is_subclass(self, superclass_candidate: "Entity", *, strict: bool = True) -> bool:
         """
-        Check if the given subclass_candidate entity is a subclass of this class.
+        Check if self is a subclass of the given superclass_candidate.
         Does not consider entities a subclass of themselves in strict mode (the default).
 
         :param strict: Only return True for entities that are a strict subtype, i.e. not of the same type.
         """
-        return (not strict and subclass_candidate == self) or subclass_candidate.is_parent(self)
+        return (not strict and superclass_candidate == self) or self.is_parent(superclass_candidate)
+
+    def issubtype(self, other: "Type") -> bool:
+        if isinstance(other, Entity):
+            return self.is_subclass(other, strict=False)
+        return other.issupertype(self)
 
     def validate(self, value: object) -> bool:
         """
@@ -340,8 +396,17 @@ class Entity(NamedType, WithComment):
             raise RuntimeException(None, f"Invalid type for value '{value}', should be type {self}")
 
         value_definition = value.type
-        if not (value_definition is self or self.is_subclass(value_definition)):
+        if not (value_definition is self or value_definition.is_subclass(self)):
             raise RuntimeException(None, f"Invalid class type for {value}, should be {self}")
+
+        # Note on references:
+        #
+        # References to dataclasses are a special case in the sense that they are represented as plain instances in the DSL.
+        # Their attributes get additional runtime validation on the boundary (see to_python()), so we can simply let them
+        # pass validation here.
+        #
+        # Even non-reference instances may contain reference attributes so they get additional runtime validation
+        # on plugin attribute access (see DynamicProxy.__getattr__). So these can be accepted here as well.
 
         return True
 
@@ -400,7 +465,17 @@ class Entity(NamedType, WithComment):
         Update indexes based on the instance and the attribute that has
         been set
         """
-        attributes = {k: repr(v.get_value()) for (k, v) in instance.slots.items() if v.is_ready()}
+
+        def index_value_gate(key: str, value: object) -> str:
+            if isinstance(value, Reference):
+                raise TypingException(
+                    None,
+                    f"Invalid value `{value}` in index for attribute {key} on instance {instance}: "
+                    f"references can not be used in indexes.",
+                )
+            return repr(value)
+
+        attributes = {k: v for k, v in instance.slots.items() if v.is_ready()}
 
         # check if an index entry can be added
         for index_attributes in self.get_indices():
@@ -410,7 +485,7 @@ class Entity(NamedType, WithComment):
                 if attribute not in attributes:
                     index_ok = False
                 else:
-                    key.append(f"{attribute}={attributes[attribute]}")
+                    key.append(f"{attribute}={index_value_gate(attribute, attributes[attribute].get_value())}")
 
             if index_ok:
                 keys = ", ".join(key)
@@ -448,10 +523,15 @@ class Entity(NamedType, WithComment):
                 stmt, self.get_full_name(), "No index defined on %s for this lookup: " % self.get_full_name() + str(params)
             )
 
-        def coerce(t: Type, v: object) -> object:
+        def coerce(key: str, t: Type, v: object) -> object:
             """
             Coerce float-typed values to float (e.g. 1 -> 1.0)
             """
+            if isinstance(v, Reference):
+                raise TypingException(
+                    None, f"Invalid value `{v}` in index for attribute {key}: " f"references can not be used in indexes."
+                )
+
             match t:
                 case Float():
                     return t.cast(v)
@@ -465,7 +545,7 @@ class Entity(NamedType, WithComment):
                 "%s=%s"
                 % (
                     k,
-                    repr(coerce(self.get_attribute(k).type, v)),
+                    repr(coerce(k, self.get_attribute(k).type, v)),
                 )
                 for k, v in sorted(params, key=lambda x: x[0])
             ]
@@ -484,22 +564,21 @@ class Entity(NamedType, WithComment):
                 self.index_queue[key] = [(target, stmt)]
         return None
 
-    def get_default_values(self) -> "Dict[str,ExpressionStatement]":
+    def get_default_values(self) -> Mapping[str, "ExpressionStatement"]:
         """
-        Return the dictionary with default values
+        Return the dictionary with default values. In case a default value is defined more than
+        once in the inheritance hierarchy, the hierarchy is traversed depth-first and from left to
+        right and the first definition found for that attribute is used. Uses a lazy cache to
+        avoid repeated parent-chain walks.
         """
-        values = []  # type: List[Tuple[str,Optional[ExpressionStatement]]]
-
-        # left most parent takes precedence
-        for parent in reversed(self.parent_entities):
-            values.extend(parent.get_default_values().items())
-
-        # self takes precedence
-        values.extend(self._get_own_defaults().items())
-        # make dict, remove doubles
-        dvalues = dict(values)
-        # remove erased defaults
-        return {k: v for k, v in dvalues.items() if v is not None}
+        if self._default_values_cache is None:
+            values: dict[str, Optional["ExpressionStatement"]] = {}
+            for parent in self.get_all_parent_entities_sorted():
+                values.update(parent._get_own_defaults())
+            values.update(self._get_own_defaults())
+            # A None value indicates that the default value was explicitly removed.
+            self._default_values_cache = {k: v for k, v in values.items() if v is not None}
+        return self._default_values_cache
 
     def get_default(self, name: str) -> "ExpressionStatement":
         """
@@ -589,8 +668,7 @@ class Entity(NamedType, WithComment):
         dc_types = typing.get_type_hints(dataclass)
         failures = []
 
-        for rel_or_attr_name in self.get_all_attribute_names():
-            rel_or_attr = self.get_attribute(rel_or_attr_name)
+        for rel_or_attr_name, rel_or_attr in self.get_all_attributes().items():
             match rel_or_attr:
                 case inmanta.ast.attribute.RelationAttribute() as rel:
                     # No relations except for requires and provides
@@ -606,7 +684,7 @@ class Entity(NamedType, WithComment):
                             "All attributes of a dataclasses must be identical in both the python and inmanta domain.",
                         )
                         continue
-                    inm_type = attr.get_type()
+                    inm_type = attr.type_internal
 
                     # all own fields are primitive
                     if not inm_type.is_attribute_type():
@@ -620,6 +698,7 @@ class Entity(NamedType, WithComment):
                     # Type correspondence
                     try:
                         dsl_type = plugins.to_dsl_type(dc_types[rel_or_attr_name], self.location, self.namespace)
+                        self._paired_dataclass_field_types[rel_or_attr_name] = dsl_type
                         if not inm_type.corresponds_to(dsl_type):
                             failures.append(
                                 f"The attribute {rel_or_attr_name} does not have the same type as "
@@ -691,27 +770,67 @@ class Entity(NamedType, WithComment):
     def has_custom_to_python(self) -> bool:
         return self._paired_dataclass is not None
 
-    def to_python(self, instance: object) -> "object":
+    def to_python(self, instance: object, *, path: str) -> object:
         if self._paired_dataclass is None:
             assert False, f"This class {self.get_full_name()} has no associated python type, this conversion is not supported"
 
         assert isinstance(instance, Instance)
 
-        dataclass_self = instance.dataclass_self
-        if dataclass_self is not None:
-            return dataclass_self
-        else:
+        if instance.type is not self:
+            # allow inheritance: delegate to child type
+            return instance.type.to_python(instance, path=path)
+
+        def domain_conversion(value: object, *, field_name: str) -> object:
+            if isinstance(value, Unknown):
+                # For now, we simply reject unknowns. Eventually, we want to support `| Unknown` declaration, similar to what
+                # we allow for references. When we do, it will have to be integrated into `Type.validate()` rather than here
+                # during conversion. One of the blockers is consistency with unknowns in plugin arguments, and how to gradually
+                # migrate from the old `allow_unknowns: bool` to the new, more fine-grained unknown declaration.
+                raise TypingException(
+                    None,
+                    (
+                        f"Encountered unknown in field {field_name!r}."
+                        " Unknowns are not currently supported in dataclass instances in the Python domain."
+                    ),
+                )
+            if isinstance(value, NoneValue):
+                return None
+            if isinstance(value, list):
+                return [domain_conversion(v, field_name=field_name) for v in value]
+            if isinstance(value, dict):
+                return {k: domain_conversion(v, field_name=field_name) for k, v in value.items()}
+            return value
+
+        def create() -> object:
+            # Convert values
+            # All values are primitive, so this is trivial
+            kwargs = {k: v.get_value() for k, v in instance.slots.items() if k not in ["self", "requires", "provides"]}
+            for k, v in kwargs.items():
+                assert k in self._paired_dataclass_field_types
+                # dynamic validation, mostly in case of references, because they are allowed in the model while they have to be
+                # declared (potentially nested) in the Python domain.
+                self._paired_dataclass_field_types[k].validate(v)
+            assert self._paired_dataclass is not None
+            return self._paired_dataclass(**{k: domain_conversion(v, field_name=k) for k, v in kwargs.items()})
+
+        if instance.dataclass_self is None:
             # Handle unsets
             unset = [v for k, v in instance.slots.items() if k not in ["self", "requires", "provides"] if not v.is_ready()]
             if unset:
                 raise MultiUnsetException("Unset values when converting instance to dataclass", unset)
 
-            # Convert values
-            # All values are primitive, so this is trivial
-            kwargs = {k: v.get_value() for k, v in instance.slots.items() if k not in ["self", "requires", "provides"]}
-            out = self._paired_dataclass(**kwargs)
-            instance.dataclass_self = out
-            return out
+            instance.dataclass_self = create()
+
+        if isinstance(instance.dataclass_self, Reference):
+            LOGGER.debug(
+                "Coercing dataclass reference `%s` to a dataclass with reference attributes to satisfy plugin type constraints",
+                instance.dataclass_self,
+            )
+            # coerce if the dataclass definition is reference-compatible. Do not overwrite dataclass_self
+            return create()
+        else:
+            # or simply return the linked dataclass instance
+            return instance.dataclass_self
 
     def from_python(self, value: object, resolver: Resolver, queue: QueueScheduler, location: Location) -> Instance:
         """
@@ -722,18 +841,37 @@ class Entity(NamedType, WithComment):
          i.e. instances of the associated dataclass
         """
         assert self._paired_dataclass is not None  # make mypy happy
-        assert isinstance(value, self._paired_dataclass)
 
         def convert_none(x: object | None) -> object:
             return x if x is not None else NoneValue()
 
-        instance = self.get_instance(
-            {k.name: convert_none(getattr(value, k.name)) for k in dataclasses.fields(value)},
-            resolver,
-            queue,
-            location,
-            None,
-        )
+        def convert_to_attr_ref(name: str) -> AttributeReference[PrimitiveTypes]:
+            ar: AttributeReference[PrimitiveTypes] = AttributeReference(
+                reference=value,
+                attribute_name=name,
+            )
+            attribute = self.get_attribute(name)
+            assert attribute is not None  # Mypy
+            ar._model_type = attribute.get_type()
+            return ar
+
+        if isinstance(value, Reference):
+            instance = self.get_instance(
+                {k.name: convert_to_attr_ref(k.name) for k in dataclasses.fields(self._paired_dataclass)},
+                resolver,
+                queue,
+                location,
+                None,
+            )
+        else:
+            instance = self.get_instance(
+                {k.name: convert_none(getattr(value, k.name)) for k in dataclasses.fields(value)},
+                resolver,
+                queue,
+                location,
+                None,
+            )
+
         instance.dataclass_self = value
         # generate an implementation
         for stmt in self.get_sub_constructor():
@@ -749,7 +887,7 @@ class Implementation(NamedType):
     """
 
     def __init__(
-        self, name: str, stmts: BasicBlock, namespace: Namespace, target_type: str, comment: Optional[str] = None
+        self, name: str, stmts: "BasicBlock", namespace: Namespace, target_type: str, comment: Optional[str] = None
     ) -> None:
         Named.__init__(self)
         self.name = name
@@ -795,7 +933,7 @@ class Implementation(NamedType):
     def corresponds_to(self, type: Type) -> bool:
         raise NotImplementedError("Implementations should not be arguments to plugins, this code is not expected to be called")
 
-    def to_python(self, instance: object) -> "object":
+    def to_python(self, instance: object, *, path: str) -> object:
         raise NotImplementedError("Implementations should not be arguments to plugins, this code is not expected to be called")
 
 

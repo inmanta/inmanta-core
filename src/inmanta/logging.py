@@ -22,6 +22,7 @@ import logging.config
 import os
 import re
 import sys
+import uuid
 from argparse import Namespace
 from collections.abc import Mapping, Sequence, Set
 from io import TextIOWrapper
@@ -36,14 +37,16 @@ from yaml import Dumper, Node
 from inmanta import config, const
 from inmanta.config import Option, component_log_configs, logging_config
 from inmanta.const import LOG_CONTEXT_VAR_ENVIRONMENT, NAME_RESOURCE_ACTION_LOGGER
+from inmanta.protocol.auth import policy_engine
 from inmanta.server import config as server_config
 from inmanta.stable_api import stable_api
 
 logfire_enabled = os.getenv("LOGFIRE_TOKEN", None) is not None
-try:
-    from logfire.integrations.logging import LogfireLoggingHandler
-except ModuleNotFoundError:
-    logfire_enabled = False
+if logfire_enabled:
+    try:
+        from logfire.integrations.logging import LogfireLoggingHandler
+    except ModuleNotFoundError:
+        logfire_enabled = False
 
 LOGGER = logging.getLogger(__name__)
 
@@ -159,6 +162,22 @@ class LoggingConfigExtension:
         for directory in self.log_dirs_to_create:
             os.makedirs(directory, exist_ok=True)
 
+    def get_all_log_files(self) -> set[str]:
+        """
+        Returns all the log files this logging configuration will log to.
+        """
+        cls_names_file_based_handlers = {
+            "logging.handlers.WatchedFileHandler",
+            "logging.FileHandler",
+            "logging.handlers.RotatingFileHandler",
+            "logging.handlers.TimedRotatingFileHandler",
+        }
+        return {
+            handler_spec["filename"]
+            for handler_spec in self.handlers.values()
+            if "class" in handler_spec and handler_spec["class"] in cls_names_file_based_handlers and "filename" in handler_spec
+        }
+
 
 class FullLoggingConfig(LoggingConfigExtension):
     """
@@ -264,6 +283,24 @@ class FullLoggingConfig(LoggingConfigExtension):
     def to_string(self) -> str:
         return yaml.dump(self._to_dict_config(), Dumper=LogConfigDumper)
 
+    @classmethod
+    def from_dict(self, dict_config: dict[str, object]) -> "FullLoggingConfig":
+
+        def as_dict(inp: dict[str, object], key: str) -> dict[str, object]:
+            root = inp.get(key, {})
+            if not isinstance(root, dict):
+                raise Exception(f"{key!r} entry should be a dict, got {root!r}")
+            return root
+
+        root = as_dict(dict_config, "root")
+        return FullLoggingConfig(
+            formatters=as_dict(dict_config, "formatters"),
+            handlers=as_dict(dict_config, "handlers"),
+            loggers=as_dict(dict_config, "loggers"),
+            root_handlers=root.get("handlers", []),
+            root_log_level=root.get("level", None),
+        )
+
 
 class Options(Namespace):
     """
@@ -343,6 +380,21 @@ class LoggingConfigBuilder:
         )
         return logging_config_core
 
+    @classmethod
+    def get_log_file_for_scheduler(cls, env: str, log_dir: str, log_file_cli_option: str | None = None) -> str:
+        """
+        Returns the path to the main log file of the scheduler.
+
+        :param env: The environment parameter to use in the name of the log file.
+        :param log_dir: The log directory as configured using the config.log_dir configuration option.
+        :param log_file_cli_option: The value of the --log-file CLI config option or None if the option was not provided.
+        """
+        if log_file_cli_option:
+            return log_file_cli_option
+        else:
+            # use setting as formerly passed by the autostarted agent manager if not set via CLI
+            return os.path.join(log_dir, f"agent-{env}.log")
+
     def get_logging_config_from_options(
         self,
         stream: TextIO,
@@ -364,7 +416,7 @@ class LoggingConfigBuilder:
         handler_root_logger: str
         log_level: int
 
-        log_file_cli_option = options.log_file
+        log_file: Optional[str] = options.log_file
 
         short_names = False
         if component == "compiler":
@@ -375,23 +427,23 @@ class LoggingConfigBuilder:
             if LOG_CONTEXT_VAR_ENVIRONMENT not in context:
                 raise Exception("The scheduler expects an environment as context")
 
-            env = context.get(LOG_CONTEXT_VAR_ENVIRONMENT)
+            env = context[LOG_CONTEXT_VAR_ENVIRONMENT]
 
-            # use setting as formerly passed by the autostarted agent manager if not set via CLI
-            if not log_file_cli_option:
-                log_file_cli_option = os.path.join(config.log_dir.get(), f"agent-{env}.log")
+            log_file = self.get_log_file_for_scheduler(
+                env=env, log_dir=config.log_dir.get(), log_file_cli_option=options.log_file
+            )
 
             # We don't override log-file-level as we can't detect if it is set
 
         # Shared config
-        if log_file_cli_option:
+        if log_file:
             log_level = convert_inmanta_log_level(options.log_file_level)
             handler_root_logger = f"{component}_handler" if component is not None else "root_handler"
             handlers[handler_root_logger] = {
                 "class": "logging.handlers.WatchedFileHandler",
                 "level": python_log_level_to_name(log_level),
                 "formatter": "core_log_formatter",
-                "filename": log_file_cli_option,
+                "filename": log_file,
                 "mode": "a+",
             }
         else:
@@ -428,7 +480,16 @@ class LoggingConfigBuilder:
                     "level": "DEBUG",
                     "propagate": True,
                     "handlers": ["core_tornado_debug_log_handler"],
-                }
+                },
+                # Prevent SQLAlchemy from producing too many/superfluous log messages
+                "sqlalchemy.engine": {
+                    "level": "WARNING",
+                    "propagate": True,
+                },
+                "inmanta.data.NullerPool": {
+                    "level": "WARNING",
+                    "propagate": True,
+                },
             }
         )
 
@@ -546,6 +607,10 @@ class LoggingConfigSource(abc.ABC):
         """
         raise NotImplementedError()
 
+    def to_full_logging_config(self, context: Mapping[str, str]) -> FullLoggingConfig:
+        dict_config = self.read_logging_config(context)
+        return FullLoggingConfig.from_dict(dict_config)
+
     def render_logging_config_template(self, template: str, context: Mapping[str, str]) -> str:
         """
         This method fills in the template variables present in the given logging configuration template.
@@ -570,6 +635,7 @@ class LoggingConfigFromFile(LoggingConfigSource):
     """
 
     def __init__(self, file_name: str) -> None:
+        super().__init__()
         self.file_name = os.path.abspath(file_name)
 
     def read_logging_config(self, context: Mapping[str, str]) -> dict[str, object]:
@@ -602,6 +668,7 @@ class LoggingConfigFromEnvVar(LoggingConfigSource):
     """
 
     def __init__(self, env_var_name: str) -> None:
+        super().__init__()
         self.env_var_name = env_var_name
 
     def read_logging_config(self, context: Mapping[str, str]) -> dict[str, object]:
@@ -654,9 +721,9 @@ class InmantaLoggerConfig:
 
         log_config: FullLoggingConfig = LoggingConfigBuilder().get_bootstrap_logging_config(stream)
         self._stream = stream
+        self._loaded_config: FullLoggingConfig
         self._handlers: Sequence[logging.Handler] = self._apply_logging_config(log_config)
 
-        self._loaded_config: FullLoggingConfig | None = None
         if logfire_enabled:
             logging.root.addHandler(LogfireLoggingHandler())
 
@@ -666,6 +733,49 @@ class InmantaLoggerConfig:
         self._context: Mapping[str, str] | None = None
 
         self.logging_config_source: LoggingConfigSource | None = None
+
+    def get_all_log_files(self, env_ids: Sequence[uuid.UUID]) -> set[str]:
+        """
+        Returns a list of all the log files used by the server and scheduler.
+
+        :param env_ids: Include the scheduler logs files for these environments in the result.
+        """
+        if self._component != "server":
+            raise Exception("get_all_log_files() is only supported on the server component")
+        # Server log files
+        result: set[str] = self._loaded_config.get_all_log_files()
+        result.add(policy_engine.PolicyEngine.get_path_policy_engine_log_file())
+
+        def add_agent_out_and_err_files(env_id: uuid.UUID) -> None:
+            log_dir = config.log_dir.get()
+            result.add(f"{log_dir}/agent-{env_id}.out")
+            result.add(f"{log_dir}/agent-{env_id}.err")
+
+        # Scheduler log files
+        try:
+            scheduler_logging_config_source: LoggingConfigSource = self._get_logging_config_source(
+                options=Options(), component="scheduler"
+            )
+        except NoLoggingConfigFound:
+            # No logging config file was defined for the scheduler.
+            # Fall back to the default configuration for the scheduler.
+            for env_id in env_ids:
+                logging_config: FullLoggingConfig = LoggingConfigBuilder().get_logging_config_from_options(
+                    stream=sys.stdout,
+                    options=Options(),
+                    component="scheduler",
+                    context={LOG_CONTEXT_VAR_ENVIRONMENT: str(env_id)},
+                )
+                result |= logging_config.get_all_log_files()
+                add_agent_out_and_err_files(env_id)
+        else:
+            for env_id in env_ids:
+                logging_config = scheduler_logging_config_source.to_full_logging_config(
+                    context={LOG_CONTEXT_VAR_ENVIRONMENT: str(env_id)}
+                )
+                result |= logging_config.get_all_log_files()
+                add_agent_out_and_err_files(env_id)
+        return result
 
     @classmethod
     def get_current_instance(cls) -> "InmantaLoggerConfig":
@@ -848,7 +958,6 @@ class InmantaLoggerConfig:
         if not self._options_applied:
             raise Exception("Extenders can only be added after loading the initial config")
         assert self._context is not None  # make mypy happy
-        assert self._loaded_config is not None  # make mypy happy
 
         if not extenders:
             # No extensions, easy
@@ -883,22 +992,7 @@ class InmantaLoggerConfig:
         except Exception:
             raise Exception(f"Failed to apply the logging config defined in {dict_config}.")
         self._handlers = [handler for handler in logging.root.handlers if handler not in handlers_before]
-
-        def as_dict(inp: dict[str, object], key: str) -> dict[str, object]:
-            root = inp.get(key, {})
-            if not isinstance(root, dict):
-                raise Exception(f"{key} entry should be a dict, got {root}")
-            return root
-
-        root = as_dict(dict_config, "root")
-        # Build config for later merges
-        self._loaded_config = FullLoggingConfig(
-            formatters=as_dict(dict_config, "formatters"),
-            handlers=as_dict(dict_config, "handlers"),
-            loggers=as_dict(dict_config, "loggers"),
-            root_handlers=root.get("handlers", []),
-            root_log_level=root.get("level", None),
-        )
+        self._loaded_config = FullLoggingConfig.from_dict(dict_config)
 
     def _apply_logging_config_from_options(self, options: Options, component: str | None, context: Mapping[str, str]) -> None:
         """
@@ -928,7 +1022,6 @@ class InmantaLoggerConfig:
         """
         Register the default logging config for a certain extension.
         """
-        assert self._loaded_config is not None
         complete_config = self._loaded_config.join(logging_config, allow_overwrite=True)
         self._apply_logging_config(complete_config)
 

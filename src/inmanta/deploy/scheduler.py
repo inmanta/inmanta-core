@@ -29,23 +29,28 @@ from abc import abstractmethod
 from collections.abc import Collection, Mapping, Sequence, Set
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional, Self
+from typing import ClassVar, Optional, Self
 
 import asyncpg
 
-from inmanta import const, data
+from inmanta import const, data, types
 from inmanta.agent import executor
 from inmanta.agent.code_manager import CodeManager
-from inmanta.data import ConfigurationModel, Environment
-from inmanta.data.model import Discrepancy, SchedulerStatusReport
+from inmanta.const import HandlerResourceState
+from inmanta.data import Environment
 from inmanta.deploy import timers, work
 from inmanta.deploy.persistence import ToDbUpdateManager
-from inmanta.deploy.state import AgentStatus, Blocked, Compliance, DeployResult, ModelState, ResourceIntent, ResourceState
+from inmanta.deploy.state import AgentStatus, Blocked, Compliance, HandlerResult, ModelState, ResourceIntent, ResourceState
 from inmanta.deploy.tasks import Deploy, DryRun, RefreshFact, Task
 from inmanta.deploy.work import TaskPriority
+from inmanta.dto.diff import ResourceDiffStatus
+from inmanta.dto.scheduler import Discrepancy, SchedulerStatusReport
 from inmanta.protocol import Client
 from inmanta.resources import Id
-from inmanta.types import ResourceIdStr, ResourceType, ResourceVersionIdStr
+from inmanta.server.extensions import BoolFeature
+from inmanta.server.services import resourceservice
+from inmanta.types import ResourceIdStr, ResourceVersionIdStr
+from inmanta.vendor import pyformance
 
 LOGGER = logging.getLogger(__name__)
 NB_ITERATIONS_PASS_IO_LOOP: int = 100
@@ -64,17 +69,11 @@ class ResourceVersionIntent:
     """
     Resource intent for a single resource at a specific version.
 
-    Includes model version and resource intent, as well as the full set of resource types that live on the resource's agent.
-    This list will never be empty, and will always include the resource's own type.
+    Includes model version and resource intent.
     """
 
     model_version: int
     intent: ResourceIntent
-    # All types that live on this agent. Required to ensure that the executor loads the appropriate code for this version,
-    # even if new versions come in before the executor is constructed.
-    # Should be dropped once this functionality moves to the code manager.
-    # At that point, the state's types_per_agent can be dropped as well.
-    all_types_for_agent: Collection[ResourceType]
 
 
 @dataclass(frozen=True)
@@ -87,7 +86,7 @@ class DeployIntent(ResourceVersionIntent):
     deploy_start: datetime.datetime
 
 
-class ResourceIntentChange(Enum):
+class ResourceIntentChangeType(Enum):
     """
     A state change for a single resource's intent. Represents in which way, if any, a resource changed in a new model version
     versus the currently managed one.
@@ -113,6 +112,28 @@ class ResourceIntentChange(Enum):
     """
 
 
+class _ResourceIntentChange(abc.ABC):
+    change: ClassVar[ResourceIntentChangeType]
+
+
+class New(_ResourceIntentChange):
+    change = ResourceIntentChangeType.NEW
+
+
+class Updated(_ResourceIntentChange):
+    change = ResourceIntentChangeType.UPDATED
+
+
+@dataclass(frozen=True, kw_only=True)
+class Deleted(_ResourceIntentChange):
+    change: ClassVar[ResourceIntentChangeType] = ResourceIntentChangeType.DELETED
+
+    last_seen_version: int
+
+
+type ResourceIntentChange = New | Updated | Deleted
+
+
 class ResourceRecord(typing.TypedDict):
     """
     A dict representing a resource database record with all fields relevant for the scheduler.
@@ -121,7 +142,7 @@ class ResourceRecord(typing.TypedDict):
     """
 
     resource_id: str
-    status: str
+    is_undefined: bool
     attributes: Mapping[str, object]
     attribute_hash: str
 
@@ -130,36 +151,60 @@ class ResourceRecord(typing.TypedDict):
 class ModelVersion:
     """
     A version of the model to be managed by the scheduler.
+
+    If partial is True, contains only those resources that changed since the previous version. Deleted resource sets are
+    modelled as empty sets.
+
+    :param version: The version of the model
+    :param resources: Intent of all resources in this model. Scoped to the resources from `resource_sets` for a partial model.
+    :param resource_sets: All resource sets (in the model, or the diff with the previous version for a partial model), with the
+        resources that belong to them.
+    :param requires: The requires relation of all resources. Resources without requires may be absent.
+    :param undefined: Set of all resources that are undefined.
+    :param partial: Whether this is a full or partial model version. Partial model versions only contain the resource sets that
+        were changed (including new or deleted) since the previous version. For each of those resource sets, they contain all
+        its resources.
     """
 
     version: int
     resources: Mapping[ResourceIdStr, ResourceIntent]
+    resource_sets: Mapping[Optional[str], Set[ResourceIdStr]]
     requires: Mapping[ResourceIdStr, Set[ResourceIdStr]]
     undefined: Set[ResourceIdStr]
+    partial: bool
 
     @classmethod
-    def from_db_records(cls: type[Self], version: int, resources: Collection[ResourceRecord]) -> Self:
-        return cls(
-            version=version,
-            resources={
-                ResourceIdStr(resource["resource_id"]): ResourceIntent(
-                    resource_id=ResourceIdStr(resource["resource_id"]),
+    def from_db_records(
+        cls: type[Self],
+        version: int,
+        resource_sets: Mapping[Optional[str], Sequence[ResourceRecord]],
+        *,
+        partial: bool,
+    ) -> Self:
+        resources: dict[ResourceIdStr, ResourceIntent] = {}
+        sets: dict[Optional[str], set[ResourceIdStr]] = {}
+        requires: dict[ResourceIdStr, Set[ResourceIdStr]] = {}
+        undefined: set[ResourceIdStr] = set()
+        for resource_set, set_resources in resource_sets.items():
+            sets[resource_set] = set()
+            for resource in set_resources:
+                resource_id = ResourceIdStr(resource["resource_id"])
+                sets[resource_set].add(resource_id)
+                resources[resource_id] = ResourceIntent(
+                    resource_id=resource_id,
                     attribute_hash=resource["attribute_hash"],
                     attributes=resource["attributes"],
                 )
-                for resource in resources
-            },
-            requires={
-                ResourceIdStr(resource["resource_id"]): {
-                    Id.parse_id(req).resource_str() for req in resource["attributes"].get("requires", [])
-                }
-                for resource in resources
-            },
-            undefined={
-                ResourceIdStr(resource["resource_id"])
-                for resource in resources
-                if const.ResourceState(resource["status"]) is const.ResourceState.undefined
-            },
+                requires[resource_id] = {Id.parse_id(req).resource_str() for req in resource["attributes"].get("requires", [])}
+                if resource["is_undefined"]:
+                    undefined.add(resource_id)
+        return cls(
+            version=version,
+            resources=resources,
+            resource_sets=sets,
+            requires=requires,
+            undefined=undefined,
+            partial=partial,
         )
 
 
@@ -234,19 +279,37 @@ class TaskRunner:
         self._scheduler = scheduler
         self._task: typing.Optional[asyncio.Task[None]] = None
         self._notify_tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
+        # Lock to prevent race conditions on the running state of this TaskRunner
+        # Any changes to self.status (except for the synchronous STOPPED confirmation) must be under this lock
+        self._notify_lock = asyncio.Lock()
 
-    async def start(self) -> None:
-        self.status = AgentStatus.STARTED
+    async def _start(self) -> None:
+        """
+        Start this task runner. Must always be called under the notify lock.
+        """
         assert (
             self._task is None or self._task.done()
         ), f"Task Runner {self.endpoint} is trying to start twice, this should not happen"
+        self.status = AgentStatus.STARTED
         self._task = asyncio.create_task(self._run())
 
-    async def stop(self) -> None:
-        self.status = AgentStatus.STOPPING
+    async def _stop(self) -> None:
+        """
+        Stops this task runner. Must always be called under the notify lock.
+        """
+        current_task = asyncio.current_task()
         for task in self._notify_tasks.values():
-            if not task.done():
-                task.cancel()
+            # task is already finished, or it is the task that's invoking stop in the first place
+            if task is current_task or task.done():
+                continue
+            task.cancel()
+        self.status = AgentStatus.STOPPING
+        # wake up the runner if it is waiting for work, so it does not run the next task before it sees the new status
+        self._scheduler._work.agent_queues.put_poison_pill(self.endpoint, reason="Agent stopped")
+
+    async def stop(self) -> None:
+        async with self._notify_lock:
+            await self._stop()
 
     async def join(self) -> None:
         assert not self.is_running(), "Joining worker that is not stopped"
@@ -264,20 +327,20 @@ class TaskRunner:
         :param task_id: Is not None if this task was started using the `notify_sync()` method. It's used to clean up the
                         reference to the associated asyncio.Task object in `self._notify_tasks`. This value is None otherwise.
         """
-        should_be_running = await self._scheduler.should_be_running() and await self._scheduler.should_runner_be_running(
-            endpoint=self.endpoint
-        )
+        try:
+            async with self._notify_lock:
+                should_be_running = await self._scheduler.should_runner_be_running(endpoint=self.endpoint)
 
-        match self.status:
-            case AgentStatus.STARTED if not should_be_running:
-                await self.stop()
-            case AgentStatus.STOPPED if should_be_running:
-                await self.start()
-            case AgentStatus.STOPPING if should_be_running:
-                self.status = AgentStatus.STARTED
-
-        if task_id:
-            del self._notify_tasks[task_id]
+                match self.status:
+                    case AgentStatus.STARTED if not should_be_running:
+                        await self._stop()
+                    case AgentStatus.STOPPED if should_be_running:
+                        await self._start()
+                    case AgentStatus.STOPPING if should_be_running:
+                        self.status = AgentStatus.STARTED
+        finally:
+            if task_id:
+                del self._notify_tasks[task_id]
 
     def notify_sync(self) -> None:
         """
@@ -299,9 +362,10 @@ class TaskRunner:
                 LOGGER.exception(
                     "Task %s for agent %s has failed and the exception was not properly handled", work_item.task, self.endpoint
                 )
-
             self._scheduler._work.agent_queues.task_done(self.endpoint, work_item.task)
 
+        # not under lock because this would pass control back to the IO loop, which might invalidate the atomicity of the
+        # preceding self.status check in the while condition.
         self.status = AgentStatus.STOPPED
 
     def is_running(self) -> bool:
@@ -323,6 +387,7 @@ class ResourceScheduler(TaskManager):
         :param environment: the environment we work for
         :param executor_manager: the executor manager that will provide us with executors
         :param client: connection to the server
+        :param _compliance_reporting_feature_enabled: True iff the compliance_reporting feature is enabled on the server.
         """
         # state and work may be reassigned during initialize
         self._state: ModelState = ModelState(version=0)
@@ -343,6 +408,8 @@ class ResourceScheduler(TaskManager):
         # - lock to serialize updates to the scheduler's intent (version, attributes, ...), e.g. process a new version.
         self._intent_lock: asyncio.Lock = asyncio.Lock()
 
+        # As long as self._running is False, no workers will be started and no work will be accepted
+        # (i.e. repair runs, deploy runs, etc.).
         self._running = False
         # Agent name to worker task
         # here to prevent it from being GC-ed
@@ -361,11 +428,14 @@ class ResourceScheduler(TaskManager):
 
         self.environment = environment
         self.client = client
-        self.code_manager = CodeManager(client)
+        self.code_manager = CodeManager()
         self.executor_manager = executor_manager
         self.state_update_manager = ToDbUpdateManager(client, environment)
 
         self._timer_manager = timers.TimerManager(self)
+
+        self._deployment_suspended: bool = False
+        self._compliance_reporting_feature_enabled: bool = False
 
     async def _reset(self) -> None:
         """
@@ -391,6 +461,7 @@ class ResourceScheduler(TaskManager):
     async def start(self) -> None:
         if self._running:
             return
+        LOGGER.debug("Starting resource scheduler for environment %s", str(self.environment))
         await self._reset()
         await self.reset_resource_state()
 
@@ -406,7 +477,7 @@ class ResourceScheduler(TaskManager):
         for worker in self._workers.values():
             await worker.stop()
         # Then wake them up to receive the stop
-        self._work.agent_queues.send_shutdown()
+        self._work.agent_queues.put_poison_pill_all()
 
     async def join(self) -> None:
         await asyncio.gather(*[worker.join() for worker in self._workers.values()])
@@ -417,11 +488,13 @@ class ResourceScheduler(TaskManager):
         Update resources in the latest released version of the model stuck in "deploying" state.
         This can occur when the Scheduler is killed in the middle of a deployment.
         """
-
         await data.Resource.reset_resource_state(self.environment)
 
     async def load_timer_settings(self) -> None:
         """Update the timer manager after an update of the timer config"""
+        if not self._running:
+            LOGGER.debug("Ignoring timer settings update for halted resource scheduler")
+            return
         await self._timer_manager.reload_config()
 
     async def reload_all_timers(self) -> None:
@@ -439,14 +512,19 @@ class ResourceScheduler(TaskManager):
                     or resource in self._work._waiting
                 ):
                     self._timer_manager.stop_timer(resource)
-                self._timer_manager.update_timer(resource, state=state)
+                else:
+                    self._timer_manager.update_timer(resource, state=state)
 
     async def _initialize(self) -> None:
         """
         Initialize the scheduler state and continue the deployment where we were before the server was shutdown.
         Marks scheduler as running and triggers first deploys.
         """
-        await self._timer_manager.initialize()
+        # Check whether the compliance_reporting feature is enabled.
+        compliance_feature: BoolFeature = resourceservice.compliance_reporting
+        self._compliance_reporting_feature_enabled = await self.client.is_bool_feature_enabled(
+            slice_name=compliance_feature.slice, feature_name=compliance_feature.name
+        ).value()
         # do not start a transaction because:
         # 1. nothing we do here before read_version is inherently transactional: the only write is atomic, and reads do not
         #   benefit from READ COMMITTED (default) isolation level.
@@ -465,15 +543,17 @@ class ResourceScheduler(TaskManager):
 
             environment: Optional[data.Environment] = await data.Environment.get_by_id(self.environment, connection=con)
             assert environment is not None
-            should_restore_state: bool = not typing.cast(
+            reset_deploy_progress: bool = typing.cast(
                 bool, await environment.get(data.RESET_DEPLOY_PROGRESS_ON_START, connection=con)
             )
 
             # Check if we can restore the scheduler state from a previous run
             restored_state: Optional[ModelState] = (
-                await ModelState.create_from_db(self.environment, connection=con) if should_restore_state else None
+                await ModelState.create_from_db(self.environment, connection=con) if not reset_deploy_progress else None
             )
+
             if restored_state is not None:
+                LOGGER.debug("Scheduler initialization: restoring internal state")
                 # Restore scheduler state like it was before the scheduler went down
                 self._state = restored_state
                 self._work = work.ScheduledWork(
@@ -481,65 +561,29 @@ class ResourceScheduler(TaskManager):
                     provides=self._state.requires.provides_view(),
                     new_agent_notify=self._create_agent,
                 )
-                restored_version: int = self._state.version
-                # Set running flag because we're ready to start accepting tasks.
-                # Set before scheduling first tasks because many methods (e.g. read_version) skip silently when not running
-                self._running = True
-                # All resources get a timer
-                await self.read_version(connection=con)
-                async with self._scheduler_lock:
-                    self._timer_manager.update_timers(self._state.intent.keys() - self._state.dirty)
+            # Set running flag because we're ready to start accepting tasks.
+            # Set before scheduling first tasks because many methods (e.g. read_version) skip silently when not running
+            LOGGER.debug("Scheduler initialization: resuming deploy operations and reading latest model version")
+            self._running = True
+            await self.read_version(connection=con)
 
-                if self._state.version == restored_version:
-                    # no new version was present. Simply trigger a deploy for everything that's not in a known good state
-                    await self.deploy(
-                        reason="Deploy was triggered because the resource scheduler was started",
-                        priority=TaskPriority.INTERVAL_DEPLOY,
-                    )
-            else:
-                # This case can occur in three different situations:
-                #   1 A model version has been released, but the scheduler didn't process any version yet.
-                #     In this case there is no scheduler state to restore.
-                #   2 The last processed version has been deleted since the scheduler was last running
-                #   3 We migrated the Inmanta server from an old version, that didn't have the resource state
-                #     tracking in the database, to a version that does. To cover this case, we rely on the
-                #     increment calculation to determine which resources have to be considered dirty and which
-                #     not. This migration code path can be removed in a later major version.
-                #
-                # In cases 1 and 2, all resources are expected to be in the increment (scheduler hasn't processed any versions
-                # means we haven't ever deployed anything yet), so those could be covered by simply reading in only the latest
-                # version, or by keeping state as is and calling into normal read_version() flow. However, while the migration
-                # path is still required for backwards compatibility (3) anyway, we unifi the three cases for simplicity.
-
-                # Set running flag because we're ready to start accepting tasks.
-                # Set before scheduling first tasks because many methods (e.g. read_version) skip silently when not running
-                self._running = True
-                await self._recover_scheduler_state_using_increments_calculation(connection=con)
-
-    async def _recover_scheduler_state_using_increments_calculation(self, *, connection: asyncpg.connection.Connection) -> None:
-        """
-        This method exists for backwards compatibility reasons. It initializes the scheduler state
-        by relying on the increments calculation logic. This method starts the deployment process.
-
-        :param connection: Connection to use for db operations. Should not be in a transaction context.
-        """
-        try:
-            model: ModelVersion = await self._get_single_model_version_from_db(connection=connection)
-        except KeyError:
-            # No model version has been released yet.
-            return
-        # Rely on the incremental calculation to determine which resources should be deployed and which not.
-        up_to_date_resources: Set[ResourceIdStr]
-        up_to_date_resources, last_deploy_time = await ConfigurationModel.get_last_deployed_and_neg_increment(
-            self.environment, model.version, connection=connection
-        )
-        await self._new_version(
-            [model],
-            up_to_date_resources=up_to_date_resources,
-            last_deploy_time=last_deploy_time,
-            reason="Deploy was triggered because the scheduler was started",
-            connection=connection,
-        )
+            # Trigger a deploy for everything that's not in a known good state in addition to those triggered by read_version()
+            LOGGER.debug("Scheduler initialization: triggering deploy")
+            await self.deploy(
+                reason="the resource scheduler was started",
+                priority=TaskPriority.INTERVAL_DEPLOY,
+            )
+            LOGGER.debug("Scheduler initialization: setting up initial deploy timers")
+            # Now that the scheduler state is initialized, we can set the timers:
+            #  * Configuring per-resource timers requires the scheduler to be initialized
+            #    because the last deploy time of each resource needs to be known.
+            #  * Initializing the TimerManager here prevents the race condition where the timer
+            #    configuration is updated after the call to self._timer_manager.initialize(),
+            #    but before self._running is set to True. During this period notifications
+            #    from the server about timer updates are still blocked because the scheduler
+            #    is not yet fully initialized.
+            await self._timer_manager.initialize()
+            LOGGER.debug("Scheduler initialization: finished initialization, scheduler is fully up and running")
 
     async def deploy(
         self,
@@ -547,18 +591,31 @@ class ResourceScheduler(TaskManager):
         reason: str,
         priority: TaskPriority = TaskPriority.USER_DEPLOY,
         agent: Optional[str] = None,
+        resources: Optional[Collection[ResourceIdStr]] = None,
     ) -> None:
         """
         Trigger a deploy
 
+        :param reason: Human-readable reason for the deploy, recorded on the scheduled tasks.
+        :param priority: Scheduling priority of the deploy tasks.
         :param agent: If given, deploy resources only for this agent. Otherwise deploy for all agents.
+        :param resources: If given, deploy only resources in this collection. Otherwise deploy all resources
+            (on the given agent if one is given). Combined with the agent filter as an intersection.
         """
         if not self._running:
+            LOGGER.debug("Ignoring deploy request for halted resource scheduler")
             return
         async with self._scheduler_lock:
-            to_deploy: Set[ResourceIdStr] = (
-                self._state.dirty if agent is None else self._state.dirty & self._state.resources_by_agent.get(agent, set())
-            )
+            intersection_filters: list[Collection[ResourceIdStr]] = []
+            if resources is not None:
+                intersection_filters.append(resources)
+            if agent is not None:
+                intersection_filters.append(self._state.resources_by_agent.get(agent, set()))
+            to_deploy: Set[ResourceIdStr] = set.intersection(self._state.dirty, *intersection_filters)
+            if agent is not None:
+                LOGGER.debug("Triggering deploy for %d resources on agent %s because %s", len(to_deploy), agent, reason)
+            else:
+                LOGGER.debug("Triggering deploy for %d resources because %s", len(to_deploy), reason)
             self._timer_manager.stop_timers(to_deploy)
             self._work.deploy_with_context(to_deploy, reason=reason, priority=priority, deploying=self._deploying_latest)
 
@@ -568,11 +625,16 @@ class ResourceScheduler(TaskManager):
         reason: str,
         priority: TaskPriority = TaskPriority.USER_REPAIR,
         agent: Optional[str] = None,
+        resources: Optional[Collection[ResourceIdStr]] = None,
     ) -> None:
         """
         Trigger a repair, i.e. mark all unblocked resources as dirty, then trigger a deploy.
 
+        :param reason: Human-readable reason for the repair, recorded on the scheduled tasks.
+        :param priority: Scheduling priority of the repair tasks.
         :param agent: If given, repair resources only for this agent. Otherwise repair for all agents.
+        :param resources: If given, repair only resources in this collection. Otherwise repair all resources
+            (on the given agent if one is given). Combined with the agent filter as an intersection.
         """
 
         def should_deploy_resource(resource: ResourceIdStr) -> bool:
@@ -585,30 +647,54 @@ class ResourceScheduler(TaskManager):
             return True
 
         if not self._running:
+            LOGGER.debug("Ignoring repair request for halted resource scheduler")
             return
         async with self._scheduler_lock:
-            in_scope: Set[ResourceIdStr] = (
+            base_in_scope: Set[ResourceIdStr] = (
                 self._state.intent.keys() if agent is None else self._state.resources_by_agent.get(agent, set())
             )
+            in_scope: Set[ResourceIdStr] = base_in_scope & set(resources) if resources is not None else base_in_scope
 
             to_deploy: Set[ResourceIdStr] = {resource for resource in in_scope if should_deploy_resource(resource)}
+            if agent is not None:
+                LOGGER.debug("Triggering deploy for %d resources on agent %s because %s", len(to_deploy), agent, reason)
+            else:
+                LOGGER.debug("Triggering deploy for %d resources because %s", len(to_deploy), reason)
             self._state.dirty.update(to_deploy)
             self._timer_manager.stop_timers(to_deploy)
             self._work.deploy_with_context(to_deploy, reason=reason, priority=priority, deploying=self._deploying_latest)
 
-    async def dryrun(self, dry_run_id: uuid.UUID, version: int) -> None:
+    async def dryrun(self, dry_run_id: uuid.UUID, version: int, resources: Optional[Collection[ResourceIdStr]] = None) -> None:
+        """
+        Trigger a dry-run
+
+        Undefined resources and the resources of a paused agent are not dry-run: their result is saved in one write.
+
+        :param dry_run_id: The id of the dry-run to report the results on.
+        :param version: The version of the model to dry-run.
+        :param resources: If given, dry-run only the resources in this collection. Otherwise dry-run all resources of the
+            given model version. Resources in this collection that are not part of the given model version are ignored.
+        """
         if not self._running:
+            LOGGER.debug("Ignoring dry-run request for halted resource scheduler")
             return
 
         paused_agents = await self.all_paused_agents()
+        in_scope: Optional[Set[ResourceIdStr]] = set(resources) if resources is not None else None
 
+        LOGGER.debug("Triggering dry-run %s for version %d", str(dry_run_id), version)
         model: ModelVersion = await self._get_single_model_version_from_db(version=version)
+        skipped_resources: dict[ResourceIdStr, ResourceDiffStatus] = {}
         for resource, resource_intent in model.resources.items():
+            if in_scope is not None and resource not in in_scope:
+                continue
+
             if resource in model.undefined:
+                skipped_resources[resource] = ResourceDiffStatus.undefined
                 continue
 
             if resource_intent.id.agent_name in paused_agents:
-                # Paused agents are handled on the calling side
+                skipped_resources[resource] = ResourceDiffStatus.agent_down
                 continue
 
             self._work.agent_queues.queue_put_nowait(
@@ -625,10 +711,13 @@ class ResourceScheduler(TaskManager):
                 priority=TaskPriority.DRYRUN,
             )
 
-    async def get_facts(self, resource: dict[str, object]) -> None:
+        if skipped_resources:
+            await self.state_update_manager.dryrun_update_skipped_resources(dry_run_id, skipped_resources)
+
+    async def get_facts(self, resource_id: Id) -> None:
         if not self._running:
             return
-        rid = Id.parse_id(resource["id"]).resource_str()
+        rid = resource_id.resource_str()
         self._work.agent_queues.queue_put_nowait(
             RefreshFact(resource=rid),
             priority=TaskPriority.FACT_REFRESH,
@@ -670,24 +759,75 @@ class ResourceScheduler(TaskManager):
         Raises KeyError if no specific version has been provided and no released versions exist.
         """
         async with self.state_update_manager.get_connection(connection) as con:
-            if version is None:
-                # Fetch the latest released model version
-                cm_version = await ConfigurationModel.get_latest_version(self.environment, connection=con)
-                if cm_version is None:
-                    raise KeyError()
-                version = cm_version.version
-
-            resources_from_db = await data.Resource.get_resources_for_version_raw(
-                environment=self.environment,
-                version=version,
-                projection=ResourceRecord.__required_keys__,
-                connection=con,
+            model: Optional[tuple[int, types.ResourceSets[dict[str, object]]]] = (
+                await data.Resource.get_resources_for_version_raw(
+                    self.environment,
+                    version=version,
+                    projection=ResourceRecord.__required_keys__,
+                    connection=con,
+                )
             )
+            if model is None:
+                raise KeyError()
 
+            # Can not be typed properly due to limitations of TypedDict, but we know we requested ResourceRecord's keys
+            resource_sets = typing.cast(types.ResourceSets[ResourceRecord], model[1])
             return ModelVersion.from_db_records(
-                version,
-                resources_from_db,  # type: ignore
+                version=model[0],
+                resource_sets=resource_sets,
+                partial=False,
             )
+
+    async def _get_partial_model_versions_from_db(self, *, connection: asyncpg.connection.Connection) -> list[ModelVersion]:
+        """
+        Returns a list of partial model versions from the database, relative to the currently active version. If no version
+        is active yet, returns a single full version (the latest released one) instead.
+
+        Must be called under intent lock.
+        """
+        if self._state.version > 0:
+            resources_by_version: Sequence[tuple[int, types.ResourceSets[dict[str, object]]]]
+            try:
+                # read new versions as partial updates
+                resources_by_version = await data.Resource.get_partial_resources_since_version_raw(
+                    self.environment,
+                    since=self._state.version,
+                    projection=ResourceRecord.__required_keys__,
+                    connection=connection,
+                )
+            except data.PartialBaseMissing:
+                # should not happen, but be defensive: fall back to reading full version
+                LOGGER.warning(
+                    "The currently active version (%s) no longer exists in the database. Resource scheduler will fall back"
+                    " to reading the latest version from the database in full. This should really never happen, please"
+                    " report this bug.",
+                    self._state.version,
+                )
+            else:
+                LOGGER.debug(
+                    "Read %d model versions newer than the currently managed version %d",
+                    len(resources_by_version),
+                    self._state.version,
+                )
+                return [
+                    ModelVersion.from_db_records(
+                        version,
+                        # Can not be typed properly due to limitations of TypedDict,
+                        # but we know we requested ResourceRecord's keys
+                        typing.cast(types.ResourceSets[ResourceRecord], resources),
+                        partial=True,
+                    )
+                    for version, resources in resources_by_version
+                ]
+
+        # no existing state => read a full version
+        try:
+            latest_version: ModelVersion = await self._get_single_model_version_from_db(version=None, connection=connection)
+            LOGGER.debug("Read latest model version %d", latest_version.version)
+        except KeyError:
+            return []
+        else:
+            return [latest_version]
 
     async def read_version(
         self,
@@ -696,43 +836,29 @@ class ResourceScheduler(TaskManager):
     ) -> None:
         """
         Update model state and scheduled work based on the latest released version in the database,
-        e.g. when a new version is released. Triggers a deploy after updating internal state:
+        e.g. when a new version is released. Triggers a deploy for affected resources after updating internal state:
         - schedules new or updated resources to be deployed
-        - schedules any resources that are not in a known good state.
+        - schedules any resources that became unblocked as a result
         - rearranges deploy tasks by requires if required
 
         :param connection: Connection to use for db operations. Should not be in a transaction context.
         """
         if not self._running:
+            LOGGER.debug("Ignoring request to read latest version for halted resource scheduler")
             return
-        async with self._intent_lock, self.state_update_manager.get_connection(connection) as con:
-            # Note: we're not very sensitive to races on the latest released version here. The server will always notify us
-            # *after* a new version is released. So we'll always be in one of two scenearios:
-            # - the latest released version was released before we started processing this notification
-            # - a new version was released after we started processing this communication or is being released now, in which
-            #   case a new notification will be / have been sent and blocked on the intent locked until we're done here.
-            # So if we end up with a race, we can be confident that we'll always process the associated notification soon.
-            resources_by_version: Sequence[tuple[int, Sequence[Mapping[str, object]]]] = (
-                await data.Resource.get_resources_since_version_raw(
-                    self.environment,
-                    since=self._state.version,
-                    projection=ResourceRecord.__required_keys__,
+        with pyformance.timer("internal.scheduler.read_version").time():
+            async with self._intent_lock, self.state_update_manager.get_connection(connection) as con:
+                # Note: we're not very sensitive to races on the latest released version here. The server will always notify us
+                # *after* a new version is released. So we'll always be in one of two scenearios:
+                # - the latest released version was released before we started processing this notification
+                # - a new version was released after we started processing this communication or is being released now, in which
+                #   case a new notification will be / have been sent and blocked on the intent locked until we're done here.
+                # So if we end up with a race, we can be confident that we'll always process the associated notification soon.
+                await self._new_version(
+                    await self._get_partial_model_versions_from_db(connection=con),
+                    reason="a new version was released",
                     connection=con,
                 )
-            )
-            new_versions: Sequence[ModelVersion] = [
-                ModelVersion.from_db_records(
-                    version,
-                    resources,  # type: ignore
-                )
-                for version, resources in resources_by_version
-            ]
-
-            await self._new_version(
-                new_versions,
-                reason="Deploy was triggered because a new version has been released",
-                connection=con,
-            )
 
     async def _get_intent_changes(
         self,
@@ -746,7 +872,8 @@ class ResourceScheduler(TaskManager):
         Returns a tuple of
         - the resulting model version after processing all versions.
         - a mapping of resources to their change of intent, after processing all versions in sequence. Only contains resources
-            with a change of intent.
+            with a change of intent. May include resources with DELETED change of intent even if they aren't part of the current
+            state.
 
         :param new_versions: The new versions to process, in ascending order.
         :param up_to_date_resources: A set of resources that are considered up to date and in a known good state, regardless
@@ -757,27 +884,61 @@ class ResourceScheduler(TaskManager):
         if not new_versions:
             raise ValueError("Expected at least one new model version")
 
+        LOGGER.debug("Consolidating changes from %d new versions", len(new_versions))
+
+        # Sequentially apply versions in new_versions and build up a view on the model state.
+        #
+        # partial == True iff this view is a partial view on the intent, i.e. relative to the current state's intent,
+        # in the sense that it only contains the diff. False if it represents all intent.
+        # Concretely, will be False once (if) we process a non-partial version from new_versions.
+        partial: bool = True
+        # Each variable below keeps track of what has been modified so far.
         version: int
         intent: dict[ResourceIdStr, ResourceIntent] = {}
+        resource_sets: dict[Optional[str], Set[ResourceIdStr]] = {}  # deleted sets are represented by an empty set
         resource_requires: dict[ResourceIdStr, Set[ResourceIdStr]] = {}
         # keep track of all new resource intent and all changes of intent relative to the currently managed version
         intent_changes: dict[ResourceIdStr, ResourceIntentChange] = {}
         # all undefined resources in the new model versions. Newer version information overrides older ones.
         undefined: set[ResourceIdStr] = set()
 
+        previous_version: int = self._state.version
         for model in new_versions:
             version = model.version
-            # resources that don't exist anymore in this version
-            for resource in (self._state.intent.keys() | intent.keys()) - model.resources.keys():
+
+            # Update resource sets and check for deleted resources.
+
+            # known resources that are in scope for this model version update, i.e. resources in exported sets
+            known_resources: Set[ResourceIdStr]
+            if model.partial:
+                known_resources = set().union(
+                    *(
+                        # get resources in set from tracked resource set, falling back to state's resource set if appropriate
+                        resource_sets.get(
+                            resource_set, self._state.resource_sets.get(resource_set, set()) if partial else set()
+                        )
+                        for resource_set in model.resource_sets.keys()
+                    )
+                )
+                # Update resource sets mapping. Do not drop empty / deleted resource sets yet, because that would remove
+                # them from the partial view. We need to keep track of them so that the final resulting model version
+                # has them as empty sets in its diff. Only then can they be cleaned up from the scheduler's model state.
+                resource_sets.update(model.resource_sets)
+            else:
+                # unless we read a full version in a previous iteration, `intent` represents partial intent,
+                # i.e. an overlay on top of the state's intent
+                known_resources = intent.keys() | (self._state.intent.keys() if partial else set())
+                # from now on we track all resource sets
+                partial = False
+                resource_sets = dict(model.resource_sets)
+
+            for resource in known_resources - model.resources.keys():
                 with contextlib.suppress(KeyError):
                     del intent[resource]
                     del resource_requires[resource]
+                if resource not in intent_changes or intent_changes[resource].change is not ResourceIntentChangeType.DELETED:
+                    intent_changes[resource] = Deleted(last_seen_version=previous_version)
                 undefined.discard(resource)
-                if resource in self._state.intent:
-                    intent_changes[resource] = ResourceIntentChange.DELETED
-                else:
-                    with contextlib.suppress(KeyError):
-                        del intent_changes[resource]
 
             i: int = 0
             for resource, resource_intent in model.resources.items():
@@ -804,12 +965,15 @@ class ResourceScheduler(TaskManager):
                     resource not in self._state.intent.keys()
                     # deleted in a previously processed version and reappeared now
                     # => consider as a new resource rather than an update
-                    or intent_changes.get(resource) in (ResourceIntentChange.DELETED, ResourceIntentChange.NEW)
+                    or (
+                        resource in intent_changes
+                        and intent_changes[resource].change in (ResourceIntentChangeType.DELETED, ResourceIntentChangeType.NEW)
+                    )
                 ):
-                    intent_changes[resource] = ResourceIntentChange.NEW
+                    intent_changes[resource] = New()
                 # resources we already manage
                 elif resource_intent.attribute_hash != self._state.intent[resource].attribute_hash:
-                    intent_changes[resource] = ResourceIntentChange.UPDATED
+                    intent_changes[resource] = Updated()
                 # no change of intent for this resource, unless defined status changed
 
                 # determine new defined status
@@ -824,17 +988,29 @@ class ResourceScheduler(TaskManager):
                     self._state.resource_state[resource].compliance is Compliance.UNDEFINED
                 ):
                     # resource's defined status changed
-                    intent_changes[resource] = ResourceIntentChange.UPDATED
+                    intent_changes[resource] = Updated()
+
+            previous_version = version
 
         return (
             ModelVersion(
                 version=version,
                 resources=intent,
+                resource_sets=resource_sets,
                 requires=resource_requires,
                 undefined=undefined,
+                partial=partial,
             ),
             intent_changes,
         )
+
+    async def get_redeploy_failed_on_export(self, *, connection: Optional[asyncpg.connection.Connection] = None) -> bool:
+        """
+        Return the value of the redeploy_failed_on_export environment setting.
+        """
+        environment: Optional[data.Environment] = await data.Environment.get_by_id(self.environment, connection=connection)
+        assert environment is not None
+        return typing.cast(bool, await environment.get(data.REDEPLOY_FAILED_ON_EXPORT, connection=connection))
 
     async def _new_version(
         self,
@@ -842,7 +1018,7 @@ class ResourceScheduler(TaskManager):
         *,
         up_to_date_resources: Optional[Set[ResourceIdStr]] = None,
         last_deploy_time: Mapping[ResourceIdStr, datetime.datetime] | None = None,
-        reason: str = "Deploy was triggered because a new version has been released",
+        reason: str = "a new version was released",
         connection: Optional[asyncpg.connection.Connection] = None,
     ) -> None:
         """
@@ -853,7 +1029,8 @@ class ResourceScheduler(TaskManager):
 
         :param up_to_date_resources: Set of resources that are to be considered in an assumed good state due to a previously
             successful deploy for the same intent. Should not include any blocked resources. Mostly intended for the very first
-            version when the scheduler is started with a fresh state.
+            version when the scheduler is started with a fresh state. Must be present in the latest version in the
+            new versions list.
         :param last_deploy_time: last known deploy time of all resources. only intended for the very first
             version when the scheduler is started with a fresh state.
             It must contain ALL resources as it is used to start the timers
@@ -867,6 +1044,9 @@ class ResourceScheduler(TaskManager):
             return
         if connection is not None and connection.is_in_transaction():
             raise ValueError("_new_version() expects its connection to not be in a transaction context")
+
+        first_version: bool = self._state.version == 0
+
         up_to_date_resources = set() if up_to_date_resources is None else up_to_date_resources
         last_deploy_time = {} if last_deploy_time is None else last_deploy_time
 
@@ -874,6 +1054,17 @@ class ResourceScheduler(TaskManager):
         model: ModelVersion
         intent_changes: Mapping[ResourceIdStr, ResourceIntentChange]
         model, intent_changes = await self._get_intent_changes(new_versions, up_to_date_resources=up_to_date_resources)
+
+        LOGGER.debug(
+            (
+                "Processing intent changes for %d resources between currently managed model version %d"
+                " and new model version %d, because %s"
+            ),
+            len(intent_changes),
+            self._state.version,
+            model.version,
+            reason,
+        )
 
         # Track potential changes in requires per resource
         added_requires: dict[ResourceIdStr, Set[ResourceIdStr]] = {}  # includes new resources if they have at least one req
@@ -895,7 +1086,7 @@ class ResourceScheduler(TaskManager):
             i += 1
 
         # convert intent changes to sets for bulk processing
-        deleted: set[ResourceIdStr] = set()
+        deleted: dict[ResourceIdStr, Deleted] = {}
         new: set[ResourceIdStr] = set()
         updated: set[ResourceIdStr] = set()
         # resources that were previously undefined but not anymore, including those considered new if they match this property
@@ -911,12 +1102,12 @@ class ResourceScheduler(TaskManager):
             i += 1
 
             match change:
-                case ResourceIntentChange.DELETED:
-                    deleted.add(resource)
+                case Deleted():
+                    deleted[resource] = change
                     continue
-                case ResourceIntentChange.NEW:
+                case New():
                     new.add(resource)
-                case ResourceIntentChange.UPDATED:
+                case Updated():
                     updated.add(resource)
                 case _ as _never:
                     typing.assert_never(_never)
@@ -945,8 +1136,12 @@ class ResourceScheduler(TaskManager):
         force_new: Set[ResourceIdStr] = self._state.intent.keys() & new
 
         # assert invariants of the constructed sets
-        assert len(intent_changes) == len(deleted | new | updated) == len(deleted) + len(new) + len(updated)
+        assert len(intent_changes) == len(deleted.keys() | new | updated) == len(deleted) + len(new) + len(updated)
         assert len(became_defined | became_undefined) == (len(became_defined) + len(became_undefined))
+        new_intent: Set[ResourceIdStr] = new | updated  # subset of intent_changes that reflect *new* intent (incl undefined)
+
+        # Fetch this setting before acquiring the lock, because everything below the lock is synchronous.
+        redeploy_failed_resources: bool = await self.get_redeploy_failed_on_export(connection=connection)
 
         # pass control to IO loop once more before we acquire the lock
         await asyncio.sleep(0)
@@ -959,32 +1154,39 @@ class ResourceScheduler(TaskManager):
         #   and has to be even apart from motivations 2-3, it may interleave with
         # 2. clarity: it clearly signifies that this is the atomic and performance-sensitive part
         async with self._scheduler_lock:
-            # update model version
+            # update model version and resource set mapping
             self._state.version = model.version
+            if model.partial:
+                for resource_set, resources in model.resource_sets.items():
+                    if resources:
+                        self._state.resource_sets[resource_set] = set(resources)
+                    else:
+                        with contextlib.suppress(KeyError):
+                            del self._state.resource_sets[resource_set]
+            else:
+                self._state.resource_sets = {name: set(s) for name, s in model.resource_sets.items()}
+
             # update resource intent
             for resource in up_to_date_resources:
                 # Registers resource and removes from the dirty set
                 self._state.update_resource(
                     model.resources[resource], known_compliant=True, last_deployed=last_deploy_time.get(resource, None)
                 )
-            for resource in new | updated:
+            for resource in new_intent:
                 # update resource state and dirty set
                 self._state.update_resource(
                     model.resources[resource],
-                    force_new=intent_changes[resource] is ResourceIntentChange.NEW,
+                    force_new=intent_changes[resource].change is ResourceIntentChangeType.NEW,
                     undefined=resource in model.undefined,
                     last_deployed=last_deploy_time.get(resource, None),
                 )
+
+            unskipped: set[ResourceIdStr] = set()  # TEMPORARILY_BLOCKED -> NOT_BLOCKED
             # update requires
             for resource in added_requires.keys() | dropped_requires.keys():
-                self._state.update_requires(resource, model.requires[resource])
-
-            # update transitive state
-            transitive_unblocked, transitive_blocked = self._state.update_transitive_state(
-                new_undefined=became_undefined,
-                verify_blocked=added_requires.keys(),
-                verify_unblocked=became_defined | dropped_requires.keys(),
-            )
+                res_unskipped: bool = self._state.update_requires(resource, model.requires[resource])
+                if res_unskipped:
+                    unskipped.add(resource)
             # update TEMPORARILY_BLOCKED (skipped-for-dependencies) state
             # for resources with a dependency for which state was reset
             resources_with_reset_requires: Set[ResourceIdStr] = set(
@@ -1000,27 +1202,46 @@ class ResourceScheduler(TaskManager):
                     and not self._state.should_skip_for_dependencies(resource)
                 ):
                     self._state.resource_state[resource].blocked = Blocked.NOT_BLOCKED
+                    self._state.dirty.add(resource)
+                    unskipped.add(resource)
+
+            transitive_unblocked: Set[ResourceIdStr]  # BLOCKED -> NOT_BLOCKED
+            transitive_blocked: Set[ResourceIdStr]  # NOT_BLOCKED / TEMPORARILY_BLOCKED -> BLOCKED
+            # update transitive state
+            transitive_unblocked, transitive_blocked = self._state.update_transitive_state(
+                new_undefined=became_undefined,
+                verify_blocked=added_requires.keys(),
+                verify_unblocked=became_defined | dropped_requires.keys(),
+            )
 
             # Update set of in-progress deploys that became unmanaged
-            self._deploying_unmanaged.update(self._deploying_latest & (new | deleted))
+            self._deploying_unmanaged.update(self._deploying_latest & (new | deleted.keys()))
             # Update set of in-progress non-stale deploys by trimming resources with new state
             self._deploying_latest.difference_update(intent_changes.keys(), transitive_blocked)
 
-            # Remove timers for resources that are:
-            #    - in the dirty set (because they will be picked up by the scheduler eventually)
-            #    - blocked: must not be deployed
-            #    - deleted from the model
-            self._timer_manager.stop_timers(self._state.dirty | became_undefined | transitive_blocked)
-            self._timer_manager.remove_timers(deleted)
-            # Install timers for initial up-to-date resources. They are up-to-date now,
-            # but we want to make sure we periodically repair them.
-            self._timer_manager.update_timers(
-                up_to_date_resources | ((transitive_unblocked | resources_with_reset_requires) - self._state.dirty)
-            )
+            # intersection with self._state dirty because
+            # - new_intent may contain undefineds
+            # - unskipped may be transitively_blocked
+            # - transitive_unblocked may be up to date if it was only blocked for a short time
+            deploy_triggers: Set[ResourceIdStr]
+            if redeploy_failed_resources:
+                deploy_triggers = self._state.dirty
+            else:
+                deploy_triggers = (new_intent | unskipped | transitive_unblocked) & self._state.dirty
 
-            # ensure deploy for ALL dirty resources, not just the new ones
+            # Remove timers for resources that are:
+            #    - about to be triggered for deploy
+            #    - blocked: must not be deployed at all
+            #    - deleted from the model
+            self._timer_manager.stop_timers(deploy_triggers | became_undefined | transitive_blocked)
+            self._timer_manager.remove_timers(deleted.keys())
+            # Install timers for up-to-date resources without existing timers. They are up-to-date now,
+            # but we want to make sure we periodically repair them.
+            self._timer_manager.update_timers(up_to_date_resources | (transitive_unblocked - self._state.dirty))
+
+            # trigger deploys for affected resources
             self._work.deploy_with_context(
-                self._state.dirty,
+                deploy_triggers,
                 reason=reason,
                 priority=TaskPriority.NEW_VERSION_DEPLOY,
                 deploying=self._deploying_latest,
@@ -1028,8 +1249,9 @@ class ResourceScheduler(TaskManager):
                 dropped_requires=dropped_requires,
             )
             for resource in deleted:
-                self._state.drop(resource)  # Removes from the dirty set
-            for resource in deleted | became_undefined | transitive_blocked:
+                if resource in self._state.resource_state:
+                    self._state.drop(resource)  # Removes from the dirty set
+            for resource in deleted.keys() | became_undefined | transitive_blocked:
                 self._work.delete_resource(resource)
 
             # Updating the blocked state should be done under the scheduler lock, because this state is written
@@ -1038,6 +1260,10 @@ class ResourceScheduler(TaskManager):
                 became_undefined | transitive_blocked | transitive_unblocked
             )
 
+        LOGGER.debug(
+            "Successfully updated resource scheduler to manage model version %d. Writing intent changes to the database.",
+            model.version,
+        )
         async with self.state_update_manager.get_connection(connection=connection) as con, con.transaction():
             # Update intent for resources with new desired state
             # Safe to update outside of the lock: scheduler persisted intent is allowed to lag behind its in-memory intent
@@ -1048,38 +1274,50 @@ class ResourceScheduler(TaskManager):
                 self.environment,
                 intent={
                     rid: (self._state.resource_state[rid], self._state.intent[rid])
-                    for rid in new | updated | resources_with_updated_blocked_state
+                    for rid in (new | updated | resources_with_updated_blocked_state) - deleted.keys()
                 },
                 update_blocked_state=True,
                 connection=con,
             )
             # Mark orphaned resources
-            await self.state_update_manager.mark_as_orphan(self.environment, deleted, connection=con)
+            if first_version:
+                # We're starting fresh. Make sure to mark all orphans, because we may be skipping some unprocessed versions.
+                await self.state_update_manager.mark_all_orphans(
+                    self.environment, current_version=model.version, connection=con
+                )
+            else:
+                # We're processing versions relative to an already processed version => deleted contains all orphans.
+                await self.state_update_manager.mark_as_orphan(
+                    self.environment,
+                    orphaned_resources={rid: change.last_seen_version for rid, change in deleted.items()},
+                    connection=con,
+                )
             await self.state_update_manager.set_last_processed_model_version(
                 self.environment, self._state.version, connection=con
             )
+        LOGGER.debug("Finished writing changes for model version %d to the database", model.version)
 
     def _create_agent(self, agent: str) -> None:
         """Start processing for the given agent"""
         self._workers[agent] = TaskRunner(endpoint=agent, scheduler=self)
         self._workers[agent].notify_sync()
 
-    async def should_be_running(self) -> bool:
-        """
-        Check in the DB (authoritative entity) if the Scheduler should be running
-            i.e. if the environment is not halted.
-        """
-        current_environment = await Environment.get_by_id(self.environment)
-        assert current_environment
-        return not current_environment.halted
-
     async def should_runner_be_running(self, endpoint: str) -> bool:
         """
-        Check in the DB (authoritative entity) if the agent (or the Scheduler if endpoint == Scheduler id) should be running
-            i.e. if it is not paused.
+        Returns true iff this agent (or the Scheduler if endpoint == Scheduler id) should be running, based on the current
+        scheduler status (is it running and are deployments enabled) and the environment's and agent's halted status in DB
+        (authoritative entity).
 
         :param endpoint: The name of the agent
         """
+        if self._deployment_suspended or not self._running:
+            return False
+
+        current_environment = await Environment.get_by_id(self.environment)
+        assert current_environment
+        if current_environment.halted:
+            return False
+
         await data.Agent.insert_if_not_exist(environment=self.environment, endpoint=endpoint)
         current_agent = await data.Agent.get(env=self.environment, endpoint=endpoint)
         return not current_agent.paused
@@ -1119,10 +1357,12 @@ class ResourceScheduler(TaskManager):
 
     def _get_resource_intent(self, resource: ResourceIdStr) -> Optional[ResourceIntent]:
         """
-        Get intent of a given resource.
+        Get intent of a given resource. Returns None for stale or blocked resources.
         Always expected to be called under lock
         """
         try:
+            if self._state.resource_state[resource].blocked is Blocked.BLOCKED:
+                return None
             return self._state.intent[resource]
         except KeyError:
             # Stale resource
@@ -1140,14 +1380,13 @@ class ResourceScheduler(TaskManager):
             return ResourceVersionIntent(
                 model_version=self._state.version,
                 intent=resource_intent,
-                all_types_for_agent=list(self._state.types_per_agent[self._state.intent[resource].id.agent_name]),
             )
 
     async def deploy_start(self, action_id: uuid.UUID, resource: ResourceIdStr) -> Optional[DeployIntent]:
         async with self._scheduler_lock:
             # fetch resource intent under lock
             resource_intent = self._get_resource_intent(resource)
-            if resource_intent is None or self._state.resource_state[resource].blocked is Blocked.BLOCKED:
+            if resource_intent is None:
                 # We are trying to deploy a stale resource.
                 return None
             dependencies = await self._get_last_non_deploying_state_for_dependencies(resource=resource)
@@ -1157,7 +1396,6 @@ class ResourceScheduler(TaskManager):
                 intent=resource_intent,
                 dependencies=dependencies,
                 deploy_start=datetime.datetime.now().astimezone(),
-                all_types_for_agent=list(self._state.types_per_agent[self._state.intent[resource].id.agent_name]),
             )
             # Update the state in the database.
             await self.state_update_manager.send_in_progress(
@@ -1165,7 +1403,25 @@ class ResourceScheduler(TaskManager):
             )
             return deploy_intent
 
+    async def _enforce_compliance_reporting_entitlement(self, report: executor.DeployReport) -> None:
+        """
+        If the given resource is using the compliance_reporting feature, verify that this feature
+        is enabled in the entitlements file. If not, update the report to mark the resource as failed.
+        """
+        if not self._compliance_reporting_feature_enabled and report.status is const.ResourceState.non_compliant:
+            report.resource_state = const.HandlerResourceState.failed
+            report.messages.append(
+                data.LogLine.log(
+                    level=const.LogLevel.ERROR,
+                    msg=(
+                        "The handler reported the non_compliant state, but the compliance_reporting feature"
+                        " is not enabled. Please check your entitlements file."
+                    ),
+                )
+            )
+
     async def deploy_done(self, deploy_intent: DeployIntent, report: executor.DeployReport) -> None:
+        await self._enforce_compliance_reporting_entitlement(report)
         finished = datetime.datetime.now().astimezone()
         try:
             state: Optional[ResourceState]
@@ -1207,7 +1463,7 @@ class ResourceScheduler(TaskManager):
         self, deploy_intent: DeployIntent, result: executor.DeployReport, finished: datetime.datetime
     ) -> ResourceState:
         """
-        Update the state of the scheduler based on the DeployResult of the given resource.
+        Update the state of the scheduler based on the HandlerResult of the given resource.
 
         May add log messages to the given deploy result object.
 
@@ -1216,7 +1472,7 @@ class ResourceScheduler(TaskManager):
             represents the state at the end of the deploy, and can therefore safely be returned out of the scheduler lock.
         """
         resource: ResourceIdStr = result.resource_id
-        deploy_result: DeployResult = DeployResult.from_handler_resource_state(result.resource_state)
+        deploy_result: HandlerResult = HandlerResult.from_handler_resource_state(result.resource_state)
 
         async with self._scheduler_lock:
             # refresh resource intent for latest model state
@@ -1229,10 +1485,8 @@ class ResourceScheduler(TaskManager):
 
             state: ResourceState = self._state.resource_state[resource]
 
-            recovered_from_failure: bool = deploy_result is DeployResult.DEPLOYED and state.last_deploy_result not in (
-                DeployResult.DEPLOYED,
-                DeployResult.NEW,
-            )
+            result_compliant = result.resource_state is HandlerResourceState.deployed
+            recovered_from_failure: bool = state.last_handler_run_compliant is False and result_compliant
 
             # The second part of the or would not be required because is implied by the first,
             # except that we don't enforce the hash diff.
@@ -1243,26 +1497,26 @@ class ResourceScheduler(TaskManager):
                 or state.compliance is Compliance.UNDEFINED
             ):
                 # We are stale but still the last deploy
-                # We can update the last_deploy_result (which is about last deploy)
+                # We can update the last_handler_run (which is about last deploy)
                 # We can't update compliance (which is about active state only)
                 # None of the event propagation or other update happen either for the same reason
                 # except for the event to notify dependents of failure recovery (to unblock skipped for dependencies)
                 # because we might otherwise miss the recovery (in the sense that the next deploy wouldn't be a transition
                 # from a bad to a good state, since we're transitioning to that good state now).
 
-                state.last_deploy_result = deploy_result
+                state.last_handler_run = deploy_result
                 state.last_deployed = finished
                 if recovered_from_failure:
                     self._send_events(resource_intent, stale_deploy=True, recovered_from_failure=True)
                 return state.copy()
 
+            state.compliance = Compliance.COMPLIANT if result_compliant else Compliance.NON_COMPLIANT
             # We are not stale
-            state.compliance = Compliance.COMPLIANT if deploy_result is DeployResult.DEPLOYED else Compliance.NON_COMPLIANT
-
             # first update state, then send out events
             self._deploying_latest.remove(resource)
-            state.last_deploy_result = deploy_result
+            state.last_handler_run = deploy_result
             state.last_deployed = finished
+            state.last_handler_run_compliant = state.compliance is Compliance.COMPLIANT
 
             # Check if we need to mark a resource as temporarily blocked
             # We only do that if it is not already blocked (Blocked.BLOCKED)
@@ -1278,8 +1532,8 @@ class ResourceScheduler(TaskManager):
                 state.blocked = Blocked.TEMPORARILY_BLOCKED
                 # Remove this resource from the dirty set when we block it
                 self._state.dirty.discard(resource)
-            elif deploy_result is DeployResult.DEPLOYED:
-                # Remove this resource from the dirty set if it is successfully deployed
+            elif deploy_result is HandlerResult.SUCCESSFUL:
+                # Remove this resource from the dirty set if it is successfully deployed (even if it is non-compliant)
                 self._state.dirty.discard(resource)
                 if state.blocked is Blocked.TEMPORARILY_BLOCKED:
                     # For now, we make sure to schedule even TEMPORARILY_BLOCKED resources for repair, just in case we have made
@@ -1369,9 +1623,9 @@ class ResourceScheduler(TaskManager):
             self._work.deploy_with_context(
                 all_listeners,
                 reason=(
-                    f"Deploying because a recovery event was received from {resource_id}"
+                    f"a recovery event was received from {resource_id}"
                     if recovered_from_failure
-                    else f"Deploying because an event was received from {resource_id}"
+                    else f"an event was received from {resource_id}"
                 ),
                 priority=priority,
                 deploying=self._deploying_latest,
@@ -1446,21 +1700,10 @@ class ResourceScheduler(TaskManager):
         dependencies_state = {}
         for dep_id in dependencies:
             resource_state_object: ResourceState = self._state.resource_state[dep_id]
-            match resource_state_object:
-                case ResourceState(compliance=Compliance.UNDEFINED):
-                    dependencies_state[dep_id] = const.ResourceState.undefined
-                case ResourceState(blocked=Blocked.BLOCKED):
-                    dependencies_state[dep_id] = const.ResourceState.skipped_for_undefined
-                case ResourceState(compliance=Compliance.HAS_UPDATE):
-                    dependencies_state[dep_id] = const.ResourceState.available
-                case ResourceState(last_deploy_result=DeployResult.SKIPPED):
-                    dependencies_state[dep_id] = const.ResourceState.skipped
-                case ResourceState(last_deploy_result=DeployResult.DEPLOYED):
-                    dependencies_state[dep_id] = const.ResourceState.deployed
-                case ResourceState(last_deploy_result=DeployResult.FAILED):
-                    dependencies_state[dep_id] = const.ResourceState.failed
-                case _:
-                    raise Exception(f"Failed to parse the resource state for {dep_id}: {resource_state_object}")
+            try:
+                dependencies_state[dep_id] = resource_state_object.to_handler_state()
+            except Exception as e:
+                raise Exception(f"Failed to parse the resource state for {dep_id}: {e}") from e
         return dependencies_state
 
     async def get_resource_state(self) -> SchedulerStatusReport:
@@ -1482,15 +1725,15 @@ class ResourceScheduler(TaskManager):
             :return: A dict mapping each resource to the discrepancies related to it (if any)
             """
             state_translation_table: dict[
-                const.ResourceState, tuple[DeployResult | None, Blocked | None, Compliance | None]
+                const.ResourceState, tuple[HandlerResult | None, Blocked | None, Compliance | None]
             ] = {
                 # A table to translate the old states into the new states
                 # None means don't care, mostly used for values we can't derive from the old state
                 const.ResourceState.unavailable: (None, Blocked.NOT_BLOCKED, Compliance.NON_COMPLIANT),
-                const.ResourceState.skipped: (DeployResult.SKIPPED, None, None),
+                const.ResourceState.skipped: (HandlerResult.SKIPPED, None, None),
                 const.ResourceState.dry: (None, None, None),  # don't care
-                const.ResourceState.deployed: (DeployResult.DEPLOYED, Blocked.NOT_BLOCKED, None),
-                const.ResourceState.failed: (DeployResult.FAILED, Blocked.NOT_BLOCKED, None),
+                const.ResourceState.deployed: (HandlerResult.SUCCESSFUL, Blocked.NOT_BLOCKED, None),
+                const.ResourceState.failed: (HandlerResult.FAILED, Blocked.NOT_BLOCKED, None),
                 const.ResourceState.deploying: (None, Blocked.NOT_BLOCKED, None),
                 const.ResourceState.available: (None, Blocked.NOT_BLOCKED, Compliance.HAS_UPDATE),
                 const.ResourceState.undefined: (None, Blocked.BLOCKED, Compliance.UNDEFINED),
@@ -1540,13 +1783,13 @@ class ResourceScheduler(TaskManager):
 
                 scheduler_resource_state: ResourceState = self._state.resource_state[rid]
                 if db_deploy_result:
-                    if scheduler_resource_state.last_deploy_result != db_deploy_result:
+                    if scheduler_resource_state.last_handler_run != db_deploy_result:
                         resource_discrepancies.append(
                             Discrepancy(
                                 rid=rid,
-                                field="last_deploy_result",
+                                field="last_handler_run",
                                 expected=db_deploy_result,
-                                actual=scheduler_resource_state.last_deploy_result,
+                                actual=scheduler_resource_state.last_handler_run,
                             )
                         )
                 if db_blocked_status:
@@ -1615,7 +1858,7 @@ class ResourceScheduler(TaskManager):
                     return report_model_version_mismatch(latest_model.version)
 
                 resource_states_in_db: Mapping[ResourceIdStr, const.ResourceState]
-                latest_version, resource_states_in_db = await data.Resource.get_resource_states_latest_version(
+                latest_version, resource_states_in_db = await data.Resource.get_latest_resource_states(
                     env=self.environment, connection=connection
                 )
                 if latest_version != self._state.version:
@@ -1628,3 +1871,21 @@ class ResourceScheduler(TaskManager):
                 resource_states=resource_states_in_db,
                 discrepancies=discrepancy_map,
             )
+
+    async def suspend_deployments(self, reason: str) -> None:
+        """
+        Suspend all agent operations. All other scheduler functionality remains active.
+        """
+        LOGGER.info("Suspending all deployment operations: %s", reason)
+        self._deployment_suspended = True
+        await asyncio.gather(*[worker.stop() for worker in self._workers.values()])
+        self._work.add_poison_pill_to_agent_queues(reason=reason)
+        await asyncio.gather(*[worker.join() for worker in self._workers.values()])
+
+    async def resume_deployments(self) -> None:
+        """
+        Resume all agent operations.
+        """
+        LOGGER.info("Resuming all deployment operations.")
+        self._deployment_suspended = False
+        await self.refresh_all_agent_states_from_db()

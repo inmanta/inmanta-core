@@ -33,8 +33,15 @@ from inmanta.command import ShowUsageException
 from inmanta.compiler.config import feature_compiler_cache
 from inmanta.config import Config
 from inmanta.const import INMANTA_REMOVED_SET_ID
-from inmanta.data import AUTO_DEPLOY
-from utils import v1_module_from_template
+from inmanta.data import (
+    AUTO_DEPLOY,
+    ENVIRONMENT_METRICS_RETENTION,
+    NOTIFICATION_RETENTION,
+    RESOURCE_ACTION_LOGS_RETENTION,
+    model,
+)
+from inmanta.data.model import PipConfig
+from utils import module_from_template
 
 
 def app(args):
@@ -63,6 +70,7 @@ async def install_project(python_env: env.PythonEnvironment, project_dir: py.pat
         python_env.python_path,
         "-m",
         "inmanta.app",
+        "-Xvvv",  # for assert failure messages
         "project",
         "install",
     ]
@@ -70,10 +78,10 @@ async def install_project(python_env: env.PythonEnvironment, project_dir: py.pat
         *args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(project_dir)
     )
     try:
-        (stdout, stderr) = await asyncio.wait_for(process.communicate(), timeout=30)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
     except asyncio.TimeoutError as e:
         process.kill()
-        (stdout, stderr) = await process.communicate()
+        stdout, stderr = await process.communicate()
         print(stdout.decode())
         print(stderr.decode())
         raise e
@@ -116,7 +124,7 @@ def test_help_sub(inmanta_config, capsys):
     # check subcommands list
     assert "export" not in out
     # check subcommands help
-    assert "freeze" in out
+    assert "build" in out
 
 
 def test_feature_flags(inmanta_config, capsys):
@@ -167,34 +175,42 @@ async def test_export(
     result = await client.environment_settings_set(tid=environment, id=AUTO_DEPLOY, value=True)
     assert result.code == 200
 
+    # Put settings in-place to test the export of the environment settings in the project.yml file
+    result = await client.environment_settings_set(tid=environment, id=RESOURCE_ACTION_LOGS_RETENTION, value=5)
+    assert result.code == 200
+    result = await client.environment_setting_get(tid=environment, id=ENVIRONMENT_METRICS_RETENTION)
+    assert result.code == 200
+    assert result.result["data"]["settings"][ENVIRONMENT_METRICS_RETENTION] == 336
+    result = await client.environment_setting_get(tid=environment, id=NOTIFICATION_RETENTION)
+    assert result.code == 200
+    assert result.result["data"]["settings"][NOTIFICATION_RETENTION] == 365
+
     workspace = tmpdir.mkdir("tmp")
     path_main_file = workspace.join("main.cf")
     path_project_yml_file = workspace.join("project.yml")
     path_config_file = workspace.join(".inmanta")
     libs_dir = workspace.join("libs")
 
-    path_project_yml_file.write(
-        f"""
+    path_project_yml_file.write(f"""
 name: testproject
 modulepath: {libs_dir}
 downloadpath: {libs_dir}
 repo: https://github.com/inmanta/
-"""
-    )
+environment_settings:
+    {ENVIRONMENT_METRICS_RETENTION}: 100
+    {NOTIFICATION_RETENTION}: 200
+""")
 
     # Use non-default agent to make sure the resource can be checked in the 'deploying' state.
     # Using the internal default agent might trigger a race condition where the 'success' state
     # is reached because the resource actually gets deployed.
 
-    path_main_file.write(
-        """
+    path_main_file.write("""
 import std::testing
 std::testing::NullResource(name="test", agentname="non_existing_agent")
-"""
-    )
+""")
 
-    path_config_file.write(
-        f"""
+    path_config_file.write(f"""
 [compiler_rest_transport]
 {'host=' + server_host if not set_server else ''}
 {'port=' + str(server_port) if not set_port else ''}
@@ -202,8 +218,7 @@ std::testing::NullResource(name="test", agentname="non_existing_agent")
 [cmdline_rest_transport]
 {'host=' + server_host if not set_server else ''}
 {'port=' + str(server_port) if not set_port else ''}
-"""
-    )
+""")
 
     await install_project(tmpvenv_active_inherit, workspace)
 
@@ -241,10 +256,30 @@ std::testing::NullResource(name="test", agentname="non_existing_agent")
     # wait for release by auto release
     await clienthelper.wait_for_released(None)
 
+    # Verify that the environment settings were updated correctly
+    result = await client.environment_setting_get(tid=environment, id=RESOURCE_ACTION_LOGS_RETENTION)
+    assert result.code == 200
+    # This setting is not present in the project.yml file, so it should be changed.
+    assert result.result["data"]["settings"][RESOURCE_ACTION_LOGS_RETENTION] == 5
+    result = await client.environment_setting_get(tid=environment, id=ENVIRONMENT_METRICS_RETENTION)
+    assert result.code == 200
+    assert result.result["data"]["settings"][ENVIRONMENT_METRICS_RETENTION] == 100
+    result = await client.environment_setting_get(tid=environment, id=NOTIFICATION_RETENTION)
+    assert result.code == 200
+    assert result.result["data"]["settings"][NOTIFICATION_RETENTION] == 200
+    result = await client.environment_settings_list(tid=environment)
+    for setting_name, s in result.result["data"]["definition"].items():
+        if setting_name in {ENVIRONMENT_METRICS_RETENTION, NOTIFICATION_RETENTION}:
+            assert s["protected"]
+            assert model.ProtectedBy(s["protected_by"]) == model.ProtectedBy.project_yml
+        else:
+            assert not s["protected"]
+            assert s["protected_by"] is None
+
     shutil.rmtree(workspace)
 
 
-async def test_export_with_specific_export_plugin(tmpvenv_active_inherit: env.VirtualEnv, tmpdir, client):
+async def test_export_with_specific_export_plugin(tmpvenv_active_inherit: env.VirtualEnv, tmpdir, client, modules_v2_dir: str):
     server_port = Config.get("client_rest_transport", "port")
     server_host = Config.get("client_rest_transport", "host", "localhost")
     result = await client.create_project("test")
@@ -254,52 +289,33 @@ async def test_export_with_specific_export_plugin(tmpvenv_active_inherit: env.Vi
     assert result.code == 200
     env_id = result.result["environment"]["id"]
     workspace = tmpdir.mkdir("tmp")
-    libs_dir = workspace.join("libs")
 
     # project.yml
     path_project_yml_file = workspace.join("project.yml")
-    path_project_yml_file.write(
-        f"""
+    path_project_yml_file.write("""
 name: testproject
-modulepath: {libs_dir}
-downloadpath: {libs_dir}
-repo: https://github.com/inmanta/
-"""
-    )
+pip:
+    use_system_config: true
+""")
 
     # main.cf
     path_main_file = workspace.join("main.cf")
     path_main_file.write("import test")
 
-    # test module
-    module_dir = libs_dir.join("test")
-    os.makedirs(module_dir)
-
-    # Module.yml
-    module_yml_file = module_dir.join("module.yml")
-    module_yml_file.write(
-        """
-name: test
-license: test
-version: 1.0.0
-    """
-    )
-
     # .inmanta
     dot_inmanta_cfg_file = workspace.join(".inmanta")
-    dot_inmanta_cfg_file.write(
-        """
+    dot_inmanta_cfg_file.write("""
 [config]
 export=other_exporter
-    """
-    )
+    """)
 
-    # plugin/__init__.py
-    plugins_dir = module_dir.join("plugins")
-    os.makedirs(plugins_dir)
-    init_file = plugins_dir.join("__init__.py")
-    init_file.write(
-        """
+    # test module
+    module_from_template(
+        source_dir=os.path.join(modules_v2_dir, "minimalv2module"),
+        dest_dir=str(tmpdir.join("test")),
+        new_name="test",
+        new_content_init_cf="",
+        new_content_init_py="""
 from inmanta.export import export, Exporter
 
 @export("test_exporter")
@@ -309,14 +325,10 @@ def test_exporter(exporter: Exporter) -> None:
 @export("other_exporter")
 def other_exporter(exporter: Exporter) -> None:
     print("other_exporter ran")
-    """
+""",
+        install=True,
+        pip_config=PipConfig(use_system_config=True),
     )
-
-    # model/_init.cf
-    model_dir = module_dir.join("model")
-    os.makedirs(model_dir)
-    init_cf_file = model_dir.join("_init.cf")
-    init_cf_file.write("")
 
     await install_project(tmpvenv_active_inherit, workspace)
 
@@ -339,7 +351,7 @@ def other_exporter(exporter: Exporter) -> None:
 
     process = await subprocess.create_subprocess_exec(*args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        (stdout, stderr) = await asyncio.wait_for(process.communicate(), timeout=30)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
     except asyncio.TimeoutError as e:
         process.kill()
         await process.communicate()
@@ -353,18 +365,16 @@ def other_exporter(exporter: Exporter) -> None:
 
     # ## Failure
 
-    path_main_file.write(
-        """import test
+    path_main_file.write("""import test
 
 vm1=std::Host(name="non-existing-machine", os=std::linux)
 
 vm1.name = "other"
-"""
-    )
+""")
 
     process = await subprocess.create_subprocess_exec(*args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        (stdout, stderr) = await asyncio.wait_for(process.communicate(), timeout=30)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
     except asyncio.TimeoutError as e:
         process.kill()
         await process.communicate()
@@ -396,22 +406,18 @@ async def test_export_without_environment(tmpdir, server, client, push_method):
     path_project_yml_file = workspace.join("project.yml")
     libs_dir = workspace.join("libs")
 
-    path_project_yml_file.write(
-        f"""
+    path_project_yml_file.write(f"""
 name: testproject
 modulepath: {libs_dir}
 downloadpath: {libs_dir}
 repo: https://github.com/inmanta/
-"""
-    )
+""")
 
-    path_main_file.write(
-        """
+    path_main_file.write("""
 import std::testing
 
 std::testing::NullResource(name="test")
-"""
-    )
+""")
 
     os.chdir(workspace)
 
@@ -452,7 +458,7 @@ async def test_export_invalid_argument_combination() -> None:
     args = [sys.executable, "-m", "inmanta.app", "export", "--delete-resource-set", "test"]
     process = await subprocess.create_subprocess_exec(*args, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
-        (stdout, stderr) = await asyncio.wait_for(process.communicate(), timeout=5)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=5)
     except asyncio.TimeoutError as e:
         process.kill()
         await process.communicate()
@@ -471,7 +477,7 @@ async def test_export_invalid_argument_combination() -> None:
     env = {INMANTA_REMOVED_SET_ID: "a b c"}
     process = await subprocess.create_subprocess_exec(*args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     try:
-        (stdout, stderr) = await asyncio.wait_for(process.communicate(), timeout=5)
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=5)
     except asyncio.TimeoutError as e:
         process.kill()
         await process.communicate()
@@ -486,7 +492,7 @@ async def test_logger_name_in_compiler_exporter_output(
     server,
     environment: str,
     tmpvenv_active_inherit: env.VirtualEnv,
-    modules_dir: str,
+    modules_v2_dir: str,
     tmpdir,
     monkeypatch,
     set_keep_logger_names_option: bool,
@@ -498,12 +504,10 @@ async def test_logger_name_in_compiler_exporter_output(
     * exporter: For log lines produced by the exporter.
     * <name-of-module>: For log lines produced by a specific module and the name of the logger was set to __name__.
     """
-    v1_template_path: str = os.path.join(modules_dir, "minimalv1module")
     mod_name = "mymod"
-    libs_dir = os.path.join(tmpdir, "libs")
-    v1_module_from_template(
-        source_dir=v1_template_path,
-        dest_dir=os.path.join(libs_dir, mod_name),
+    module_from_template(
+        source_dir=os.path.join(modules_v2_dir, "minimalv2module"),
+        dest_dir=os.path.join(tmpdir, mod_name),
         new_name=mod_name,
         new_content_init_cf="",
         new_content_init_py=textwrap.dedent(
@@ -518,29 +522,22 @@ async def test_logger_name_in_compiler_exporter_output(
                     LOGGER.info("test")
             """,
         ),
+        install=True,
+        pip_config=PipConfig(use_system_config=True),
     )
 
     path_project_yml_file = tmpdir.join("project.yml")
-    path_project_yml_file.write(
-        textwrap.dedent(
-            f"""
+    path_project_yml_file.write(textwrap.dedent("""
                 name: testproject
-                modulepath: {libs_dir}
-                downloadpath: {libs_dir}
-                repo: https://github.com/inmanta/
-            """
-        )
-    )
+                pip:
+                    use_system_config: true
+            """))
 
     path_main_cf = tmpdir.join("main.cf")
-    path_main_cf.write(
-        textwrap.dedent(
-            """
+    path_main_cf.write(textwrap.dedent("""
                 import mymod
                 mymod::test_plugin()
-            """
-        )
-    )
+            """))
 
     await install_project(python_env=tmpvenv_active_inherit, project_dir=tmpdir)
 
@@ -557,7 +554,7 @@ async def test_logger_name_in_compiler_exporter_output(
         *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, cwd=tmpdir
     )
     try:
-        (stdout, _) = await asyncio.wait_for(process.communicate(), timeout=30)
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=30)
     except asyncio.TimeoutError as e:
         process.kill()
         await process.communicate()
@@ -591,7 +588,7 @@ async def test_logger_name_in_compiler_exporter_output(
         *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, cwd=tmpdir
     )
     try:
-        (stdout, _) = await asyncio.wait_for(process.communicate(), timeout=30)
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=30)
     except asyncio.TimeoutError as e:
         process.kill()
         await process.communicate()

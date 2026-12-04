@@ -18,6 +18,7 @@ Contact: code@inmanta.com
 
 import inspect
 import json
+import logging
 import re
 from typing import Callable, Optional, Union
 
@@ -25,7 +26,6 @@ from pydantic import ConfigDict
 from typing_inspect import get_args, get_origin, is_generic_type
 
 from inmanta import util
-from inmanta.data.model import BaseModel
 from inmanta.protocol.common import ArgOption, MethodProperties, ReturnValue, UrlMethod
 from inmanta.protocol.openapi.model import (
     Components,
@@ -33,7 +33,6 @@ from inmanta.protocol.openapi.model import (
     Info,
     MediaType,
     OpenAPI,
-    OpenApiDataTypes,
     Operation,
     Parameter,
     ParameterType,
@@ -42,11 +41,18 @@ from inmanta.protocol.openapi.model import (
     RequestBody,
     Response,
     Schema,
+    Scope,
+    SecurityScheme,
+    SecuritySchemeName,
     Server,
 )
 from inmanta.server import config
 from inmanta.server.extensions import FeatureManager
-from inmanta.types import ReturnTypes
+from inmanta.types import BaseModel, ReturnTypes
+
+LOGGER = logging.getLogger(__name__)
+
+OPENAPI_VERSION = "3.1.0"
 
 
 def openapi_json_encoder(o: object) -> Union[ReturnTypes, util.JSONSerializable]:
@@ -73,25 +79,40 @@ class OpenApiConverter:
         return [
             Server(
                 url=f"{protocol}://{server_address}:{bind_port}/",
-            )
+            ),
+            Server(url="/"),  # Generic server, working even if the swagger is behind a reverse proxy
         ]
 
     def _get_inmanta_version(self) -> Optional[str]:
         metadata = self.feature_manager.get_product_metadata()
         return metadata.version
 
-    def generate_openapi_definition(self) -> OpenAPI:
+    def generate_openapi_definition(self, *, swagger_description: str | None = None) -> OpenAPI:
         version = self._get_inmanta_version()
-        info = Info(title="Inmanta Service Orchestrator", version=version if version else "")
+        info = Info(title="Inmanta Service Orchestrator", version=version if version else "", description=swagger_description)
         servers = self._collect_server_information()
         paths = {}
         for path, methods in self.global_url_map.items():
             api_methods = self._filter_api_methods(methods)
             if len(api_methods) > 0:
-                path_in_openapi_format = self._format_path(path)
-                path_item = self._extract_operations_from_methods(api_methods, path_in_openapi_format)
-                paths[path_in_openapi_format] = path_item
-        return OpenAPI(openapi="3.0.2", info=info, paths=paths, servers=servers, components=self.type_converter.components)
+                url_method: UrlMethod = next(iter(methods.values()))
+                parameterized_path: str = url_method.get_openapi_path()
+                path_item = self._extract_operations_from_methods(api_methods, parameterized_path)
+                paths[parameterized_path] = path_item
+        security: list[dict[SecuritySchemeName, list[Scope]]] | None = (
+            # Set the security scheme globally for all endpoints.
+            [{schema_name: []} for schema_name in self.type_converter.components.securitySchemes]
+            if self.type_converter.components.securitySchemes
+            else None
+        )
+        return OpenAPI(
+            openapi=OPENAPI_VERSION,
+            info=info,
+            paths=paths,
+            servers=servers,
+            components=self.type_converter.components,
+            security=security,
+        )
 
     def _filter_api_methods(self, methods: dict[str, UrlMethod]) -> dict[str, UrlMethod]:
         return {
@@ -99,9 +120,6 @@ class OpenApiConverter:
             for method_name, url_method in methods.items()
             if "api" in url_method.properties.client_types
         }
-
-    def _format_path(self, path: str) -> str:
-        return path.replace("(?P<", "{").replace(">[^/]+)", "}")
 
     def _extract_operations_from_methods(self, api_methods: dict[str, UrlMethod], path: str) -> PathItem:
         path_item = PathItem()
@@ -111,8 +129,8 @@ class OpenApiConverter:
             path_item.__setattr__(http_method_name.lower(), operation)
         return path_item
 
-    def generate_openapi_json(self) -> str:
-        openapi = self.generate_openapi_definition()
+    def generate_openapi_json(self, *, swagger_description: str | None = None) -> str:
+        openapi = self.generate_openapi_definition(swagger_description=swagger_description)
 
         return json.dumps(openapi, default=openapi_json_encoder)
 
@@ -126,8 +144,8 @@ class OpenApiConverter:
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <script src="//unpkg.com/swagger-ui-dist@^4.11.1/swagger-ui-bundle.js"></script>
-        <link rel="stylesheet" href="//unpkg.com/swagger-ui-dist@^4.11.1/swagger-ui.css" />
+        <script src="//unpkg.com/swagger-ui-dist@^5.31.1/swagger-ui-bundle.js"></script>
+        <link rel="stylesheet" href="//unpkg.com/swagger-ui-dist@^5.31.1/swagger-ui.css" />
         <title>Inmanta Service Orchestrator API</title>
     </head>
     <body>
@@ -137,6 +155,7 @@ class OpenApiConverter:
               SwaggerUIBundle({{
                 spec: {openapi_spec},
                 dom_id: '#swagger-ui',
+                displayOperationId: true,
                 presets: [
                   SwaggerUIBundle.presets.apis
                 ],
@@ -156,10 +175,22 @@ class OpenApiTypeConverter:
     """
 
     def __init__(self) -> None:
-        self.components = Components(schemas={})
+        self.components = Components(schemas={}, securitySchemes=self._get_security_schemes())
         self._pydantic_ref_key = "$defs"
         self.openapi_ref_prefix = "#/components/schemas/"
         self._ref_regex = re.compile(re.escape(self.openapi_ref_prefix) + r"(.*)")
+
+    def _get_security_schemes(self) -> dict[SecuritySchemeName, SecurityScheme] | None:
+        if config.server_enable_auth.get():
+            return {
+                "bearerAuth": SecurityScheme(
+                    type="http",
+                    scheme="bearer",
+                    bearerFormat="JWT",
+                )
+            }
+        else:
+            return None
 
     def get_openapi_type_of_parameter(self, parameter_type: inspect.Parameter) -> Schema:
         schema = self.get_openapi_type(parameter_type.annotation)
@@ -177,69 +208,9 @@ class OpenApiTypeConverter:
             definitions: dict[str, dict[str, object]] = schema.pop(self._pydantic_ref_key)
             if self.components.schemas is not None:
                 for key, definition in definitions.items():
-                    patched_definition = self._handle_pydantic_model_recursively(definition)
-                    self.components.schemas[key] = Schema(**patched_definition)
+                    self.components.schemas[key] = Schema.model_validate(definition)
 
-        schema = self._handle_pydantic_model_recursively(schema)
-        return Schema(**schema)
-
-    def _handle_pydantic_model_recursively(self, definition: dict[str, object]) -> dict[str, object]:
-        """
-        The json-schema is not 1-to-1 compatible with the OpenAPI schema. This method patches the
-        given json-schema as such that it becomes compatible with the OpenAPI schema.
-        """
-        # Recursive calls
-        if definition.get("properties") is not None:
-            properties = definition["properties"]
-            for property_name in list(properties.keys()):
-                properties[property_name] = self._handle_pydantic_model_recursively(properties[property_name])
-        if definition.get("additionalProperties") is not None and isinstance(definition["additionalProperties"], dict):
-            definition["additionalProperties"] = self._handle_pydantic_model_recursively(definition["additionalProperties"])
-        if definition.get("items") is not None:
-            definition["items"] = self._handle_pydantic_model_recursively(definition["items"])
-        for attr_name in ["anyOf", "allOf", "oneOf"]:
-            if definition.get(attr_name) is not None:
-                for i in range(len(definition[attr_name])):
-                    definition[attr_name][i] = self._handle_pydantic_model_recursively(definition[attr_name][i])
-
-        definition = self._convert_const_to_enum(definition)
-        definition = self._add_type_field_to_enum_value(definition)
-        return definition
-
-    def _convert_const_to_enum(self, definition: dict[str, object]) -> dict[str, object]:
-        """
-        The 'const' field, which is part of the JSON schema, is not part of the OpenAPI schema.
-        We convert the 'const' field into an 'enum' field here to make sure the constant value
-        of the parameter is available in the OpenAPI schema.
-        """
-        if definition.get("enum") is not None:
-            # The enum field is already populated
-            return definition
-        if definition.get("const") is not None:
-            definition["enum"] = [str(definition["const"])]
-            del definition["const"]
-        return definition
-
-    def _add_type_field_to_enum_value(self, definition: dict[str, object]) -> dict[str, object]:
-        """
-        When pydantic converts a Python Enum type to its corresponding json schema, it doesn't
-        populate the type field. This way the rendered API documentation doesn't include all possible
-        enum values. This method makes sure that the type attribute of an enum is always populated.
-        """
-        if definition.get("enum") is not None:
-            if not definition.get("type"):
-                # Convert Python type to a type known by OpenAPI
-                if all(isinstance(e, bool) for e in definition["enum"]):
-                    definition["type"] = OpenApiDataTypes.BOOLEAN.value
-                elif all(isinstance(e, int) for e in definition["enum"]):
-                    definition["type"] = OpenApiDataTypes.INTEGER.value
-                elif all(isinstance(e, float) or isinstance(e, int) for e in definition["enum"]):
-                    definition["type"] = OpenApiDataTypes.NUMBER.value
-                else:
-                    definition["type"] = OpenApiDataTypes.STRING.value
-            # OpenAPI expects enum values to be strings
-            definition["enum"] = [str(e) for e in definition["enum"]]
-        return definition
+        return Schema.model_validate(schema)
 
     def get_openapi_type(self, type_annotation: type) -> Schema:
         class Sub(BaseModel):
@@ -440,7 +411,6 @@ class OperationHandler:
             extra_params = {}
 
         tags = self._get_tags_of_operation(url_method)
-
         return Operation(
             responses=responses,
             operationId=url_method.method_name,
@@ -478,16 +448,20 @@ class OperationHandler:
     def _build_return_value_wrapper(self, url_method_properties: MethodProperties) -> Optional[dict[str, MediaType]]:
         return_type = inspect.signature(url_method_properties.function).return_annotation
 
-        if return_type is None or return_type == inspect.Signature.empty:
+        if (
+            return_type is None
+            or return_type == inspect.Signature.empty
+            or not url_method_properties.include_response_in_docs_swagger
+        ):
             return None
 
         return_properties: Optional[dict[str, Schema]] = None
 
         if return_type == ReturnValue or is_generic_type(return_type) and get_origin(return_type) == ReturnValue:
             # Dealing with the special case of ReturnValue[...]
-            links_type = self.type_converter.get_openapi_type(dict[str, str])
-            links_type.title = "Links"
-            links_type.nullable = True
+            links_type = Schema(
+                title="Links", anyOf=[self.type_converter.get_openapi_type(dict[str, str]), Schema(type="null")]
+            )
 
             warnings_type = self.type_converter.get_openapi_type(list[str])
             warnings_type.title = "Warnings"
@@ -496,11 +470,7 @@ class OperationHandler:
                 "links": links_type,
                 "metadata": Schema(
                     title="Metadata",
-                    nullable=True,
-                    type="object",
-                    properties={
-                        "warnings": warnings_type,
-                    },
+                    anyOf=[Schema(type="object", properties={"warnings": warnings_type}), Schema(type="null")],
                 ),
             }
 

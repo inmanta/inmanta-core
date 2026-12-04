@@ -17,9 +17,12 @@ Contact: code@inmanta.com
 """
 
 import os.path
+import re
+import textwrap
 
 import pytest
 
+import utils
 from inmanta import compiler
 from inmanta.ast import (
     AttributeException,
@@ -30,6 +33,7 @@ from inmanta.ast import (
     WrappingRuntimeException,
 )
 from inmanta.compiler.help.explainer import DataclassExplainer
+from inmanta.env import LocalPackagePath
 
 
 def test_dataclass_positive(snippetcompiler):
@@ -110,8 +114,28 @@ else:
 end
 dataclasses::is_odd_string(hs.thestring)
 
+# A dataclass instance that is still waiting for its values when the plugin is called.
+# Plugins need to be able to reschedule when not all values are present yet. This includes when we try to construct a
+# dataclass instance for which not all values are there yet. This scenario verifies the absence of a bug that was
+# discovered in the `Union` type during #8946
+lazy_vm = dataclasses::Virtualmachine()
+dataclasses::dc_union(lazy_vm)
+if true: if true:
+    # nest the assignments to make sure the plugin is called before this is executed
+    lazy_vm.name = "lazy_vm"
+    lazy_vm.os = {}
+    lazy_vm.ram = null
+    lazy_vm.cpus = {}
+    lazy_vm.disk = []
+    lazy_vm.slots = null
+end end
+
+# simple inheritance
+simple_dc = dataclasses::create_simple_dc()
+assert = true
+assert = simple_dc.n == 42
 """,
-        ministd=True,
+        autostd=True,
     )
     compiler.do_compile()
 
@@ -121,7 +145,7 @@ def test_dataclass_load_bad(snippetcompiler):
         """
 import dataclasses::bad_sub
 """,
-        ministd=True,
+        autostd=True,
     )
     with pytest.raises(DataClassException, match="Dataclasses must have a python counterpart that is a frozen dataclass"):
         compiler.do_compile()
@@ -132,7 +156,7 @@ def test_dataclass_load_bad_fields(snippetcompiler):
         """
 import dataclasses::bad_sub_fields
 """,
-        ministd=True,
+        autostd=True,
     )
     error_first_line_regex = "The dataclass dataclasses::bad_sub_fields::Virtualmachine defined at .*/bad_sub_fields.* does "
     "not match the corresponding python dataclass at .*/bad_sub_fields.*. 7 errors:"
@@ -164,8 +188,7 @@ import dataclasses::bad_sub_fields
 
     # explainer
     explanation = DataclassExplainer().explain(e.value)[0]
-    assert (
-        """To update the python class, add the following code to inmanta_plugins.dataclasses.bad_sub_fields.Virtualmachine:
+    assert """To update the python class, add the following code to inmanta_plugins.dataclasses.bad_sub_fields.Virtualmachine:
 
 import dataclasses
 
@@ -179,12 +202,9 @@ class Virtualmachine:
    ot: list[str]
    other: dict[str, object]
    ram: int
-"""
-        in explanation
-    )
+""" in explanation
 
-    assert (
-        """entity Virtualmachine extends std::Dataclass:
+    assert """entity Virtualmachine extends std::Dataclass:
    \"""Python comment\"""
    int cpus
    ERROR disk
@@ -193,9 +213,7 @@ class Virtualmachine:
    string[] os
    int ot
    dict other
-end"""
-        in explanation
-    )
+end""" in explanation
 
 
 def test_dataclass_type_check(snippetcompiler):
@@ -205,7 +223,7 @@ import dataclasses
 
 # Construct in model
 two = dataclasses::eat_vm("test")""",
-        ministd=True,
+        autostd=True,
     )
 
     with pytest.raises(
@@ -223,7 +241,7 @@ import dataclasses
 
 # Construct in model
 two = dataclasses::make_bad_virtual_machine()""",
-        ministd=True,
+        autostd=True,
     )
     with pytest.raises(WrappingRuntimeException, match="Exception in plugin dataclasses::make_bad_virtual_machine") as e:
         compiler.do_compile()
@@ -247,12 +265,12 @@ it = dataclasses::return_any()
 a=it.name
 a= "Test"
 """,
-        ministd=True,
+        autostd=True,
     )
     compiler.do_compile()
 
 
-def test_docs(snippetcompiler):
+def test_docs(snippetcompiler, modules_v2_dir: str, tmp_path) -> None:
     base_path = os.path.join(os.path.dirname(__file__), "..", "..", "docs", "model_developers", "examples")
     if not os.path.exists(base_path):
         pytest.skip("Documentation not found")
@@ -262,9 +280,127 @@ def test_docs(snippetcompiler):
             return fh.read()
 
     def run_for_example(name: str) -> None:
-        snippetcompiler.create_module(f"datatest{name}", read_file(f"dataclass_{name}.cf"), read_file(f"dataclass_{name}.py"))
-        snippetcompiler.setup_for_snippet(f"import datatest{name}", autostd=True)
+        module_name = f"datatest{name}"
+        module_dir = str(tmp_path / module_name)
+        utils.module_from_template(
+            os.path.join(modules_v2_dir, "minimalv2module"),
+            module_dir,
+            new_name=module_name,
+            new_content_init_cf=read_file(f"dataclass_{name}.cf"),
+            new_content_init_py=read_file(f"dataclass_{name}.py"),
+        )
+        snippetcompiler.setup_for_snippet(
+            f"import {module_name}", autostd=True, install_v2_modules=[LocalPackagePath(path=module_dir)]
+        )
         compiler.do_compile()
 
     run_for_example("1")
     run_for_example("2")
+
+
+def test_dataclass_plugin_boundary_null(snippetcompiler):
+    """
+    Verify null conversion for dataclass fields on the plugin boundary.
+    """
+    snippetcompiler.setup_for_snippet(
+        """\
+import dataclasses
+
+x = dataclasses::NullableDC(n=1)
+y = dataclasses::NullableDC(n=null)
+z = dataclasses::CollectionDC(l=[1, null, 3], d={"one": 1, "null": null})
+
+dataclasses::takes_nullable_dc(x)
+dataclasses::takes_nullable_dc(y)
+dataclasses::takes_collection_dc(z)
+        """,
+        autostd=True,
+    )
+
+    compiler.do_compile()
+
+
+def test_dataclass_plugin_boundary_unknown(snippetcompiler):
+    """
+    Verify that unknowns are rejected in dataclass fields on the plugin boundary.
+    """
+
+    e: PluginTypeException
+
+    # - unknown nested in list
+    snippetcompiler.setup_for_snippet(
+        """\
+import dataclasses
+import tests
+
+x = dataclasses::NullableDC(n=tests::unknown())
+
+dataclasses::takes_nullable_dc(x)
+        """,
+        autostd=True,
+    )
+    with pytest.raises(PluginTypeException) as exc_info:
+        compiler.do_compile()
+    e = exc_info.value
+    msg: str = e.format_trace()
+    match = re.fullmatch(
+        textwrap.dedent("""\
+            Value dataclasses::NullableDC [0-9a-f]* for argument v of plugin dataclasses::takes_nullable_dc has incompatible type. Expected type: dataclasses::NullableDC \\(reported in dataclasses::takes_nullable_dc\\(x\\) \\([\\w/]*/main.cf:6:1\\)\\)
+            caused by:
+            Encountered unknown in field 'n'. Unknowns are not currently supported in dataclass instances in the Python domain. \\(reported in dataclasses::takes_nullable_dc\\(x\\) \\([\\w/]*/main.cf:6:1\\)\\)
+            """).rstrip(),  # noqa: E501
+        msg,
+    )
+    assert match is not None, msg
+
+    # same with unknown in list
+    snippetcompiler.setup_for_snippet(
+        """\
+import dataclasses
+import tests
+
+x = dataclasses::CollectionDC(l=[tests::unknown()], d={})
+
+dataclasses::takes_collection_dc(x)
+        """,
+        autostd=True,
+    )
+    with pytest.raises(PluginTypeException) as exc_info:
+        compiler.do_compile()
+    e = exc_info.value
+    msg: str = e.format_trace()
+    match = re.fullmatch(
+        textwrap.dedent("""\
+            Value dataclasses::CollectionDC [0-9a-f]* for argument v of plugin dataclasses::takes_collection_dc has incompatible type. Expected type: dataclasses::CollectionDC \\(reported in dataclasses::takes_collection_dc\\(x\\) \\([\\w/]*/main.cf:6:1\\)\\)
+            caused by:
+            Encountered unknown in field 'l'. Unknowns are not currently supported in dataclass instances in the Python domain. \\(reported in dataclasses::takes_collection_dc\\(x\\) \\([\\w/]*/main.cf:6:1\\)\\)
+            """).rstrip(),  # noqa: E501
+        msg,
+    )
+    assert match is not None, msg
+
+    # same with unknown in dict
+    snippetcompiler.setup_for_snippet(
+        """\
+import dataclasses
+import tests
+
+x = dataclasses::CollectionDC(l=[], d={"hello": tests::unknown()})
+
+dataclasses::takes_collection_dc(x)
+        """,
+        autostd=True,
+    )
+    with pytest.raises(PluginTypeException) as exc_info:
+        compiler.do_compile()
+    e = exc_info.value
+    msg: str = e.format_trace()
+    match = re.fullmatch(
+        textwrap.dedent("""\
+            Value dataclasses::CollectionDC [0-9a-f]* for argument v of plugin dataclasses::takes_collection_dc has incompatible type. Expected type: dataclasses::CollectionDC \\(reported in dataclasses::takes_collection_dc\\(x\\) \\([\\w/]*/main.cf:6:1\\)\\)
+            caused by:
+            Encountered unknown in field 'd'. Unknowns are not currently supported in dataclass instances in the Python domain. \\(reported in dataclasses::takes_collection_dc\\(x\\) \\([\\w/]*/main.cf:6:1\\)\\)
+            """).rstrip(),  # noqa: E501
+        msg,
+    )
+    assert match is not None, msg

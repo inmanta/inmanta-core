@@ -17,14 +17,14 @@ Contact: code@inmanta.com
 """
 
 import inspect
-from typing import Callable, Optional, TypeVar, Union
+from collections.abc import Callable
+from typing import Optional, TypeVar, Union
 
-from inmanta import const
-from inmanta.types import Apireturn, HandlerType, MethodType
+from inmanta import const, types
 
 from . import common
 
-FuncT = TypeVar("FuncT", bound=HandlerType)
+FuncT = TypeVar("FuncT", bound=types.HandlerType)
 
 
 class handle:
@@ -32,12 +32,12 @@ class handle:
     Decorator for subclasses of an endpoint to handle protocol methods
 
     :param method: A subclass of method that defines the method
-    :param api_version: When specific this handler is only associated with a method of the specific api version. If the
-                        version is not defined, the handler is not associated with a rest endpoint.
-    :param kwargs: Map arguments in the message from one name to an other
+    :param api_version: When specified, this handler is only associated with a method of the given api version. If
+                        omitted, the handler is associated with every api version exposed by the method.
+    :param kwargs: Map arguments in the message from one name to another
     """
 
-    def __init__(self, method: Callable[..., Apireturn], api_version: Optional[int] = None, **kwargs: str) -> None:
+    def __init__(self, method: Callable[..., types.MethodReturn], api_version: Optional[int] = None, **kwargs: str) -> None:
         self.method = method
         self.mapping: dict[str, str] = kwargs
         self._api_version = api_version
@@ -55,10 +55,10 @@ class handle:
         return function
 
 
-MethodT = TypeVar("MethodT", bound=MethodType)
+MethodT = TypeVar("MethodT", bound=types.MethodType)
 
 
-def method(
+def method[C: Callable](
     path: str,
     operation: str = "POST",
     reply: bool = True,
@@ -67,14 +67,13 @@ def method(
     server_agent: bool = False,
     api: Optional[bool] = None,
     agent_server: bool = False,
-    validate_sid: Optional[bool] = None,
     client_types: list[const.ClientType] = [const.ClientType.api],
     api_version: int = 1,
     api_prefix: str = "api",
     envelope: bool = False,
     envelope_key: str = const.ENVELOPE_KEY,
     enforce_auth: bool = True,
-) -> Callable[..., Callable]:
+) -> Callable[[C], C]:
     """
     Decorator to identify a method as a RPC call. The arguments of the decorator are used by each transport to build
     and model the protocol.
@@ -86,7 +85,6 @@ def method(
     :param api: This is a call from the client to the Server (True if not server_agent and not agent_server).
     :param server_agent: This is a call from the Server to the Agent (reverse http channel through long poll).
     :param agent_server: This is a call from the Agent to the Server.
-    :param validate_sid: This call requires a valid session, true by default if agent_server and not api
     :param client_types: The allowed client types for this call.
         The valid values are defined by the :const:`inmanta.const.ClientType` enum.
     :param arg_options: Options related to arguments passed to the method. The key of this dict is the name of the arg to
@@ -116,7 +114,6 @@ def method(
             server_agent,
             api,
             agent_server,
-            validate_sid,
             client_types,
             api_version,
             api_prefix,
@@ -131,7 +128,7 @@ def method(
     return wrapper
 
 
-def typedmethod(
+def typedmethod[C: Callable](
     path: Union[str, list[str]],
     operation: str = "POST",
     reply: bool = True,
@@ -140,7 +137,6 @@ def typedmethod(
     server_agent: bool = False,
     api: Optional[bool] = None,
     agent_server: bool = False,
-    validate_sid: Optional[bool] = None,
     client_types: list[const.ClientType] = [const.ClientType.api],
     api_version: int = 1,
     api_prefix: str = "api",
@@ -148,7 +144,11 @@ def typedmethod(
     strict_typing: bool = True,
     enforce_auth: bool = True,
     varkw: bool = False,
-) -> Callable[..., Callable]:
+    token_param: str | None = None,
+    document_in_service_swagger: bool = False,
+    include_response_in_docs_swagger: bool = True,
+    allow_env_scoped_tokens: bool = False,
+) -> Callable[[C], C]:
     """
     Decorator to identify a method as a RPC call. The arguments of the decorator are used by each transport to build
     and model the protocol.
@@ -160,7 +160,6 @@ def typedmethod(
     :param api: This is a call from the client to the Server (True if not server_agent and not agent_server)
     :param server_agent: This is a call from the Server to the Agent (reverse http channel through long poll)
     :param agent_server: This is a call from the Agent to the Server
-    :param validate_sid: This call requires a valid session, true by default if agent_server and not api
     :param client_types: The allowed client types for this call.
             The valid values are defined by the :const:`inmanta.const.ClientType` enum.
     :param arg_options: Options related to arguments passed to the method. The key of this dict is the name of the arg to
@@ -179,6 +178,15 @@ def typedmethod(
                          enforced, even if auth is enabled.
     :param varkw: If true, additional arguments are allowed and will be dispatched to the handler. The handler is
                   responsible for the validation.
+    :param token_param: Use the authentication token in this parameter instead of using the Authorization header.
+    :param document_in_service_swagger: (LSM extension only, ignored otherwise) This parameter controls whether this
+    endpoint should be documented in the swagger served by the `lsm_services_openapi_docs` endpoint for each service
+    of the catalog.
+    :param include_response_in_docs_swagger: This parameter controls whether the response for this endpoint should be
+    documented in the swagger served in the `REST API reference` section of the Inmanta documentation.
+    :param allow_env_scoped_tokens: If the API endpoint is not scoped to a specific environment and the legacy authorization
+                                    provider is used, indicates whether the API call should be allowed for environment-scoped
+                                    tokens.
     """
 
     def wrapper(func: MethodT) -> MethodT:
@@ -194,7 +202,6 @@ def typedmethod(
                 server_agent,
                 api,
                 agent_server,
-                validate_sid,
                 client_types,
                 api_version,
                 api_prefix,
@@ -204,6 +211,10 @@ def typedmethod(
                 strict_typing=strict_typing,
                 enforce_auth=enforce_auth,
                 varkw=varkw,
+                token_param=token_param,
+                document_in_service_swagger=document_in_service_swagger,
+                include_response_in_docs_swagger=include_response_in_docs_swagger,
+                allow_env_scoped_tokens=allow_env_scoped_tokens,
             )
             common.MethodProperties.register_method(properties)
         return func

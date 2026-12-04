@@ -23,11 +23,15 @@ from collections import abc, defaultdict
 from collections.abc import AsyncIterator, Awaitable, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional, cast
+from zoneinfo import ZoneInfo
 
 import asyncpg
 import pytest
 
 from inmanta import const, data
+from inmanta.agent import executor
+from inmanta.deploy import persistence, state
+from inmanta.resources import Id
 from inmanta.server import SLICE_ENVIRONMENT_METRICS, protocol
 from inmanta.server.services.environment_metrics_service import (
     DEFAULT_CATEGORY,
@@ -41,7 +45,8 @@ from inmanta.server.services.environment_metrics_service import (
     MetricValueTimer,
     ResourceCountMetricsCollector,
 )
-from inmanta.util import get_compiler_version, parse_timestamp
+from inmanta.types import ResourceIdStr
+from inmanta.util import make_attribute_hash, parse_timestamp
 from utils import ClientHelper, wait_until_version_is_released
 
 env_uuid = uuid.uuid4()
@@ -388,7 +393,7 @@ async def test_resource_count_metric(clienthelper, client, agent):
         resources=resources_env1_v1,
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
     version_env1 = str(await ClientHelper(client, env_uuid1).get_version())
@@ -425,7 +430,7 @@ async def test_resource_count_metric(clienthelper, client, agent):
         resources=resources_env1_v2,
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
     resources_env2 = [
@@ -452,7 +457,7 @@ async def test_resource_count_metric(clienthelper, client, agent):
         resources=resources_env2,
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
     assert len(await data.Resource.get_list()) == 6
@@ -461,16 +466,20 @@ async def test_resource_count_metric(clienthelper, client, agent):
     await wait_until_version_is_released(client, environment=env_uuid1, version=version_env1)
     await wait_until_version_is_released(client, environment=env_uuid2, version=version_env2)
 
+    await data.ResourcePersistentState.mark_as_orphan(
+        environment=env_uuid1, orphaned_resources={ResourceIdStr("test::Resource[agent1,key=key1]"): 1}
+    )
+
     # adds the ResourceCountMetricsCollector
     rcmc = ResourceCountMetricsCollector()
     metrics_service.register_metric_collector(metrics_collector=rcmc)
 
     # flush the metrics for the first time:
-    # create 30 records: (3 envs * 10 statuses)
+    # create 33 records: (3 envs * 11 statuses)
     # 2 records with count different from 0 (3 resources in available state for the first environment and 2 for the second)
     await metrics_service.flush_metrics()
     result_gauge = await data.EnvironmentMetricsGauge.get_list()
-    assert len(result_gauge) == 30
+    assert len(result_gauge) == 33
     assert any(
         x.count == 3 and x.metric_name == "resource.resource_count" and x.category == "available" and x.environment == env_uuid1
         for x in result_gauge
@@ -480,32 +489,47 @@ async def test_resource_count_metric(clienthelper, client, agent):
         for x in result_gauge
     )
 
+    # Assert that we only fetch the status of the latest version of the resource
+    total_res = sum(x.count for x in result_gauge if x.environment == env_uuid1 and x.count != 0)
+    assert total_res == 3
+
     # change the state of one of the resources
-    now = datetime.now()
     action_id = uuid.uuid4()
-    aclient = agent._client
-    result = await aclient.resource_action_update(
-        env_uuid1,
-        ["test::Resource[agent1,key=key2],v=" + version_env1],
-        action_id,
-        "deploy",
-        now,
-        now,
-        "deployed",
-        [],
-        {},
+
+    update_manager = persistence.ToDbUpdateManager(client, env_uuid1)
+    now = datetime.now()
+    rvid = Id.parse_id("test::Resource[agent1,key=key2],v=" + version_env1)
+    await update_manager.send_in_progress(action_id, rvid)
+
+    await update_manager.send_deploy_done(
+        attribute_hash=make_attribute_hash(resource_id=rvid.resource_str(), attributes=resources_env1_v2[0]),
+        result=executor.DeployReport(
+            rvid=rvid.resource_version_str(),
+            action_id=action_id,
+            resource_state=const.HandlerResourceState.deployed,
+            messages=[],
+            changes={},
+            change=const.Change.updated,
+        ),
+        state=state.ResourceState(
+            compliance=state.Compliance.COMPLIANT,
+            last_handler_run=state.HandlerResult.SUCCESSFUL,
+            blocked=state.Blocked.NOT_BLOCKED,
+            last_deployed=now,
+            last_handler_run_compliant=True,
+        ),
+        started=now,
+        finished=now,
     )
 
-    assert result.code == 200
-
     # flush the metrics for the second time:
-    # 60 records in total and 5 with a count different from 0
+    # 66 records in total and 5 with a count different from 0
     # the 2 old record +
     # 3 new records (1 for available state and one for the deployed state for the first environment
     # and one for the available state for the second environment)
     await metrics_service.flush_metrics()
     result_gauge = await data.EnvironmentMetricsGauge.get_list()
-    assert len(result_gauge) == 60
+    assert len(result_gauge) == 66
     assert any(
         x.count == 3 and x.metric_name == "resource.resource_count" and x.category == "available" and x.environment == env_uuid1
         for x in result_gauge
@@ -529,6 +553,53 @@ async def test_resource_count_metric(clienthelper, client, agent):
     ]
 
     assert len(env_uuid2_records) == 2
+
+    version_env1 = str(await ClientHelper(client, env_uuid1).get_version())
+    assert version_env1 == "3"
+    resources_env1_v3 = [
+        {
+            "key": "key2",
+            "value": "value2",
+            "id": "test::Resource[agent1,key=key2],v=" + version_env1,
+            "send_event": False,
+            "requires": [],
+            "purged": False,
+        },
+        {
+            "key": "key4",
+            "value": "value4",
+            "id": "test::Resource[agent1,key=key4],v=" + version_env1,
+            "send_event": False,
+            "requires": [],
+            "purged": True,
+        },
+    ]
+    result = await client.put_version(
+        tid=env_uuid1,
+        version=version_env1,
+        resources=resources_env1_v3,
+        unknowns=[],
+        version_info={},
+        module_version_info={},
+    )
+    assert result.code == 200
+
+    # Wait until the latest version is released
+    await wait_until_version_is_released(client, environment=env_uuid1, version=version_env1)
+
+    await data.ResourcePersistentState.mark_as_orphan(
+        environment=env_uuid1, orphaned_resources={ResourceIdStr("test::Resource[agent1,key=key3]"): 2}
+    )
+
+    await metrics_service.flush_metrics()
+    result_gauge = await data.EnvironmentMetricsGauge.get_list()
+    assert len(result_gauge) == 99
+    # Assert that we only fetch the status of the resources on the latest version of the model
+    non_zero_status = sorted(
+        [x for x in result_gauge if x.environment == env_uuid1 and x.count != 0], key=lambda x: x.timestamp, reverse=True
+    )
+    total_res = sum(x.count for x in non_zero_status if x.timestamp == non_zero_status[0].timestamp)
+    assert total_res == 2
 
 
 async def test_resource_count_metric_released(client, server, agent, clienthelper: ClientHelper, environment):
@@ -576,7 +647,7 @@ async def test_resource_count_metric_released(client, server, agent, clienthelpe
         resources=resources_env1_v1,
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
 
@@ -597,7 +668,7 @@ async def test_resource_count_metric_released(client, server, agent, clienthelpe
         resources=resources_env1_v2,
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
 
@@ -612,7 +683,7 @@ async def test_resource_count_metric_released(client, server, agent, clienthelpe
 
     await metrics_service.flush_metrics()
     result_gauge = await data.EnvironmentMetricsGauge.get_list()
-    assert len(result_gauge) == 10
+    assert len(result_gauge) == 11
     assert any(
         x.count == 3
         and x.metric_name == "resource.resource_count"
@@ -620,7 +691,7 @@ async def test_resource_count_metric_released(client, server, agent, clienthelpe
         and str(x.environment) == environment
         for x in result_gauge
     )
-    assert 9 == len([obj for obj in result_gauge if obj.count == 0])
+    assert 10 == len([obj for obj in result_gauge if obj.count == 0])
 
 
 async def test_resource_count_empty_datapoint(client, server):
@@ -645,8 +716,8 @@ async def test_resource_count_empty_datapoint(client, server):
 
     await metrics_service.flush_metrics()
     result_gauge = await data.EnvironmentMetricsGauge.get_list()
-    # 2 envs with each 10 statuses with count 0
-    assert len(result_gauge) == 20
+    # 2 envs with each 11 statuses with count 0
+    assert len(result_gauge) == 22
     assert all(hasattr(res, "category") and res.category != "__None__" and res.count == 0 for res in result_gauge)
 
 
@@ -676,16 +747,32 @@ async def test_agent_count_metric(clienthelper, client, server):
     assert len(agents) == 3
 
     # Add dummy resources that use some (but not all) of the agents
-    model1 = data.ConfigurationModel(environment=env1.id, version=1, released=True, is_suitable_for_partial_compiles=False)
+    model1 = data.ConfigurationModel(environment=env1.id, version=1, released=True)
     await model1.insert()
-    model2 = data.ConfigurationModel(environment=env2.id, version=1, released=True, is_suitable_for_partial_compiles=False)
+    model2 = data.ConfigurationModel(environment=env2.id, version=1, released=True)
     await model2.insert()
+
+    resource_set1 = data.ResourceSet(environment=env1.id, id=uuid.uuid4())
+    await resource_set1.insert()
+    resource_set2 = data.ResourceSet(environment=env2.id, id=uuid.uuid4())
+    await resource_set2.insert()
+
     resource1 = data.Resource(
-        environment=env1.id, model=1, agent="agent1", resource_id="", resource_type="", resource_id_value=""
+        environment=env1.id,
+        agent="agent1",
+        resource_id="",
+        resource_type="",
+        resource_id_value="",
+        resource_set=resource_set1.id,
     )
     await resource1.insert()
     resource2 = data.Resource(
-        environment=env2.id, model=1, agent="agent2", resource_id="", resource_type="", resource_id_value=""
+        environment=env2.id,
+        agent="agent2",
+        resource_id="",
+        resource_type="",
+        resource_id_value="",
+        resource_set=resource_set2.id,
     )
     await resource2.insert()
 
@@ -709,6 +796,49 @@ async def test_agent_count_metric(clienthelper, client, server):
     assert gauges_by_status[env2.id]["paused"].count == 2  # agent3 is not used by any resource but it should still be counted
     # verify that all other counts are 0
     assert sum(abs(gauge.count) for gauge in result_gauge) == 3
+
+
+async def test_agent_count_metric_up_vs_down(client, server):
+    """
+    Verify that AgentCountMetricsCollector reports 'up' for unpaused agents iff a live
+    SchedulerSession exists for the environment, and 'down' otherwise.
+    """
+    project = data.Project(name="test")
+    await project.insert()
+
+    env_up = data.Environment(name="env_up", project=project.id)
+    await env_up.insert()
+    env_down = data.Environment(name="env_down", project=project.id)
+    await env_down.insert()
+
+    # One unpaused agent per env.
+    await data.Agent(environment=env_up.id, name="agent1", paused=False).insert()
+    await data.Agent(environment=env_down.id, name="agent2", paused=False).insert()
+
+    # env_up has a live scheduler session; env_down has an expired one.
+    now = datetime.now().astimezone()
+    await data.SchedulerSession.register(env=env_up.id, hostname="host_up", sid=uuid.uuid4(), now=now)
+    expired_sid = uuid.uuid4()
+    await data.SchedulerSession.register(env=env_down.id, hostname="host_down", sid=expired_sid, now=now)
+    async with data.SchedulerSession.get_connection() as conn:
+        await data.SchedulerSession.expire_process(expired_sid, now, conn)
+
+    metrics_service = EnvironmentMetricsService()
+    metrics_service.register_metric_collector(metrics_collector=AgentCountMetricsCollector())
+
+    await metrics_service.flush_metrics()
+    result_gauge = await data.EnvironmentMetricsGauge.get_list()
+    by_env: dict[uuid.UUID, dict[str, int]] = defaultdict(dict)
+    for gauge in result_gauge:
+        by_env[gauge.environment][gauge.category] = gauge.count
+
+    assert by_env[env_up.id]["up"] == 1
+    assert by_env[env_up.id]["down"] == 0
+    assert by_env[env_up.id]["paused"] == 0
+
+    assert by_env[env_down.id]["up"] == 0
+    assert by_env[env_down.id]["down"] == 1
+    assert by_env[env_down.id]["paused"] == 0
 
 
 async def test_agent_count_metric_empty_datapoint(client, server):
@@ -1135,6 +1265,46 @@ async def test_get_environment_metrics_input_validation(server_with_dummy_metric
         "start_interval and end_interval should be at least <nb_datapoints> minutes separated from each other."
         in result.result["message"]
     )
+
+    # trim_end_interval_to_current_time requires round_timestamps
+    aware_now = datetime.now().astimezone()
+    result = await client.get_environment_metrics(
+        tid=environment,
+        metrics=["gauge_metric1", "timer_metric1"],
+        start_interval=aware_now - timedelta(hours=10),
+        end_interval=aware_now,
+        nb_datapoints=10,
+        trim_end_interval_to_current_time=True,
+    )
+    assert result.code == 400
+    assert (
+        "trim_end_interval_to_current_time can only be set to True when round_timestamps is set to True."
+        in result.result["message"]
+    )
+
+    # With trim_end_interval_to_current_time, the start_interval can't be in the future
+    result = await client.get_environment_metrics(
+        tid=environment,
+        metrics=["gauge_metric1", "timer_metric1"],
+        start_interval=aware_now + timedelta(hours=1),
+        end_interval=aware_now + timedelta(hours=11),
+        nb_datapoints=10,
+        round_timestamps=True,
+        trim_end_interval_to_current_time=True,
+    )
+    assert result.code == 400
+    assert "start_interval should be strictly smaller than the current time." in result.result["message"]
+
+    # Without it, the interval can be in the future
+    result = await client.get_environment_metrics(
+        tid=environment,
+        metrics=["gauge_metric1", "timer_metric1"],
+        start_interval=aware_now + timedelta(days=1),
+        end_interval=aware_now + timedelta(days=1, hours=10),
+        nb_datapoints=10,
+        round_timestamps=True,
+    )
+    assert result.code == 200, result.result
 
 
 async def test_get_environment_metrics_api_endpoint(
@@ -1587,6 +1757,103 @@ async def test_get_environment_metrics_api_endpoint_round_timestamp(
     expected_metrics[0] = (3 * 5 + 1) / 4
     expected_metrics[1] = (3 * 5 + 2 + 3) / 5
     assert result.result["data"]["metrics"]["gauge_metric1"] == expected_metrics
+
+
+async def test_get_environment_metrics_round_timestamps_not_in_future(client, environment, time_machine) -> None:
+    """
+    Verify that the get_environment_metrics() endpoint can round the end_interval up to a time in the future when the
+    round_timestamps option is set to True, unless the trim_end_interval_to_current_time option is set to True as well, and
+    that the compile rate of the shorter last time window is correct then.
+    """
+
+    async def compile_every_minute(start: datetime, end: datetime) -> None:
+        compiles = []
+        timestamp = start
+        while timestamp < end:
+            compiles.append(
+                data.EnvironmentMetricsTimer(
+                    environment=uuid.UUID(environment),
+                    metric_name="orchestrator.compile_time",
+                    category=DEFAULT_CATEGORY,
+                    timestamp=timestamp,
+                    count=1,
+                    value=1.0,
+                )
+            )
+            timestamp += timedelta(minutes=1)
+        await data.EnvironmentMetricsTimer.insert_many(compiles)
+
+    # The server runs in another timezone than the one of the request
+    now = datetime(year=2026, month=10, day=14, hour=15, minute=12, tzinfo=timezone.utc)
+    time_machine.move_to(now.astimezone(ZoneInfo("Europe/Brussels")), tick=False)
+    await compile_every_minute(datetime(year=2026, month=10, day=13, tzinfo=timezone.utc), now)
+
+    get_metrics = functools.partial(
+        client.get_environment_metrics,
+        tid=environment,
+        start_interval=datetime(year=2026, month=10, day=13, hour=2, minute=16, tzinfo=timezone.utc),
+        nb_datapoints=10,
+        round_timestamps=True,
+    )
+    # The time windows are 3 hours long: the first one ends at 03:00 on the first day, the last one at 18:00
+    time_window_ends = [
+        datetime(year=2026, month=10, day=13, hour=3, tzinfo=timezone.utc) + timedelta(hours=3) * i for i in range(14)
+    ]
+
+    # Without trim_end_interval_to_current_time, the end_interval is rounded up to a time in the future
+    result = await get_metrics(metrics=["orchestrator.compile_rate"], end_interval=now)
+    assert result.code == 200, result.result
+    timestamps = [parse_timestamp(t) for t in result.result["data"]["timestamps"]]
+    assert timestamps == time_window_ends
+    assert timestamps[-1] > now
+    assert parse_timestamp(result.result["data"]["end"]) == timestamps[-1]
+    # The 12 compiles of the last time window are divided by its full 3 hours
+    assert result.result["data"]["metrics"]["orchestrator.compile_rate"] == [60.0] * 13 + [4.0]
+
+    # With trim_end_interval_to_current_time, the last time window ends now.
+    result = await get_metrics(
+        metrics=["orchestrator.compile_rate", "orchestrator.compile_time"],
+        end_interval=now,
+        trim_end_interval_to_current_time=True,
+    )
+    assert result.code == 200, result.result
+    timestamps = [parse_timestamp(t) for t in result.result["data"]["timestamps"]]
+    assert timestamps == time_window_ends[:-1] + [now]
+    assert parse_timestamp(result.result["data"]["end"]) == now
+    # All timestamps are in the timezone of the request, also the last one
+    assert {t.utcoffset() for t in timestamps} == {timedelta(0)}
+    # 60 compiles per hour in every time window, also in the shorter last one
+    assert result.result["data"]["metrics"]["orchestrator.compile_rate"] == [60.0] * 14
+    assert result.result["data"]["metrics"]["orchestrator.compile_time"] == [1.0] * 14
+    # An end_interval in the future gives the same reply
+    result_future_end = await get_metrics(
+        metrics=["orchestrator.compile_rate", "orchestrator.compile_time"],
+        end_interval=now + timedelta(days=2),
+        trim_end_interval_to_current_time=True,
+    )
+    assert result_future_end.code == 200, result_future_end.result
+    assert result_future_end.result["data"] == result.result["data"]
+
+    # Rounded up to 15:00, which is not in the future
+    result = await get_metrics(
+        metrics=["orchestrator.compile_time"],
+        end_interval=datetime(year=2026, month=10, day=14, hour=14, minute=30, tzinfo=timezone.utc),
+        trim_end_interval_to_current_time=True,
+    )
+    assert result.code == 200, result.result
+    assert [parse_timestamp(t) for t in result.result["data"]["timestamps"]] == time_window_ends[:-1]
+
+    # Five seconds into the next time window, only the compile of 18:00 is in it. Dividing it by those 5 seconds would
+    # give 720 compiles per hour, so the compile rate divides by the 60 seconds between two flushes of the metrics.
+    later = datetime(year=2026, month=10, day=14, hour=18, second=5, tzinfo=timezone.utc)
+    time_machine.move_to(later, tick=False)
+    await compile_every_minute(now, later)
+    result = await get_metrics(
+        metrics=["orchestrator.compile_rate"], end_interval=later, trim_end_interval_to_current_time=True
+    )
+    assert result.code == 200, result.result
+    assert [parse_timestamp(t) for t in result.result["data"]["timestamps"]] == time_window_ends + [later]
+    assert result.result["data"]["metrics"]["orchestrator.compile_rate"] == [60.0] * 15
 
 
 async def test_get_environment_metrics_interval_too_short(server_with_dummy_metric_collectors, client, environment):

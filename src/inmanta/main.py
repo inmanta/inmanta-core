@@ -33,7 +33,7 @@ from inmanta import protocol, util
 from inmanta.config import Config, cmdline_rest_transport
 from inmanta.const import AgentAction, DesiredStateVersionStatus, ResourceAction
 from inmanta.resources import Id
-from inmanta.types import JsonType, ResourceVersionIdStr
+from inmanta.types import JsonType, ResourceIdStr, ResourceVersionIdStr
 
 
 class Client:
@@ -365,7 +365,7 @@ def environment_show(client: Client, environment: str, format_string: Optional[s
 
     ENVIRONMENT: ID or name of the environment to show
     """
-    env = client.get_dict("get_environment", "environment", dict(id=client.to_environment_id(environment)))
+    env = client.get_dict("environment_get", "data", dict(id=client.to_environment_id(environment)))
     if format_string is not None:
         print(format_string.format(**env))
     else:
@@ -383,7 +383,7 @@ def environment_write_config(client: Client, environment: str) -> None:
 
     ENVIRONMENT: ID or name of the environment to write the config for
     """
-    env = client.get_dict("get_environment", "environment", dict(id=client.to_environment_id(environment)))
+    env = client.get_dict("environment_get", "data", dict(id=client.to_environment_id(environment)))
     save_config(client, env)
 
 
@@ -541,9 +541,9 @@ def agent_list(client: Client, environment: str) -> None:
     agents = client.get_list("list_agents", key_name="agents", arguments=dict(tid=env_id))
     data: list[list[str]] = []
     for agent in agents:
-        data.append([agent["name"], agent["environment"], str(agent["paused"]), agent["last_failover"]])
+        data.append([agent["name"], agent["environment"], str(agent["paused"])])
 
-    print_table(["Agent", "Environment", "Paused", "Last fail over"], data)
+    print_table(["Agent", "Environment", "Paused"], data)
 
 
 @agent.command(name="pause")
@@ -759,13 +759,12 @@ def version_report(client: Client, environment: str, version: str, show_detailed
         click.echo("=" * 72)
 
         for t in sorted(agents[agent].keys()):
-            resource_version_id = cast(ResourceVersionIdStr, agents[agent][t][0]["resource_version_id"])
-            parsed_resource_version_id = Id.parse_id(resource_version_id)
+            parsed_resource_version_id = Id.parse_id(agents[agent][t][0]["resource_id"])
             click.echo(click.style("Resource type:", bold=True) + f"{t} ({parsed_resource_version_id.attribute})")
             click.echo("-" * 72)
 
             for res in agents[agent][t]:
-                parsed_id = Id.parse_id(res["resource_version_id"])
+                parsed_id = Id.parse_id(cast(ResourceIdStr, res["resource_id"]))
                 click.echo((click.style(parsed_id.attribute_value, bold=True) + " (#actions=%d)") % len(res["actions"]))
                 # for dryrun show only the latest, for deploy all
                 if not result["model"]["released"]:
@@ -946,7 +945,7 @@ def resource_action_log_show(client: Client, environment: str, rvid: ResourceVer
 
 
 def main() -> None:
-    Config.load_config()
+    Config.load_config(config_dir="/etc/inmanta/inmanta.d")
     cmd()
 
 

@@ -27,7 +27,6 @@ from typing import Any
 from inmanta import const, data, resources
 from inmanta.const import ParameterSource
 from inmanta.server import SLICE_AGENT_MANAGER, SLICE_PARAM
-from inmanta.util import get_compiler_version
 from utils import (
     _deploy_resources,
     get_done_count,
@@ -58,6 +57,10 @@ async def test_get_facts(resource_container, client, clienthelper, environment, 
 
     result = await client.release_version(env_id, version, True, const.AgentTriggerMethod.push_full_deploy)
     assert result.code == 200
+
+    # A fact request for a resource the scheduler doesn't know about yet is silently dropped, and the server then
+    # refuses to send a new one for server.fact-resource-block seconds. Make sure the version is picked up first.
+    await wait_until_deployment_finishes(client, env_id, version=version)
 
     result = await client.get_param(env_id, "length", resource_id_wov)
     assert result.code == 503
@@ -92,6 +95,10 @@ async def test_purged_facts(resource_container, client, clienthelper, agent, env
     result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
     assert result.code == 200
 
+    # A fact request for a resource the scheduler doesn't know about yet is silently dropped, and the server then
+    # refuses to send a new one for server.fact-resource-block seconds. Make sure the version is picked up first.
+    await wait_until_deployment_finishes(client, environment, version=version)
+
     result = await client.get_param(environment, "length", resource_id_wov)
     assert result.code == 503
 
@@ -116,7 +123,7 @@ async def test_purged_facts(resource_container, client, clienthelper, agent, env
         resources=resources,
         unknowns=[],
         version_info={},
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
     result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
@@ -125,7 +132,7 @@ async def test_purged_facts(resource_container, client, clienthelper, agent, env
     result = await client.get_version(environment, version)
     assert result.code == 200
 
-    await wait_until_deployment_finishes(client, environment)
+    await wait_until_deployment_finishes(client, environment, version=version)
 
     assert await get_done_count(client, environment) == len(resources)
 
@@ -263,7 +270,7 @@ async def test_get_facts_extended(server, client, agent, clienthelper, resource_
         unknowns=[],
         version_info={},
         resource_state=resource_states,
-        compiler_version=get_compiler_version(),
+        module_version_info={},
     )
     assert result.code == 200
 
@@ -369,9 +376,9 @@ async def test_purged_resources(resource_container, client, clienthelper, server
     assert result.code == 200
 
     # There should be only one resource
-    result = await client.get_environment(id=environment, resources=1)
+    result = await client.resource_list(tid=environment)
     assert result.code == 200
-    assert len(result.result["environment"]["resources"]) == 1
+    assert len(result.result["data"]) == 1
 
     # 3 facts from res1 + parameter test
     result = await client.list_params(environment)
@@ -399,9 +406,9 @@ async def test_purged_resources(resource_container, client, clienthelper, server
     assert result.code == 200
 
     # Verify there are no resources anymore
-    result = await client.get_environment(id=environment, resources=1)
+    result = await client.resource_list(tid=environment)
     assert result.code == 200
-    assert len(result.result["environment"]["resources"]) == 0
+    assert len(result.result["data"]) == 0
 
     # Only the resource independent parameter test should exist
     result = await client.list_params(environment)

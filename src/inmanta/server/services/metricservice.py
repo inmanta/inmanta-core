@@ -20,13 +20,13 @@ import logging
 from time import perf_counter, time
 from typing import Mapping, Optional
 
-from pyformance import gauge
-from pyformance.meters import Gauge
-
+from inmanta import types
 from inmanta.reporter import InfluxReporter
 from inmanta.server import SLICE_METRICS
 from inmanta.server import config as opt
 from inmanta.server import protocol
+from inmanta.vendor.pyformance import gauge
+from inmanta.vendor.pyformance.meters.gauge import Gauge
 
 LOGGER = logging.getLogger(__name__)
 
@@ -74,12 +74,16 @@ class MetricsService(protocol.ServerSlice):
             )
             self._influx_db_reporter.start()
 
+    async def get_status(self) -> Mapping[str, types.ArgumentTypes]:
+        return {"cpu_benchmark_ns": self._cpu_benchmark.get_value()}
+
     def start_auto_benchmark(self) -> None:
         """Add all auto benchmarking to pyformance"""
-        gauge("self.spec.cpu", CPUMicroBenchMark())
+        self._cpu_benchmark = CPUMicroBenchMark()
+        gauge("self.spec.cpu", self._cpu_benchmark)
 
 
-class CachingCallbackGuage(Gauge):
+class CachingCallbackGuage(Gauge[int]):
     """
     A gauge that calculates a value on the fly and holds it for a specific time interval.
 

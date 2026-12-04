@@ -18,27 +18,26 @@ Contact: code@inmanta.com
 
 import asyncio
 import importlib.metadata
+import itertools
 import logging
 import re
 import socket
-import time
-import uuid
 from collections import defaultdict
 from collections.abc import Sequence
-from datetime import timedelta
-from typing import TYPE_CHECKING, Callable, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Mapping, Optional
 
-from tornado import gen, queues, routing, web
+from tornado import routing, web
 
-import inmanta.protocol.endpoints
-from inmanta import tracing
-from inmanta.data.model import ExtensionStatus
-from inmanta.protocol import Client, Result, TypedClient, common, endpoints, handle, methods
-from inmanta.protocol.exceptions import ShutdownInProgress
-from inmanta.protocol.rest import server
-from inmanta.server import SLICE_SESSION_MANAGER, SLICE_TRANSPORT
-from inmanta.server import config as opt
-from inmanta.types import ArgumentTypes, JsonType
+import inmanta.protocol.endpoints  # noqa: F401
+from inmanta import tracing, types  # noqa: F401
+from inmanta.dto.status import ExtensionStatus, ReportedStatus, SliceStatus
+from inmanta.protocol import Client, Result, TypedClient, common, endpoints, handle, methods, methods_v2, rest  # noqa: F401
+from inmanta.protocol.auth import providers
+from inmanta.protocol.exceptions import ShutdownInProgress  # noqa: F401
+from inmanta.protocol.rest import server as rest_server
+from inmanta.server import SLICE_TRANSPORT
+from inmanta.server import config as opt  # noqa: F401
+from inmanta.types import ArgumentTypes  # noqa: F401
 from inmanta.util import (
     CronSchedule,
     CycleException,
@@ -70,36 +69,6 @@ class SliceStartupException(ServerStartFailure):
         return f"Slice {self.in_slice} failed to start because: {str(self.__cause__)}"
 
 
-class ReturnClient(Client):
-    """
-    A client that uses a return channel to connect to its destination. This client is used by the server to communicate
-    back to clients over the heartbeat channel.
-    """
-
-    def __init__(self, name: str, session: "Session") -> None:
-        super().__init__(name, with_rest_client=False)
-        self.session = session
-
-    async def _call(
-        self, method_properties: common.MethodProperties, args: list[object], kwargs: dict[str, object]
-    ) -> common.Result:
-        with tracing.span(f"return_rpc.{method_properties.function.__name__}"):
-            call_spec = method_properties.build_call(args, kwargs)
-            call_spec.headers.update(tracing.get_context())
-            expect_reply = method_properties.reply
-            try:
-                if method_properties.timeout:
-                    return_value = await self.session.put_call(
-                        call_spec, timeout=method_properties.timeout, expect_reply=expect_reply
-                    )
-                else:
-                    return_value = await self.session.put_call(call_spec, expect_reply=expect_reply)
-            except asyncio.CancelledError:
-                return common.Result(code=500, result={"message": "Call timed out"})
-
-            return common.Result(code=return_value["code"], result=return_value["result"])
-
-
 # Server Side
 class Server(endpoints.Endpoint):
     def __init__(self, connection_timout: int = 120) -> None:
@@ -108,12 +77,13 @@ class Server(endpoints.Endpoint):
         self._slice_sequence: Optional[list[ServerSlice]] = None
         self._handlers: list[routing.Rule] = []
         self.connection_timout = connection_timout
-        self.sessions_handler = SessionManager()
-        self.add_slice(self.sessions_handler)
 
-        self._transport = server.RESTServer(self.sessions_handler, self.id)
+        self._transport = rest_server.RESTServer(self, self.id)
         self.add_slice(TransportSlice(self))
         self.running = False
+
+    def get_authorization_provider(self) -> providers.AuthorizationProvider | None:
+        return self._transport.get_authorization_provider()
 
     def add_slice(self, slice: "ServerSlice") -> None:
         """
@@ -121,6 +91,7 @@ class Server(endpoints.Endpoint):
         """
         self._slices[slice.name] = slice
         self._slice_sequence = None
+        self.add_call_target(slice)
 
     def get_slices(self) -> dict[str, "ServerSlice"]:
         return self._slices
@@ -164,6 +135,22 @@ class Server(endpoints.Endpoint):
         self._slice_sequence = self._order_slices()
         return self._slice_sequence
 
+    def _validate(self) -> None:
+        """
+        Validate whether the server is in a consistent state.
+        Raises an exception if an inconsistency is found.
+        """
+        for method_name, properties_list in common.MethodProperties.methods.items():
+            for properties in properties_list:
+                # All endpoints used by end-users must have an @auth annotation.
+                has_auth_annotation = properties.authorization_metadata is not None
+                if (
+                    properties.is_external_interface()
+                    and not has_auth_annotation
+                    and properties.function not in {methods_v2.login, methods_v2.health}
+                ):
+                    raise Exception(f"API endpoint {method_name} is missing an @auth annotation.")
+
     async def start(self) -> None:
         """
         Start the transport.
@@ -175,6 +162,7 @@ class Server(endpoints.Endpoint):
         if self.running:
             return
         LOGGER.debug("Starting Server Rest Endpoint")
+        self._validate()
         self.running = True
 
         for my_slice in self._get_slice_sequence():
@@ -208,16 +196,32 @@ class Server(endpoints.Endpoint):
 
         order = list(reversed(self._get_slice_sequence()))
 
-        for endpoint in order:
-            LOGGER.debug("Pre Stopping %s", endpoint.name)
-            await endpoint.prestop()
+        pre_stop_exceptions: dict[str, Exception] = {}
+        stop_exceptions: dict[str, Exception] = {}
 
         for endpoint in order:
-            LOGGER.debug("Stopping %s", endpoint.name)
-            await endpoint.stop()
+            try:
+                LOGGER.debug("Pre Stopping %s", endpoint.name)
+                await endpoint.prestop()
+            except Exception as e:
+                pre_stop_exceptions[endpoint.name] = e
+
+        for endpoint in order:
+            try:
+                LOGGER.debug("Stopping %s", endpoint.name)
+                await endpoint.stop()
+            except Exception as e:
+                stop_exceptions[endpoint.name] = e
+
+        if pre_stop_exceptions or stop_exceptions:
+            raise BaseExceptionGroup(
+                "Uncaught exception occurred during the following slice(s) shutdown %s."
+                % str(set(pre_stop_exceptions.keys()).union(set(stop_exceptions.keys()))),
+                [exc for exc in itertools.chain(pre_stop_exceptions.values(), stop_exceptions.values())],
+            )
 
 
-class ServerSlice(inmanta.protocol.endpoints.CallTarget, TaskHandler[Result | None]):
+class ServerSlice(common.CallTarget, TaskHandler[Result | None]):
     """
     Base class for server extensions offering zero or more api endpoints
 
@@ -229,7 +233,7 @@ class ServerSlice(inmanta.protocol.endpoints.CallTarget, TaskHandler[Result | No
     * :func:`ServerSlice.stop`
     * :func:`ServerSlice.get_dependencies`
 
-    To register endpoints that server static content, either use :func:'add_static_handler' or :func:'add_static_content'
+    To register endpoints that serve static content, either use :func:'add_static_handler' or :func:'add_static_content'
     To create endpoints, use the annotation based mechanism
 
     To schedule recurring tasks, use :func:`schedule` or `self._sched`
@@ -237,6 +241,9 @@ class ServerSlice(inmanta.protocol.endpoints.CallTarget, TaskHandler[Result | No
     """
 
     feature_manager: "FeatureManager"
+
+    # The number of seconds after which the call to the get_status() endpoint of this server slice should time out.
+    GET_SLICE_STATUS_TIMEOUT: int = 1
 
     def __init__(self, name: str) -> None:
         super().__init__()
@@ -365,12 +372,23 @@ class ServerSlice(inmanta.protocol.endpoints.CallTarget, TaskHandler[Result | No
         if start:
             self._handlers.append((r"/", web.RedirectHandler, {"url": location[1:]}))
 
-    def add_static_content(self, path: str, content: str, content_type: str = "application/javascript") -> None:
+    def add_static_content(
+        self,
+        path: str,
+        content: str,
+        content_type: str = "application/javascript",
+        set_no_cache_header: bool = False,
+    ) -> None:
         self._handlers.append(
             routing.Rule(
                 routing.PathMatches(r"%s(.*)" % path),
-                server.StaticContentHandler,
-                {"transport": self, "content": content, "content_type": content_type},
+                rest_server.StaticContentHandler,
+                {
+                    "transport": self,
+                    "content": content,
+                    "content_type": content_type,
+                    "set_no_cache_header": set_no_cache_header,
+                },
             )
         )
 
@@ -399,200 +417,54 @@ class ServerSlice(inmanta.protocol.endpoints.CallTarget, TaskHandler[Result | No
                 result[ext_status.name] = ext_status
         return list(result.values())
 
-    async def get_status(self) -> Mapping[str, ArgumentTypes | Mapping[str, ArgumentTypes]]:
+    async def get_status(self) -> Mapping[str, types.ArgumentTypes | Mapping[str, types.ArgumentTypes]]:
         """
         Get the status of this slice.
         """
         return {}
 
+    async def get_reported_status(self) -> tuple[ReportedStatus, Optional[str]]:
+        """
+        Get the reported status of this slice as well as a message if applicable.
+        """
+        return ReportedStatus.OK, None
+
+    async def get_slice_status(self) -> SliceStatus:
+        """
+        Get the reported status of this slice
+        """
+        try:
+            status, message = await self.get_reported_status()
+            return SliceStatus(
+                name=self.name,
+                status=await asyncio.wait_for(self.get_status(), self.GET_SLICE_STATUS_TIMEOUT),
+                reported_status=status,
+                message=message,
+            )
+        except asyncio.TimeoutError:
+            return SliceStatus(
+                name=self.name,
+                status={
+                    "error": f"Timeout on data collection for {self.name}, consult the server log for additional information"
+                },
+                reported_status=ReportedStatus.Error,
+                message="Timeout on data collection",
+            )
+        except Exception:
+            LOGGER.error(
+                f"The following error occurred while trying to determine the status of slice {self.name}",
+                exc_info=True,
+            )
+            return SliceStatus(
+                name=self.name,
+                status={"error": "An unexpected error occurred, reported to server log"},
+                reported_status=ReportedStatus.Error,
+                message="An unexpected error occurred, reported to server log",
+            )
+
     def define_features(self) -> list["Feature[object]"]:
         """Return a list of feature that this slice offers"""
         return []
-
-
-class Session:
-    """
-    An environment that segments agents connected to the server. Should only be created in a context with a running event loop.
-    """
-
-    def __init__(
-        self,
-        sessionstore: "SessionManager",
-        sid: uuid.UUID,
-        hang_interval: int,
-        timout: int,
-        tid: uuid.UUID,
-        endpoint_names: set[str],
-        nodename: str,
-        disable_expire_check: bool = False,
-    ) -> None:
-        self._sid = sid
-        self._interval = hang_interval
-        self._timeout = timout
-        self._sessionstore: SessionManager = sessionstore
-        self._seen: float = time.monotonic()
-        self._callhandle: Optional[asyncio.TimerHandle] = None
-        self.expired: bool = False
-
-        self.last_dispatched_call: float = 0
-        self.dispatch_delay = 0.01  # keep at least 10 ms between dispatches
-
-        self.tid: uuid.UUID = tid
-        self.endpoint_names: set[str] = endpoint_names
-        self.nodename: str = nodename
-
-        self._replies: dict[uuid.UUID, asyncio.Future] = {}
-
-        # Disable expiry in certain tests
-        if not disable_expire_check:
-            self.check_expire()
-        self._queue: queues.Queue[Optional[common.Request]] = queues.Queue()
-
-        self.client = ReturnClient(str(sid), self)
-
-    def check_expire(self) -> None:
-        if self.expired:
-            LOGGER.exception("Tried to expire session already expired")
-        now = time.monotonic()
-        ttw = self._timeout + self._seen - now
-        if ttw < 0:
-            expire_coroutine = self.expire(self._seen - now)
-            self._sessionstore.add_background_task(expire_coroutine)
-        else:
-            self._callhandle = asyncio.get_running_loop().call_later(ttw, self.check_expire)
-
-    def get_id(self) -> uuid.UUID:
-        return self._sid
-
-    id = property(get_id)
-
-    async def expire(self, timeout: float) -> None:
-        if self.expired:
-            return
-        self.expired = True
-        if self._callhandle is not None:
-            self._callhandle.cancel()
-        await self._sessionstore.expire(self, timeout)
-
-    def seen(self, endpoint_names: set[str]) -> None:
-        self._seen = time.monotonic()
-        self.endpoint_names = endpoint_names
-
-    async def _handle_timeout(self, future: asyncio.Future, timeout: int, log_message: str) -> None:
-        """A function that awaits a future until its value is ready or until timeout. When the call times out, a message is
-        logged. The future itself will be cancelled.
-
-        This method should be called as a background task. Any other exceptions (which should not occur) will be logged in
-        the background task.
-        """
-        try:
-            await asyncio.wait_for(future, timeout)
-        except asyncio.TimeoutError:
-            LOGGER.warning(log_message)
-
-    def put_call(self, call_spec: common.Request, timeout: int = 10, expect_reply: bool = True) -> asyncio.Future:
-        reply_id = uuid.uuid4()
-        future = asyncio.Future()
-
-        LOGGER.debug("Putting call %s: %s %s for agent %s in queue", reply_id, call_spec.method, call_spec.url, self._sid)
-
-        if expect_reply:
-            call_spec.reply_id = reply_id
-            self._sessionstore.add_background_task(
-                self._handle_timeout(
-                    future,
-                    timeout,
-                    f"Call {reply_id}: {call_spec.method} {call_spec.url} for agent {self._sid} timed out.",
-                )
-            )
-            self._replies[reply_id] = future
-        else:
-            future.set_result({"code": 200, "result": None})
-        self._queue.put(call_spec)
-
-        return future
-
-    async def get_calls(self, no_hang: bool) -> Optional[list[common.Request]]:
-        """
-        Get all calls queued for a node. If no work is available, wait until timeout. This method returns none if a call
-        fails.
-        """
-        try:
-            call_list: list[common.Request] = []
-
-            if no_hang:
-                timeout = 0.1
-            else:
-                timeout = self._interval if self._interval > 0.1 else 0.1
-                # We choose to have a minimum of 0.1 as timeout as this is also the value used for no_hang.
-                # Furthermore, the timeout value cannot be zero as this causes an issue with Tornado:
-                # https://github.com/tornadoweb/tornado/issues/3271
-            call = await self._queue.get(timeout=timedelta(seconds=timeout))
-            if call is None:
-                # aborting session
-                return None
-            call_list.append(call)
-            while self._queue.qsize() > 0:
-                call = await self._queue.get()
-                if call is None:
-                    # aborting session
-                    return None
-                call_list.append(call)
-
-            return call_list
-
-        except gen.TimeoutError:
-            return None
-
-    def set_reply(self, reply_id: uuid.UUID, data: JsonType) -> None:
-        LOGGER.log(3, "Received Reply: %s", reply_id)
-        if reply_id in self._replies:
-            future: asyncio.Future = self._replies[reply_id]
-            del self._replies[reply_id]
-            if not future.done():
-                future.set_result(data)
-        else:
-            LOGGER.debug("Received Reply that is unknown: %s", reply_id)
-
-    def get_client(self) -> ReturnClient:
-        return self.client
-
-    def abort(self) -> None:
-        "Send poison pill to signal termination."
-        self._queue.put(None)
-
-    async def expire_and_abort(self, timeout: float) -> None:
-        await self.expire(timeout)
-        self.abort()
-
-
-class SessionListener:
-    async def new_session(self, session: Session, endpoint_names_snapshot: set[str]) -> None:
-        """
-        Notify that a new session was created.
-
-        :param session: The session that was created
-        :param endpoint_names_snapshot: The endpoint_names field of the session object may be updated after this
-                                        method was called. This parameter provides a snapshot which will not change.
-        """
-
-    async def expire(self, session: Session, endpoint_names_snapshot: set[str]) -> None:
-        """
-        Notify that a session expired.
-
-        :param session: The session that was created
-        :param endpoint_names_snapshot: The endpoint_names field of the session object may be updated after this
-                                        method was called. This parameter provides a snapshot which will not change.
-        """
-
-    async def seen(self, session: Session, endpoint_names_snapshot: set[str]) -> None:
-        """
-        Notify that a heartbeat was received for an existing session.
-
-        :param session: The session that was created
-        :param endpoint_names_snapshot: The endpoint_names field of the session object may be updated after this
-                                        method was called. This parameter provides a snapshot which will not change.
-        """
 
 
 # Internals
@@ -620,7 +492,7 @@ class TransportSlice(ServerSlice):
         await super().stop()
         await self.server._transport.join()
 
-    async def get_status(self) -> Mapping[str, ArgumentTypes]:
+    async def get_status(self) -> Mapping[str, types.ArgumentTypes]:
         def format_socket(sock: socket.socket) -> str:
             sname = sock.getsockname()
             return f"{sname[0]}:{sname[1]}"
@@ -640,134 +512,7 @@ class TransportSlice(ServerSlice):
         }
 
 
-class SessionManager(ServerSlice):
-    """
-    A service that receives method calls over one or more transports
-    """
-
-    __methods__: dict[str, tuple[str, Callable]] = {}
-
-    def __init__(self) -> None:
-        super().__init__(SLICE_SESSION_MANAGER)
-
-        # Config
-        interval: int = opt.agent_timeout.get()
-        hangtime: Optional[int] = opt.agent_hangtime.get()
-
-        if hangtime is None:
-            hangtime = int(interval * 3 / 4)
-
-        self.hangtime: int = hangtime
-        self.interval: int = interval
-
-        # Session management
-        self._sessions: dict[uuid.UUID, Session] = {}
-        self._sessions_lock = asyncio.Lock()
-
-        # Listeners
-        self.listeners: list[SessionListener] = []
-
-    async def get_status(self) -> Mapping[str, ArgumentTypes]:
-        return {"hangtime": self.hangtime, "interval": self.interval, "sessions": len(self._sessions)}
-
-    def add_listener(self, listener: SessionListener) -> None:
-        self.listeners.append(listener)
-
-    async def prestop(self) -> None:
-        async with self._sessions_lock:
-            # Keep the super call in the session_lock to make sure that no additional sessions are created
-            # while the server is shutting down. This call sets the is_stopping() flag to true.
-            await super().prestop()
-        # terminate all sessions cleanly
-        for session in self._sessions.copy().values():
-            await session.expire(0)
-            session.abort()
-
-    def get_depended_by(self) -> list[str]:
-        return [SLICE_TRANSPORT]
-
-    def validate_sid(self, sid: uuid.UUID) -> bool:
-        if isinstance(sid, str):
-            sid = uuid.UUID(sid)
-        return sid in self._sessions
-
-    async def get_or_create_session(self, sid: uuid.UUID, tid: uuid.UUID, endpoint_names: set[str], nodename: str) -> Session:
-        if isinstance(sid, str):
-            sid = uuid.UUID(sid)
-
-        async with self._sessions_lock:
-            if self.is_stopping():
-                raise ShutdownInProgress()
-            if sid not in self._sessions:
-                session = self.new_session(sid, tid, endpoint_names, nodename)
-                self._sessions[sid] = session
-                endpoint_names_snapshot = set(session.endpoint_names)
-                await asyncio.gather(*[listener.new_session(session, endpoint_names_snapshot) for listener in self.listeners])
-            else:
-                session = self._sessions[sid]
-                self.seen(session, endpoint_names)
-                endpoint_names_snapshot = set(session.endpoint_names)
-                await asyncio.gather(*[listener.seen(session, endpoint_names_snapshot) for listener in self.listeners])
-
-            return session
-
-    def new_session(self, sid: uuid.UUID, tid: uuid.UUID, endpoint_names: set[str], nodename: str) -> Session:
-        LOGGER.debug(f"New session with id {sid} on node {nodename} for env {tid} with endpoints {endpoint_names}")
-        return Session(self, sid, self.hangtime, self.interval, tid, endpoint_names, nodename)
-
-    async def expire(self, session: Session, timeout: float) -> None:
-        async with self._sessions_lock:
-            LOGGER.debug("Expired session with id %s, last seen %d seconds ago" % (session.get_id(), timeout))
-            if session.id in self._sessions:
-                del self._sessions[session.id]
-            endpoint_names_snapshot = set(session.endpoint_names)
-            await asyncio.gather(*[listener.expire(session, endpoint_names_snapshot) for listener in self.listeners])
-
-    def seen(self, session: Session, endpoint_names: set[str]) -> None:
-        LOGGER.debug("Seen session with id %s; endpoints: %s", session.get_id(), endpoint_names)
-        session.seen(endpoint_names)
-
-    @handle(methods.heartbeat, env="tid")
-    async def heartbeat(
-        self, sid: uuid.UUID, env: "inmanta.data.Environment", endpoint_names: list[str], nodename: str, no_hang: bool = False
-    ) -> Union[int, tuple[int, dict[str, str]]]:
-        LOGGER.debug("Received heartbeat from %s for agents %s in %s", nodename, ",".join(endpoint_names), env.id)
-
-        session: Session = await self.get_or_create_session(sid, env.id, set(endpoint_names), nodename)
-
-        LOGGER.debug("Let node %s wait for method calls to become available. (long poll)", nodename)
-
-        # keep a minimal timeout between sending out calls to allow them to batch up
-        now = time.monotonic()
-        wait_time = session.dispatch_delay - (now - session.last_dispatched_call)
-        if wait_time > 0:
-            await asyncio.sleep(wait_time)
-
-        call_list = await session.get_calls(no_hang=no_hang)
-
-        if call_list is not None:
-            LOGGER.debug("Pushing %d method calls to node %s", len(call_list), nodename)
-            session.last_dispatched_call = time.monotonic()
-            return 200, {"method_calls": call_list}
-        else:
-            LOGGER.debug("Heartbeat wait expired for %s, returning. (long poll)", nodename)
-
-        return 200
-
-    @handle(methods.heartbeat_reply)
-    async def heartbeat_reply(
-        self, sid: uuid.UUID, reply_id: uuid.UUID, data: JsonType
-    ) -> Union[int, tuple[int, dict[str, str]]]:
-        try:
-            env = self._sessions[sid]
-            env.set_reply(reply_id, data)
-            return 200
-        except Exception:
-            LOGGER.warning(f"could not deliver agent reply with sid={sid} and reply_id={reply_id}", exc_info=True)
-            return 500
-
-
-class LocalClient(TypedClient):
+class LocalClient(Client):
     """A client that calls methods async on the server in the same process"""
 
     def __init__(self, name: str, server: Server) -> None:
@@ -779,24 +524,24 @@ class LocalClient(TypedClient):
 
     def _get_op_mapping(self, url: str, method: str) -> common.UrlMethod:
         """Get the op mapping for the provided url and method"""
-        methods = {}
+        url_methods = {}
         if url not in self._op_mapping:
             for key, mapping in self._op_mapping.items():
                 if re.match(key, url):
-                    methods = mapping
+                    url_methods = mapping
                     break
         else:
-            methods = self._op_mapping[url]
+            url_methods = self._op_mapping[url]
 
-        if method in methods:
-            return methods[method]
+        if method in url_methods:
+            return url_methods[method]
 
         raise Exception(f"No handler defined for {method} {url}")
 
-    async def _call(
-        self, method_properties: common.MethodProperties, args: list[object], kwargs: dict[str, object]
-    ) -> common.Result:
+    async def _call[R: types.ReturnTypes](
+        self, method_properties: common.MethodProperties[R], args: Sequence[object], kwargs: dict[str, object]
+    ) -> common.Result[R]:
         spec = method_properties.build_call(args, kwargs)
         method_config = self._get_op_mapping(spec.url, spec.method)
-        response = await self._server._transport._execute_call(method_config, spec.body, spec.headers)
-        return self._process_response(method_properties, common.Result(code=response.status_code, result=response.body))
+        response = await rest.execute_call(self._server._transport, method_config, spec.body or {}, spec.headers)
+        return common.Result(code=response.status_code, result=response.body, method_properties=method_properties)

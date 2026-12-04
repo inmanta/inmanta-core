@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import pathlib
+import pkgutil
 import socket
 import threading
 import time
@@ -37,14 +38,15 @@ import typing
 import uuid
 import warnings
 from abc import ABC, abstractmethod
-from asyncio import CancelledError, Lock, Task, ensure_future, gather
+from asyncio import AbstractEventLoop, CancelledError, Event, Lock, Task, ensure_future, gather
 from collections import abc, defaultdict
-from collections.abc import Coroutine, Iterable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coroutine, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from logging import Logger
-from types import TracebackType
-from typing import TYPE_CHECKING, BinaryIO, Callable, Generic, Mapping, Optional, Sequence, TypeVar, Union
+from pkgutil import ModuleInfo
+from types import ModuleType, TracebackType
+from typing import TYPE_CHECKING, BinaryIO, Generic, Optional, TypeVar, Union
 
 import asyncpg
 import click
@@ -56,13 +58,14 @@ import packaging.requirements
 import packaging.utils
 import pydantic_core
 from crontab import CronTab
-from inmanta import COMPILER_VERSION, const
+from inmanta import const, types
+from inmanta.execute.util import Unknown
 from inmanta.stable_api import stable_api
 from inmanta.types import JsonType, PrimitiveTypes, ReturnTypes
 from packaging.utils import NormalizedName
 
 if TYPE_CHECKING:
-    from inmanta.data.model import ResourceId
+    from inmanta.dto.discovery import ResourceId
 
 LOGGER = logging.getLogger(__name__)
 SALT_SIZE = 16
@@ -72,8 +75,35 @@ T = TypeVar("T")
 S = TypeVar("S")
 
 
-def get_compiler_version() -> str:
-    return COMPILER_VERSION
+def password_policy_violation(password: str) -> Optional[str]:
+    """
+    Return a human-readable reason the password violates the password policy, or None if it is acceptable.
+
+    The policy is a length range plus a basic complexity requirement (a mix of character classes). It is
+    shared by the API (add_user, set_password) and the inmanta-initial-user-setup CLI so both enforce the
+    same rules. Note this is a deliberately minimal, self-contained check: richer credential controls
+    (breached-password lists, history, rotation, MFA) are out of scope for the built-in provider and are
+    expected from an external OIDC identity provider instead.
+    """
+    if not password or len(password) < const.MIN_PASSWORD_LENGTH:
+        return f"the password should be at least {const.MIN_PASSWORD_LENGTH} characters long"
+    if len(password) > const.MAX_PASSWORD_LENGTH:
+        return f"the password should be at most {const.MAX_PASSWORD_LENGTH} characters long"
+    # Count the character classes used. "special" is anything that is not a letter or a digit.
+    classes = sum(
+        [
+            any(c.islower() for c in password),
+            any(c.isupper() for c in password),
+            any(c.isdigit() for c in password),
+            any(not c.isalnum() for c in password),
+        ]
+    )
+    if classes < const.MIN_PASSWORD_CHARACTER_CLASSES:
+        return (
+            f"the password should contain at least {const.MIN_PASSWORD_CHARACTER_CLASSES} of the following four "
+            "character classes: a lowercase letter, an uppercase letter, a digit, and a special character"
+        )
+    return None
 
 
 def groupby(mylist: list[T], f: Callable[[T], S]) -> Iterator[tuple[S, Iterator[T]]]:
@@ -89,6 +119,49 @@ def ensure_directory_exist(directory: str, *subdirs: str) -> str:
 
 def is_sub_dict(subdct: dict[PrimitiveTypes, PrimitiveTypes], dct: dict[PrimitiveTypes, PrimitiveTypes]) -> bool:
     return not any(True for k, v in subdct.items() if k not in dct or dct[k] != v)
+
+
+def iter_namespace(ns_pkg: ModuleType) -> Iterator[ModuleInfo]:
+    """From python docs https://packaging.python.org/guides/creating-and-discovering-plugins/"""
+    # Specifying the second argument (prefix) to iter_modules makes the
+    # returned name an absolute name instead of a relative one. This allows
+    # import_module to work without having to do additional modification to
+    # the name.
+    return pkgutil.iter_modules(ns_pkg.__path__, ns_pkg.__name__ + ".")
+
+
+# Cache field for available extensions
+_available_extensions: Optional[dict[str, str]] = None
+
+
+def get_available_extensions() -> dict[str, str]:
+    """
+    Returns a dictionary of all available inmanta extensions.
+    The key contains the name of the extension and the value the fully qualified path to the python package.
+
+    This only inspects the inmanta_ext namespace package, so it lives here rather than on the server bootloader: the
+    compiler needs it to protect extension packages in a venv, and should not have to import the server to get it.
+    """
+    global _available_extensions
+    if _available_extensions is None:
+        try:
+            inmanta_ext = importlib.import_module(const.EXTENSION_NAMESPACE)
+        except ModuleNotFoundError:
+            # This only happens when a test case creates and activates a new venv
+            return {}
+        else:
+            _available_extensions = {
+                name[len(const.EXTENSION_NAMESPACE) + 1 :]: name for finder, name, ispkg in iter_namespace(inmanta_ext)
+            }
+    return dict(_available_extensions)
+
+
+def reset_available_extensions_cache() -> None:
+    """
+    Forget the discovered extensions, so that the next call inspects the current virtual environment again.
+    """
+    global _available_extensions
+    _available_extensions = None
 
 
 def strtobool(val: str) -> bool:
@@ -317,12 +390,6 @@ class Scheduler:
         """
         Add task that is currently executing to `self._executing_tasks`.
         """
-        # requires: RequiresProvidesMapping = dataclasses.field(default_factory=RequiresProvidesMapping)
-        # # types per agent keeps track of which resource types live on which agent by doing a reference count
-        # # the dict is agent_name -> resource_type -> resource_count
-        # types_per_agent: dict[str, dict["ResourceType", int]] = dataclasses.field(
-        #     default_factory=lambda: defaultdict(lambda: defaultdict(lambda: 0))
-        # )
         if action in self._executing_tasks and self._executing_tasks[action]:
             LOGGER.warning("Multiple instances of background task %s are executing simultaneously", action.__name__)
         self._executing_tasks[action].append(task)
@@ -507,41 +574,20 @@ class JSONSerializable(ABC):
         raise NotImplementedError()
 
 
-@stable_api
-def internal_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
+def _encode_common_types(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
     """
-    A custom json encoder that knows how to encode other types commonly used by Inmanta from standard python libraries. This
-    encoder is meant to be used internally.
-    """
-    if isinstance(o, datetime.datetime):
-        # Internally, all naive datetime instances are assumed local. Returns ISO timestamp with explicit timezone offset.
-        return _custom_json_encoder(o if o.tzinfo is not None else o.astimezone())
-
-    return _custom_json_encoder(o)
-
-
-@stable_api
-def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    A custom json encoder that knows how to encode other types commonly used by Inmanta from standard python libraries. This
-    encoder is meant to be used for API boundaries.
-    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
-    """
-    if isinstance(o, datetime.datetime):
-        # Accross API boundaries, all naive datetime instances are assumed UTC.
-        return datetime_iso_format(o, tz_aware=tz_aware)
-
-    return _custom_json_encoder(o)
-
-
-def _custom_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    A custom json encoder that knows how to encode other types commonly used by Inmanta from standard python libraries
+    Encode the types every Inmanta json encoder supports. A datetime is written as is, naive or not: the public encoders
+    below differ in how they interpret a naive datetime before they delegate to this one.
     """
     if isinstance(o, JSONSerializable):
         return o.json_serialization_step()
 
     if isinstance(o, (uuid.UUID, pydantic.AnyUrl, pydantic_core.Url)):
+        return str(o)
+
+    if isinstance(o, pydantic.SecretStr):
+        # Never serialize the secret value across a (de)serialization boundary (e.g. the policy
+        # engine input); emit the redacted form (str(SecretStr) == "**********").
         return str(o)
 
     if isinstance(o, datetime.datetime):
@@ -557,9 +603,7 @@ def _custom_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
         # Logs can push exceptions through RPC. Return a string representation.
         return str(o)
 
-    from inmanta.data.model import BaseModel
-
-    if isinstance(o, BaseModel):
+    if isinstance(o, pydantic.BaseModel):
         return o.model_dump(by_alias=True)
 
     if dataclasses.is_dataclass(o) and not isinstance(o, type):
@@ -567,6 +611,61 @@ def _custom_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
 
     LOGGER.error("Unable to serialize %s", o)
     raise TypeError(repr(o) + " is not JSON serializable")
+
+
+@stable_api
+def internal_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
+    """
+    Json encoder for values that stay inside the orchestrator, e.g. the ones stored in the database. A naive datetime is
+    taken to be local time and written with an explicit offset.
+    """
+    if isinstance(o, datetime.datetime):
+        # Internally, all naive datetime instances are assumed local. Returns ISO timestamp with explicit timezone offset.
+        return _encode_common_types(o if o.tzinfo is not None else o.astimezone())
+
+    return _encode_common_types(o)
+
+
+@stable_api
+def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
+    """
+    Json encoder for values that cross the API. A naive datetime is taken to be UTC.
+
+    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
+    """
+    if isinstance(o, datetime.datetime):
+        # Accross API boundaries, all naive datetime instances are assumed UTC.
+        return datetime_iso_format(o, tz_aware=tz_aware)
+
+    return _encode_common_types(o)
+
+
+@stable_api
+def protocol_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
+    """
+    The API boundary encoder, extended with the values a compile produces: an Unknown is written as its marker string and
+    a reference is rejected. This is the encoder json_encode uses.
+
+    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
+    """
+    # Not at module scope: inmanta.references imports this module
+    from inmanta.references import Reference
+
+    if isinstance(o, Unknown):
+        return const.UNKNOWN_STRING
+
+    if isinstance(o, Reference):
+        # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
+        raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
+
+    return api_boundary_json_encoder(o, tz_aware)
+
+
+@stable_api
+def json_encode(value: object, tz_aware: bool = True) -> str:
+    """Encode a value as json, with protocol_json_encoder for the types json itself does not support."""
+    # see json_encode in tornado.escape
+    return json.dumps(value, default=functools.partial(protocol_json_encoder, tz_aware=tz_aware)).replace("</", "<\\/")
 
 
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:
@@ -636,6 +735,14 @@ class TaskHandler(Generic[T]):
 
     def __init__(self) -> None:
         super().__init__()
+        # Guard against double initialization in diamond inheritance hierarchies.
+        # For example, SessionEndpoint inherits from both Endpoint and WebsocketFrameDecoder,
+        # which both inherit from TaskHandler. Without this guard, explicit __init__ calls
+        # in SessionEndpoint would reset _background_tasks, losing any previously added tasks.
+        # Note: check __dict__ directly instead of hasattr() to avoid triggering __getattr__
+        # on subclasses (e.g. Client.__getattr__) before the object is fully initialized.
+        if "_background_tasks" in self.__dict__:
+            return
         self._background_tasks: set[Task[T]] = set()
         self._await_tasks: set[Task[T]] = set()
         self._stopped = False
@@ -646,7 +753,7 @@ class TaskHandler(Generic[T]):
     def is_running(self) -> bool:
         return not self._stopped
 
-    def add_background_task(self, future: Coroutine[object, None, T], cancel_on_stop: bool = True) -> Task[T]:
+    def add_background_task(self, future: Awaitable[T], cancel_on_stop: bool = True) -> Task[T]:
         """Add a background task to the event loop. When stop is called, the task is cancelled.
 
         :param future: The future or coroutine to run as background task.
@@ -709,7 +816,7 @@ class CycleException(Exception):
                 self.done = True
 
 
-def stable_depth_first(nodes: list[str], edges: dict[str, list[str]]) -> list[str]:
+def stable_depth_first(nodes: Collection[str], edges: Mapping[str, Collection[str]]) -> list[str]:
     """Creates a linear sequence based on a set of "comes after" edges, same graph yields the same solution,
     independent of order given to this function"""
     nodes = sorted(nodes)
@@ -724,7 +831,7 @@ def stable_depth_first(nodes: list[str], edges: dict[str, list[str]]) -> list[st
         try:
             if node in edges:
                 for edge in edges[node]:
-                    dfs(edge, seen | set(node))
+                    dfs(edge, seen | {node})
             out.append(node)
         except CycleException as e:
             e.add(node)
@@ -754,22 +861,48 @@ class NamedLock:
     """Create fine grained locks"""
 
     def __init__(self) -> None:
+        self._global_exclusive_lock: Lock = Lock()
+        self._all_named_locks_released_event: Event = Event()
         self._master_lock: Lock = Lock()
         self._named_locks: dict[str, Lock] = {}
         self._named_locks_counters: dict[str, int] = {}
+
+    @contextlib.asynccontextmanager
+    async def global_exclusive_lock(self) -> AsyncIterator[None]:
+        """
+        Context manager that ensures that no named lock is acquired
+        while its context is executing. If named locks are acquired
+        when this method is called, the context will only be entered
+        when all named locks are released. While waiting for this
+        condition, all attempts to acquire a named lock will block
+        until this exclusive lock is released.
+
+        A named lock and this global_exclusive_lock cannot be acquired
+        simultaneously as this would result in a deadlock.
+        """
+        async with self._global_exclusive_lock:
+            if not self._named_locks:
+                # No locks were acquired
+                yield
+            else:
+                # Wait until all acquired named locks are released
+                self._all_named_locks_released_event.clear()
+                await self._all_named_locks_released_event.wait()
+                yield
 
     def get(self, name: str) -> NamedSubLock:
         return NamedSubLock(self, name)
 
     async def acquire(self, name: str) -> None:
-        async with self._master_lock:
-            if name in self._named_locks:
-                lock = self._named_locks[name]
-                self._named_locks_counters[name] += 1
-            else:
-                lock = Lock()
-                self._named_locks[name] = lock
-                self._named_locks_counters[name] = 1
+        async with self._global_exclusive_lock:
+            async with self._master_lock:
+                if name in self._named_locks:
+                    lock = self._named_locks[name]
+                    self._named_locks_counters[name] += 1
+                else:
+                    lock = Lock()
+                    self._named_locks[name] = lock
+                    self._named_locks_counters[name] = 1
         await lock.acquire()
 
     async def release(self, name: str) -> None:
@@ -781,6 +914,8 @@ class NamedLock:
             if self._named_locks_counters[name] <= 0:
                 del self._named_locks[name]
                 del self._named_locks_counters[name]
+            if not self._named_locks:
+                self._all_named_locks_released_event.set()
 
 
 class nullcontext(contextlib.nullcontext[T], contextlib.AbstractAsyncContextManager[T]):
@@ -845,12 +980,48 @@ def ensure_event_loop() -> asyncio.AbstractEventLoop:
     """
     try:
         # nothing needs to be done if this thread already has an event loop
+        # known issue: asyncio offers no way to get the active event loop if it's not running. So we may be too eager
+        #   in creating a new one.
         return asyncio.get_running_loop()
     except RuntimeError:
         # asyncio.set_event_loop sets the event loop for this thread only
         new_loop = asyncio.new_event_loop()
         asyncio.set_event_loop(new_loop)
         return new_loop
+
+
+def wait_sync[T](
+    awaitable: Awaitable[T] | asyncio.Future[T],
+    *,
+    timeout: int = 120,
+    ioloop: Optional[asyncio.AbstractEventLoop] = None,
+) -> T:
+    """
+    Blocks on an async awaitable from a syncronous context. Must not be called from an async context.
+
+    Must not be called from handlers, see Handler.run_sync for that.
+
+    :param ioloop: await on an existing io loop, on another thread.
+    If not given, the default loop (see `get_default_event_loop()`) is used.
+    If it is not set an io loop is started on the current thread.
+    """
+    with_timeout: types.AsyncioCoroutine[T] = asyncio.wait_for(awaitable, timeout)
+
+    if ioloop is None:
+        # Fallback to ensure the agent doesn't leak ioloops via its threadpool
+        ioloop = get_default_event_loop()
+
+    if ioloop is not None:
+        # run it on the given loop
+        return asyncio.run_coroutine_threadsafe(with_timeout, ioloop).result()
+    # no running loop given: create a loop for this thread if it doesn't exist already and run it
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        # no loop running for this thread. Use asyncio.run
+        return asyncio.run(with_timeout)
+    else:
+        raise Exception("wait_sync can not be called from an async context")
 
 
 class ExhaustedPoolWatcher:
@@ -969,6 +1140,13 @@ def parse_requirements_from_file(file_path: pathlib.Path) -> list[CanonicalRequi
     return requirements
 
 
+def get_python_package_name_for(module_name: str) -> str:
+    """
+    Return the name of the python package that ships the given inmanta module. e.g. inmanta-module-std for std.
+    """
+    return f"{const.MODULE_PKG_NAME_PREFIX}{module_name.replace('_', '-')}"
+
+
 # Retaken from the `click-plugins` repo which is now unmaintained
 def click_group_with_plugins(plugins: Iterable[importlib.metadata.EntryPoint]) -> Callable[[click.Group], click.Group]:
     """
@@ -1001,14 +1179,62 @@ def make_attribute_hash(resource_id: "ResourceId", attributes: Mapping[str, obje
     """
     This method returns the attribute hash for the attributes of the given resource.
     """
-    from inmanta.protocol.common import custom_json_encoder
-
     character = json.dumps(
-        {k: v for k, v in attributes.items() if k not in ["requires", "provides", "version"]},
-        default=custom_json_encoder,
+        {k: v for k, v in attributes.items() if k not in ["id", "requires", "provides", "version"]},
+        default=protocol_json_encoder,
         sort_keys=True,  # sort the keys for stable hashes when using dicts, see #5306
     )
     m = hashlib.md5()
     m.update(resource_id.encode("utf-8"))
     m.update(character.encode("utf-8"))
     return m.hexdigest()
+
+
+def get_pkg_name_and_version(path_distribution_pkg: str) -> tuple[str, str]:
+    """
+    Returns a tuple that holds the name and version number of the given
+    distribution package. This method is compatible with both wheels and sdist packages.
+
+    Sdist file format: `{name}-{version}.tar.gz`
+    Wheel file format: `{distribution}-{version}(-{build tag})?-{python tag}-{abi tag}-{platform tag}.whl`
+    """
+    filename = os.path.basename(path_distribution_pkg)
+    if filename.endswith(".tar.gz"):
+        filename = filename.removesuffix(".tar.gz")
+    pkg_name, version = filename.split("-")[0:2]
+    normalized_pkg_name = parse_requirement(pkg_name.removeprefix("inmanta-module-")).name
+    return normalized_pkg_name, version
+
+
+def get_module_name(path_distribution_pkg: str) -> str:
+    """
+    Returns the name of the Inmanta module that belongs to the given python package.
+    """
+    filename = os.path.basename(path_distribution_pkg)
+    pkg_name: str = filename.split("-", maxsplit=1)[0]
+    return pkg_name.removeprefix("inmanta_module_")
+
+
+default_event_loop: AbstractEventLoop | None = None
+
+
+def set_default_event_loop(eventloop: AbstractEventLoop | None) -> None:
+    global default_event_loop
+    default_event_loop = eventloop
+
+
+@stable_api
+def get_default_event_loop() -> AbstractEventLoop | None:
+    """
+    Returns the default event loop.
+
+    This is intended to be used by other threads, that want to run code on the eventloop of the main thread.
+
+    It should be used to prevent leaking eventloops when using threadpools.
+    The main use case is the `Client` class
+
+    Only thread safe methods of the eventloop should be used.
+
+    If an event loop is returned it will be running.
+    """
+    return default_event_loop

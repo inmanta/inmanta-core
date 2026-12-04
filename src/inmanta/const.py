@@ -17,11 +17,33 @@ Contact: code@inmanta.com
 """
 
 import datetime
+import typing
 from collections import abc
 from enum import Enum
 from typing import Optional
 
 from inmanta.stable_api import stable_api
+
+# This query assumes that the resource_persistent_state table is present in the query as rps.
+# It returns the status of the resource in the "status" field.
+SQL_RESOURCE_STATUS_SELECTOR: typing.LiteralString = """
+(
+    CASE
+        WHEN rps.orphaned_after IS NOT NULL
+            THEN 'orphaned'
+        WHEN rps.is_deploying
+            THEN 'deploying'
+        WHEN rps.is_undefined
+            THEN 'undefined'
+        WHEN rps.blocked = 'BLOCKED'
+            THEN 'skipped_for_undefined'
+        WHEN rps.current_intent_attribute_hash <> rps.last_deployed_attribute_hash
+            THEN 'available'
+        ELSE
+            rps.last_non_deploying_status::text
+    END
+)
+"""
 
 
 class ResourceState(str, Enum):
@@ -35,6 +57,8 @@ class ResourceState(str, Enum):
     cancelled = "cancelled"  # When a new version is pushed, in progress deploys are cancelled
     undefined = "undefined"  # The state of this resource is unknown at this moment in the orchestration process
     skipped_for_undefined = "skipped_for_undefined"  # This resource depends on an undefined resource
+    # Used to report non-compliance of reporting resource.
+    non_compliant = "non_compliant"
 
 
 class HandlerResourceState(str, Enum):
@@ -53,6 +77,8 @@ class HandlerResourceState(str, Enum):
     # HandlerResourceState will get the TEMPORARILY_BLOCKED blocked status.
     skipped_for_dependency = "skipped_for_dependency"
     unavailable = "unavailable"
+    # Used to report non-compliance of reporting resource.
+    non_compliant = "non_compliant"
 
 
 class NonDeployingResourceState(str, Enum):
@@ -65,6 +91,8 @@ class NonDeployingResourceState(str, Enum):
     cancelled = ResourceState.cancelled.value
     undefined = ResourceState.undefined.value
     skipped_for_undefined = ResourceState.skipped_for_undefined.value
+    # Used to report non-compliance of reporting resource.
+    non_compliant = ResourceState.non_compliant.value
 
 
 class DeprecatedResourceState(str, Enum):
@@ -76,6 +104,14 @@ class DeprecatedResourceState(str, Enum):
     processing_events = "processing_events"
 
 
+"""
+The following consts are considered to be part of the stable API.
+Modifying them may break some libraries:
+    - UNDEPLOYABLE_STATES
+    - TRANSIENT_STATES
+    - NOT_DONE_STATES
+    - DONE_STATES
+"""
 # undeployable
 UNDEPLOYABLE_STATES = [ResourceState.undefined, ResourceState.skipped_for_undefined]
 UNDEPLOYABLE_NAMES = [s.name for s in UNDEPLOYABLE_STATES]
@@ -90,6 +126,7 @@ DONE_STATES = [
     ResourceState.deployed,
     ResourceState.failed,
     ResourceState.cancelled,
+    ResourceState.non_compliant,
 ] + UNDEPLOYABLE_STATES
 
 # starting states
@@ -106,6 +143,7 @@ VALID_STATES_ON_STATE_UPDATE = [
     ResourceState.cancelled,
     ResourceState.undefined,
     ResourceState.skipped_for_undefined,
+    ResourceState.non_compliant,
 ]
 
 UNKNOWN_STRING = "<<undefined>>"
@@ -231,6 +269,9 @@ LOG_LEVEL_AS_INTEGER: abc.Mapping[LogLevel, int] = {
 INTEGER_AS_LOG_LEVEL: abc.Mapping[int, LogLevel] = {value: log_level for log_level, value in LOG_LEVEL_AS_INTEGER.items()}
 
 INMANTA_URN = "urn:inmanta:"
+INMANTA_IS_ADMIN_URN = f"{INMANTA_URN}is_admin"
+INMANTA_ROLES_URN = f"{INMANTA_URN}roles"
+INMANTA_CREATED_BY_URN = f"{INMANTA_URN}created_by"
 
 
 class Compilestate(str, Enum):
@@ -271,16 +312,31 @@ SHUTDOWN_GRACE_IOLOOP = 10
 SHUTDOWN_GRACE_HARD = 15
 # Time we give the executor to shutdown gracefully, before we execute sys.exit(3)
 EXECUTOR_GRACE_HARD = 3
+# Time we give the policy engine to shutdown gracefully (in seconds).
+POLICY_ENGINE_GRACE_HARD = 3
+# Time we give the policy engine to startup (in seconds).
+POLICY_ENGINE_STARTUP_TIMEOUT = 10
 
 # Hard shutdown exit code
 EXIT_HARD = 3
 # Startup failed exit code
 EXIT_START_FAILED = 4
+# Exit code used when the server shuts down because it lost the database singleton lock
+EXIT_SINGLETON_LOCK_LOST = 5
 
 TIME_ISOFMT = "%Y-%m-%dT%H:%M:%S.%f"
 TIME_LOGFMT = "%Y-%m-%d %H:%M:%S%z"
 
 PLUGINS_PACKAGE = "inmanta_plugins"
+
+# The packaging files of a V2 module, at the root of its python package tree
+SETUP_CFG_FILE = "setup.cfg"
+PYPROJECT_TOML_FILE = "pyproject.toml"
+# The pyproject.toml every V2 module ships. A V1 module has none of its own, so it gets this one, to build the same way.
+MODULE_PYPROJECT_TOML: bytes = b"""[build-system]
+requires = ["setuptools>=70.1"]
+build-backend = "setuptools.build_meta"
+"""
 
 # namespace in which extensions are discovered
 EXTENSION_NAMESPACE = "inmanta_ext"
@@ -290,11 +346,16 @@ EXTENSION_MODULE = "extension"
 # Default envelope key
 ENVELOPE_KEY = "data"
 
-# Max number of attempts when updating modules
-MAX_UPDATE_ATTEMPT = 5
-
 # Minimum password length
-MIN_PASSWORD_LENGTH = 8
+MIN_PASSWORD_LENGTH = 12
+# Maximum password length, a guard against denial-of-service through very expensive password hashing
+MAX_PASSWORD_LENGTH = 128
+# Hard cap on the raw (pre-normalization) password length. Applied before Unicode normalization on the
+# unauthenticated login path, so a pathologically long input cannot make normalization expensive. It is
+# well above MAX_PASSWORD_LENGTH because combining sequences use more code points than the normalized form.
+MAX_RAW_PASSWORD_LENGTH = 1024
+# The number of distinct character classes (lowercase, uppercase, digit, special) a password must use
+MIN_PASSWORD_CHARACTER_CLASSES = 3
 
 
 class AgentAction(str, Enum):
@@ -302,6 +363,14 @@ class AgentAction(str, Enum):
     unpause = "unpause"
     keep_paused_on_resume = "keep_paused_on_resume"
     unpause_on_resume = "unpause_on_resume"
+
+
+class AllAgentAction(str, Enum):
+    pause = "pause"
+    unpause = "unpause"
+    keep_paused_on_resume = "keep_paused_on_resume"
+    unpause_on_resume = "unpause_on_resume"
+    remove_all_agent_venvs = "remove_all_agent_venvs"
 
 
 class AgentStatus(str, Enum):
@@ -361,8 +430,12 @@ MODULE_CHANGELOG_FILE = "CHANGELOG.md"
 DATETIME_MIN_UTC = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
 
 MODULE_PKG_NAME_PREFIX = "inmanta-module-"
+STD_PACKAGE = f"{MODULE_PKG_NAME_PREFIX}std"
 
 TRACEPARENT = "traceparent"
+
+# WebSocket endpoint path
+WS_URL_PATH = "/v2/ws"
 
 # Resource sets marked for deletion during a partial export can be passed via this env
 # variable as a space separated list of set ids.
@@ -382,14 +455,29 @@ INMANTA_DISK_LAYOUT_VERSION = ".inmanta_disk_layout_version"
 DEFAULT_INMANTA_DISK_LAYOUT_VERSION = 2
 
 
+# File present in the root of an environment's project directory on the server. It contains the id of the last compile
+# that ran against this directory. At server start it is compared to the latest compile in the database to detect that
+# the local project state was not produced by that compile (e.g. after a failover to another server or a wiped state
+# directory), in which case an update and recompile is requested to converge.
+INMANTA_LAST_COMPILE_MARKER = ".inmanta_last_compile"
+
+# File containing the version of the venv. Incremented when an updated is needed to one of the
+# inmanta-maintained files in that venv, like the inmanta-inherit-from-parent-venv.pth file for example.
+VENV_VERSION_FILE = ".inmanta_venv_version"
+
 # ID to represent the new scheduler as an agent
 AGENT_SCHEDULER_ID = "$__scheduler"
 
-
 # resource attributes for event propagation
-RESOURCE_ATTRIBUTE_SEND_EVENTS = "send_event"
-RESOURCE_ATTRIBUTE_RECEIVE_EVENTS = "receive_events"
+RESOURCE_ATTRIBUTE_SEND_EVENTS: typing.Final[str] = "send_event"
+RESOURCE_ATTRIBUTE_RECEIVE_EVENTS: typing.Final[str] = "receive_events"
 
+# resource attributes for references
+RESOURCE_ATTRIBUTE_REFERENCES: typing.Final[str] = "references"
+RESOURCE_ATTRIBUTE_MUTATORS: typing.Final[str] = "mutators"
+
+# resource attribute for report-only mode
+RESOURCE_ATTRIBUTE_REPORT_ONLY: typing.Final[str] = "report_only"
 
 # Per component log variables
 LOG_CONTEXT_VAR_ENVIRONMENT = "environment"
@@ -399,3 +487,71 @@ ALL_LOG_CONTEXT_VARS = [LOG_CONTEXT_VAR_ENVIRONMENT]
 
 # Logger namespace
 LOGGER_NAME_EXECUTOR = "inmanta.executor"
+
+
+class AuthorizationLabel(Enum):
+    """
+    Base class for AuthorizationLabel enums, so that extensions
+    can create their own AuthorizationLabel enums that are compatible
+    with the API of core.
+    """
+
+    pass
+
+
+class CoreAuthorizationLabel(AuthorizationLabel):
+    AGENT_READ = "agent.read"
+    AGENT_WRITE = "agent.write"
+    USER_READ = "user.read"
+    USER_WRITE = "user.write"
+    USER_CHANGE_PASSWORD = "user.change-password"
+    COMPILE_REPORT_READ = "compile-report.read"
+    COMPILER_EXECUTE = "compiler.execute"
+    COMPILER_STATUS_READ = "compiler.status.read"
+    DEPLOY = "deploy"
+    DESIRED_STATE_READ = "desired-state.read"
+    DESIRED_STATE_WRITE = "desired-state.write"
+    DISCOVERED_RESOURCES_READ = "discovered-resources.read"
+    DISCOVERED_RESOURCES_DELETE = "discovered-resources.delete"
+    DOCS_READ = "docs.read"
+    DRYRUN_READ = "dryrun.read"
+    DRYRUN_WRITE = "dryrun.write"
+    AGENT_PAUSE_RESUME = "agent.pause-resume"
+    ENVIRONMENT_HALT_RESUME = "environment.halt-resume"
+    ENVIRONMENT_READ = "environment.read"
+    ENVIRONMENT_CREATE = "environment.create"
+    ENVIRONMENT_MODIFY = "environment.modify"
+    ENVIRONMENT_DELETE = "environment.delete"
+    ENVIRONMENT_CLEAR = "environment.clear"
+    ENVIRONMENT_SETTING_READ = "environment.setting.read"
+    ENVIRONMENT_SETTING_WRITE = "environment.setting.write"
+    FACT_READ = "fact.read"
+    FACT_WRITE = "fact.write"
+    FILE_READ = "file.read"
+    FILE_WRITE = "file.write"
+    GRAPHQL_READ = "graphql.read"
+    METRICS_READ = "metrics.read"
+    NOTIFICATION_READ = "notification.read"
+    NOTIFICATION_WRITE = "notification.write"
+    PARAMETER_READ = "parameter.read"
+    PARAMETER_WRITE = "parameter.write"
+    PIP_CONFIG_READ = "pip-config.read"
+    PROJECT_READ = "project.read"
+    PROJECT_CREATE = "project.create"
+    PROJECT_MODIFY = "project.modify"
+    PROJECT_DELETE = "project.delete"
+    REPORT_READ = "report.read"
+    RESOURCE_READ = "resource.read"
+    STATUS_READ = "status.read"
+    TOKEN = "token"
+    ROLE_READ = "role.read"
+    ROLE_WRITE = "role.write"
+    ROLE_ASSIGNMENT_READ = "role-assignment.read"
+    ROLE_ASSIGNMENT_WRITE = "role-assignment.write"
+    ROLE_IS_ADMIN = "role.is-admin"
+    FEATURE_READ = "feature.read"
+    # These labels should only be used in tests
+    TEST = "test"
+    TEST_2 = "test2"
+    TEST_3 = "test3"
+    TEST_4 = "test4"

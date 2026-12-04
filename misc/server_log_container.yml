@@ -44,6 +44,12 @@ loggers:
     - core_tornado_debug_log_handler
     level: DEBUG
     propagate: true
+  sqlalchemy.engine:
+    level: WARNING
+    propagate: true
+  inmanta.data.NullerPool:
+    level: WARNING
+    propagate: true
 root:
   handlers:
   - server_handler

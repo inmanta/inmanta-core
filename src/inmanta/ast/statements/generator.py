@@ -103,9 +103,9 @@ class SubConstructor(RequiresEmitStatement):
         # order: implementation blocks have not normalized at this point, so with the current mechanism we can't fetch eager
         # promises yet. Normalization order can not just be reversed because implementation bodies might contain constructor
         # calls (even for the same type), which would require this instance to be normalized first, resulting in a loop.
-        self._own_eager_promises = []
+        self.own_eager_promises = []
         # injected_variables: Set[str] = {"self"}.union(self.type.get_all_attribute_names())
-        # self._own_eager_promises = [
+        # self.own_eager_promises = [
         #     # implementations live in the namespace's context rather than the constructor's context so for promises that cross
         #     # the boundary we translate references so that they are resolved correctly in any context wrapping the constructor
         #     dataclasses.replace(promise, instance=promise.instance.fully_qualified())
@@ -142,7 +142,7 @@ class SubConstructor(RequiresEmitStatement):
                 % condition
             )
             raise e
-        if not condition:
+        if isinstance(condition, Unknown) or not condition:
             return None
 
         implementations = self.implements.implementations
@@ -176,15 +176,11 @@ class GradualFor(ResultCollector[object]):
         self.resolver = resolver
         self.queue = queue
         self.stmt = stmt
-        self.seen: set[int] = set()
 
     def receive_result(self, value: object, location: Location) -> bool:
         if isinstance(value, Unknown):
             # skip unknowns
             return False
-        if id(value) in self.seen:
-            return False
-        self.seen.add(id(value))
 
         xc = ExecutionContext(self.stmt.module, self.resolver.for_namespace(self.stmt.module.namespace))
         loopvar = xc.lookup(self.stmt.loop_var)
@@ -220,7 +216,7 @@ class For(RequiresEmitStatement):
         self.anchors.extend(self.base.get_anchors())
         self.anchors.extend(self.module.get_anchors())
         self.module.add_var(self.loop_var, self)
-        self._own_eager_promises = self.module.get_eager_promises()
+        self.own_eager_promises = self.module.get_eager_promises()
 
     def get_all_eager_promises(self) -> Iterator["StaticEagerPromise"]:
         return chain(super().get_all_eager_promises(), self.base.get_all_eager_promises())
@@ -261,6 +257,8 @@ class For(RequiresEmitStatement):
 class ListComprehension(RawResumer, ExpressionStatement):
     """
     A list comprehension expression, e.g. `["hello {{world}}" for world in worlds if world != "exclude"]`.
+
+    Preserves list order (except in gradual execution where order is irrelevant by definition).
     """
 
     __slots__ = ("loop_var", "value_expression", "iterable", "guard")
@@ -354,15 +352,12 @@ class ListComprehension(RawResumer, ExpressionStatement):
         # execute iterable so we have all values
         iterable: object = self.iterable.execute({k: v.get_value() for k, v in requires.items()}, resolver, queue)
 
-        # indicate to helper that we're done
-        if isinstance(iterable, Unknown):
-            collector_helper.set_unknown()
-        elif not isinstance(iterable, list):
+        if not isinstance(iterable, (list, Unknown)):
             raise TypingException(
                 self, f"A list comprehension can only be applied to lists and relations, got {type(iterable).__name__}"
             )
-        else:
-            collector_helper.complete(iterable, resolver, queue)
+        # indicate to helper that we're done
+        collector_helper.complete(iterable, resolver, queue)
 
     def _resolve(self, requires: dict[object, object], resolver: Resolver, queue: QueueScheduler) -> object:
         # at this point the resumer signalled the helper we were done and the helper waited for all value expressions
@@ -465,12 +460,12 @@ class ListComprehensionCollector(RawResumer, ResultCollector[object]):
     received gradually each they arrive as soon as they can be resolved).
 
     Expects to receive each result once, either gradually or at execution-time. Clients should indicate completion by calling
-    `complete()` or `set_unknown()`, after which no more values may be provided. This instance's `final_result` attribute
+    `complete()`, after which no more values may be provided. This instance's `final_result` attribute
     will contain the final result. It will be only be set after the client declares completion, but not necessarily immediately
     after (we may have to wait for value expressions' requires).
     """
 
-    __slots__ = ("statement", "resolver", "queue", "lhs", "_results", "_complete", "final_result")
+    __slots__ = ("statement", "resolver", "queue", "lhs", "_results", "_complete", "_is_known", "final_result")
 
     def __init__(
         self,
@@ -488,6 +483,8 @@ class ListComprehensionCollector(RawResumer, ResultCollector[object]):
         self._results: list[VariableABC[object]] = []
         # have we received all elements?
         self._complete: bool = False
+        # have we received any concrete (not Unknown) values?
+        self._is_known: bool = False
         # collector for the final result
         self.final_result: ResultVariable[object] = ResultVariable()
 
@@ -517,6 +514,7 @@ class ListComprehensionCollector(RawResumer, ResultCollector[object]):
             self.statement.copy_location(value_expression)
         else:
             value_expression = self.statement.value_expression
+            self._is_known = True
 
         # execute the value expression and the guard
         guarded_expression: ExpressionStatement
@@ -547,31 +545,45 @@ class ListComprehensionCollector(RawResumer, ResultCollector[object]):
 
         return False
 
-    def set_unknown(self) -> None:
-        """
-        Set the final result to be an unknown. No elements should be gradually received in this case.
-        Mutually exclusive with `complete`.
-        """
-        if self._results and not all(isinstance(result, Unknown) for result in self._results):
-            raise InvalidCompilerState(
-                self, "list comprehension helper got set_unknown after some (known) elements where received"
-            )
-        self.final_result.set_value(Unknown(self.statement), self.statement.location)
-
-    def complete(self, all_values: abc.Sequence[object], resolver: Resolver, queue: QueueScheduler) -> None:
+    def complete(
+        self,
+        all_values: abc.Sequence[object] | Unknown,
+        resolver: Resolver,
+        queue: QueueScheduler,
+    ) -> None:
         """
         Indicate that all results have been received. No further calls to `receive_result` should be done after this.
-        Mutually exclusive with `set_unknown`.
+
+        :param all_values: The final value for the iterable this list comprehension iterates over. Unknown if the iterable
+            itself turns out to be unknown. Unknown elements are reported simply as values in `all_values`.
         """
         if self._results:
+            if isinstance(all_values, Unknown):
+                if self._is_known:
+                    raise InvalidCompilerState(
+                        self, "list comprehension helper got final value as Unknown after some (known) elements were received"
+                    )
+                if len(self._results) > 1:
+                    raise InvalidCompilerState(
+                        self,
+                        (
+                            "list comprehension iterable resulted in a single unknown"
+                            " after more than one unknown elements were received gradually"
+                        ),
+                    )
+                # In gradual mode, we will have already propagated this unknown value gradually.
+                # We must not set the final result to a *different* unknown for consistency => simply await the unknown result
+                # as for any other values
+            elif len(self._results) != len(all_values):
+                # Gradual execution does not allow partial results: result collector should receive either all results or none
+                raise InvalidCompilerState(self, "list comprehension helper received some but not all values gradually")
             if self.lhs is None:
                 # We should only have received previous results in gradual mode, if any gradual results were received in
                 # non-gradual mode, this indicates a bug in the compiler, likely in this class
                 raise InvalidCompilerState(self, "list comprehension helper received gradual results in non-gradual mode")
-            if len(self._results) != len(all_values):
-                raise InvalidCompilerState(self, "list comprehension helper received some but not all values gradually")
         else:
-            for value in all_values:
+            # make sure we report unknowns the same as in gradual mode, where it will have been reported as a value
+            for value in [all_values] if isinstance(all_values, Unknown) else all_values:
                 self.receive_result(value, location=self.statement.location)
 
         RawUnit(queue, resolver, dict(enumerate(self._results)), resumer=self)
@@ -613,7 +625,7 @@ class If(RequiresEmitStatement):
         self.anchors.extend(self.condition.get_anchors())
         self.anchors.extend(self.if_branch.get_anchors())
         self.anchors.extend(self.else_branch.get_anchors())
-        self._own_eager_promises = [*self.if_branch.get_eager_promises(), *self.else_branch.get_eager_promises()]
+        self.own_eager_promises = [*self.if_branch.get_eager_promises(), *self.else_branch.get_eager_promises()]
 
     def get_all_eager_promises(self) -> Iterator["StaticEagerPromise"]:
         return chain(super().get_all_eager_promises(), self.condition.get_all_eager_promises())
@@ -671,7 +683,7 @@ class ConditionalExpression(ExpressionStatement):
         self.anchors.extend(self.condition.get_anchors())
         self.anchors.extend(self.if_expression.get_anchors())
         self.anchors.extend(self.else_expression.get_anchors())
-        self._own_eager_promises = [
+        self.own_eager_promises = [
             *self.if_expression.get_all_eager_promises(),
             *self.else_expression.get_all_eager_promises(),
         ]
@@ -869,7 +881,10 @@ class Constructor(ExpressionStatement):
             attr = self.type.get_attribute(k)
             if attr is None:
                 raise TypingException(self.__attribute_locations[k], f"no attribute {k} on type {self.type.get_full_name()}")
-            type_hint = attr.get_type().get_base_type()
+            # Whether we use type or type_internal doesn't matter here,
+            # because this argument will only ever be used on entity types
+            # which can't be references
+            type_hint = attr.type_internal.get_base_type()
             # don't notify the rhs for index attributes because it won't be able to resolve the reference
             # (index attributes need to be resolved before the instance can be constructed)
             v.normalize(
@@ -919,7 +934,7 @@ class Constructor(ExpressionStatement):
             else:
                 self._direct_attributes[k] = v
 
-        self._own_eager_promises = list(
+        self.own_eager_promises = list(
             chain.from_iterable(subconstructor.get_all_eager_promises() for subconstructor in self.type.get_sub_constructor())
         )
 
@@ -952,7 +967,7 @@ class Constructor(ExpressionStatement):
                 )
             elif local_type is not None:
                 # always prefer local type, raise an exception if it is of an incorrect type
-                if not type_hint.is_subclass(local_type, strict=False):
+                if not local_type.is_subclass(type_hint, strict=False):
                     raise TypingException(
                         self,
                         f"Can not assign a value of type {str(local_type)} "
@@ -1026,7 +1041,7 @@ class Constructor(ExpressionStatement):
     ) -> abc.Mapping[str, object]:
         """
         Part of the execute flow: returns values for kwargs and the inverse relation derived from the lhs for which this
-        constructor is the rhs, if appliccable.
+        constructor is the rhs, if applicable.
         """
         type_class = self.type
         assert type_class

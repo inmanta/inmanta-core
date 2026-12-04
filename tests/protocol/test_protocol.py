@@ -20,14 +20,15 @@ import asyncio
 import base64
 import datetime
 import json
+import logging
 import random
 import time
 import urllib.parse
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from enum import Enum
 from itertools import chain
-from typing import Any, Optional, Union
+from typing import Annotated, Any, Optional, Union
 
 import pydantic
 import pytest
@@ -36,10 +37,12 @@ from tornado import web
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 from tornado.httputil import url_concat
 
+import utils
 from inmanta import config, const, protocol
 from inmanta.const import ClientType
 from inmanta.data.model import BaseModel
 from inmanta.protocol import VersionMatch, exceptions, json_encode
+from inmanta.protocol.auth.decorators import auth
 from inmanta.protocol.common import (
     HTML_CONTENT,
     HTML_CONTENT_WITH_UTF8_CHARSET,
@@ -64,7 +67,7 @@ from utils import make_random_file
 
 
 async def test_client_files(client):
-    (hash, content, body) = make_random_file()
+    hash, content, body = make_random_file()
 
     # Check if the file exists
     result = await client.stat_file(id=hash)
@@ -82,7 +85,7 @@ async def test_client_files(client):
 
 
 async def test_client_files_lost(client):
-    (hash, content, body) = make_random_file()
+    hash, content, body = make_random_file()
 
     # Get the file
     result = await client.get_file(id=hash)
@@ -95,7 +98,7 @@ async def test_sync_client_files(client):
     def do_test():
         sync_client = protocol.SyncClient("client")
 
-        (hash, content, body) = make_random_file()
+        hash, content, body = make_random_file()
 
         # Check if the file exists
         result = sync_client.stat_file(id=hash)
@@ -121,7 +124,7 @@ async def test_client_files_stat(client):
     file_names = []
     i = 0
     while i < 10:
-        (hash, content, body) = make_random_file()
+        hash, content, body = make_random_file()
         if hash not in file_names:
             file_names.append(hash)
             result = await client.upload_file(id=hash, content=body)
@@ -148,7 +151,7 @@ async def test_upload_file_twice(client):
         assert result.code == 200
         assert len(result.result["files"]) == 0
 
-    (hash, content, body) = make_random_file()
+    hash, content, body = make_random_file()
 
     result = await client.stat_files(files=[hash])
     assert result.code == 200
@@ -182,7 +185,7 @@ async def test_diff(client):
 
 
 async def test_client_files_bad(server, client):
-    (hash, content, body) = make_random_file()
+    hash, content, body = make_random_file()
     # Create the file
     result = await client.upload_file(id=hash + "a", content=body)
     assert result.code == 400
@@ -192,7 +195,7 @@ async def test_gzip_encoding(server):
     """
     Test if the server accepts gzipped encoding and returns gzipped encoding.
     """
-    (hash, content, body) = make_random_file(size=1024)
+    hash, content, body = make_random_file(size=1024)
 
     port = opt.server_bind_port.get()
     url = f"http://localhost:{port}/api/v1/file/{hash}"
@@ -262,7 +265,8 @@ async def test_method_properties():
     Test method properties decorator and helper functions
     """
 
-    @protocol.method(path="/test", operation="PUT", client_types=["api"], api_prefix="x", api_version=2)
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+    @protocol.method(path="/test", operation="PUT", client_types=[const.ClientType.api], api_prefix="x", api_version=2)
     def test_method(name):
         """
         Create a new project
@@ -274,12 +278,33 @@ async def test_method_properties():
     assert props.get_call_url({}) == "/x/v2/test"
 
 
+def test_call_url_only_formats_path_params():
+    """
+    Only the path parameters are formatted into the url, the other arguments go in the body or the query string.
+    """
+
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+    @protocol.method(path="/test/<id>", operation="PUT", client_types=[const.ClientType.api], api_prefix="x", api_version=2)
+    def test_method_with_body(id: str, body: object):
+        """
+        Update an object
+        """
+
+    class NotFormattable:
+        def __str__(self) -> str:
+            raise AssertionError("A body argument was formatted into the url")
+
+    props = protocol.common.MethodProperties.methods["test_method_with_body"][0]
+    assert props.get_call_url({"id": "a/b", "body": NotFormattable()}) == "/x/v2/test/a%2Fb"
+
+
 async def test_invalid_client_type():
     """
     Test invalid client ype
     """
     with pytest.raises(InvalidMethodDefinition) as e:
 
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
         @protocol.method(path="/test", operation="PUT", client_types=["invalid"])
         def test_method(name):
             """
@@ -294,7 +319,8 @@ async def test_call_arguments_defaults():
     Test processing RPC messages
     """
 
-    @protocol.method(path="/test", operation="PUT", client_types=["api"])
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+    @protocol.method(path="/test", operation="PUT", client_types=[const.ClientType.api])
     def test_method(name: str, value: int = 10):
         """
         Create a new project
@@ -302,15 +328,123 @@ async def test_call_arguments_defaults():
 
     method = protocol.common.UrlMethod(
         protocol.common.MethodProperties.methods["test_method"][0],
-        protocol.endpoints.CallTarget(),
+        protocol.common.CallTarget(),
         test_method,
         "test_method",
     )
-    call = CallArguments(method, {"name": "test"}, {})
+    call = CallArguments(config=method, message={"name": "test"}, request_headers={})
     await call.process()
 
     assert call.call_args["name"] == "test"
     assert call.call_args["value"] == 10
+
+
+async def test_call_arguments_policy_engine_call_args():
+    """
+    The policy engine input names header arguments after their header and shares the argument values with the call
+    arguments instead of copying them, because a request body can be large.
+    """
+
+    async def _id(x: object, dct: dict[str, str]) -> object:
+        return x
+
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+    @protocol.method(
+        path="/test",
+        operation="PUT",
+        arg_options={"header_param": ArgOption(header="X-Inmanta-Header-Param", getter=_id)},
+        client_types=[const.ClientType.api],
+    )
+    def test_method_policy_args(header_param: str, items: list[dict[str, str]]):
+        """
+        Store items
+        """
+
+    method = protocol.common.UrlMethod(
+        protocol.common.MethodProperties.methods["test_method_policy_args"][0],
+        protocol.common.CallTarget(),
+        test_method_policy_args,
+        "test_method_policy_args",
+    )
+    call = CallArguments(
+        config=method,
+        message={"items": [{"name": "a"}, {"name": "b"}]},
+        request_headers={"X-Inmanta-Header-Param": "header_value"},
+    )
+    await call.process()
+
+    assert call.policy_engine_call_args == {
+        "X-Inmanta-Header-Param": "header_value",
+        "items": [{"name": "a"}, {"name": "b"}],
+    }
+    assert call.policy_engine_call_args["items"] is call.call_args["items"]
+
+
+@pytest.mark.parametrize(
+    "arg_type, arg_value, expected_value",
+    [
+        # A query parameter that occurs once is parsed as a scalar, but a list is expected.
+        (Sequence[str], "val1", ["val1"]),
+        (Optional[Sequence[str]], "val1", ["val1"]),
+        (Sequence[str], ["val1", "val2"], ["val1", "val2"]),
+        # None is a valid value for an optional argument and must be preserved.
+        (Optional[Sequence[str]], None, None),
+        (Optional[Annotated[Sequence[str], "metadata"]], None, None),
+        (Annotated[Optional[Sequence[str]], "metadata"], None, None),
+        # An annotated type behaves like the type it annotates.
+        (Annotated[Sequence[str], "metadata"], "val1", ["val1"]),
+        (Optional[Annotated[Sequence[str], "metadata"]], "val1", ["val1"]),
+        (Annotated[Optional[Sequence[str]], "metadata"], "val1", ["val1"]),
+        (Annotated[Mapping[str, object], "metadata"], {"key": "val"}, {"key": "val"}),
+        (Optional[Annotated[Mapping[str, object], "metadata"]], {"key": "val"}, {"key": "val"}),
+        # A type that is not generic.
+        (pydantic.SecretStr, "secret", "secret"),
+        # Types that are not a list.
+        (str, "val1", "val1"),
+        (Mapping[str, str], {"key": "val"}, {"key": "val"}),
+    ],
+)
+def test_ensure_list_if_list_type(arg_type: type[object], arg_value: object, expected_value: object) -> None:
+    """
+    Verify that a value is mapped onto a list if and only if the argument is of a list type and the value is not a list.
+    """
+    assert CallArguments._ensure_list_if_list_type(arg_type, arg_value) == expected_value
+
+
+@pytest.mark.parametrize("provided_via_query_string", [True, False])
+async def test_call_arguments_single_element_list(provided_via_query_string: bool) -> None:
+    """
+    Verify that an argument of a list type that holds a single element is mapped onto a list when it was provided via the
+    query string, and that it is left untouched when it was provided in the body of the request.
+    """
+
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+    @protocol.method(path="/test", operation="DELETE", client_types=[const.ClientType.api])
+    def test_method(names: Sequence[str]):
+        """
+        A method that accepts a list of names
+        """
+
+    method = protocol.common.UrlMethod(
+        protocol.common.MethodProperties.methods["test_method"][0],
+        protocol.common.CallTarget(),
+        test_method,
+        "test_method",
+    )
+    call = CallArguments(
+        config=method,
+        message={"names": "name1"},
+        request_headers={},
+        query_string_arguments={"names"} if provided_via_query_string else frozenset(),
+    )
+
+    if provided_via_query_string:
+        await call.process()
+        assert call.call_args["names"] == ["name1"]
+    else:
+        # A scalar in the body of the request doesn't match the declared list type.
+        with pytest.raises(exceptions.BadRequest):
+            await call.process()
 
 
 def test_create_client():
@@ -319,6 +453,33 @@ def test_create_client():
 
     with pytest.raises(AssertionError):
         protocol.Client("agent", "120")
+
+
+def test_sync_client_call_timeout():
+    """
+    Verify that the SyncClient waits for the entire duration of the request_timeout config option (plus a small
+    buffer) and not just for the connection timeout. This ensures that a request_timeout larger than the connection
+    timeout is honored instead of being prematurely aborted by the synchronous wrapper.
+    """
+    from inmanta.config import Config
+
+    Config.set("client_rest_transport", "request_timeout", "300")
+
+    sync_client = protocol.SyncClient("client", timeout=60)
+    # The request timeout (300) dominates the connection timeout (60), plus a 5 second buffer.
+    assert sync_client._get_call_timeout() == 305
+
+    # When the underlying client has no REST transport, there is no request timeout and the connection
+    # timeout is used as a fallback.
+    client_without_transport = protocol.Client("client", timeout=60, with_rest_client=False)
+    sync_client_without_transport = protocol.SyncClient(client=client_without_transport, timeout=60)
+    assert sync_client_without_transport._get_call_timeout() == 60
+
+    # A request_timeout of 0 disables the request timeout in Tornado. In that case the connection
+    # timeout is used as a fallback instead of a nonsensical 5 second timeout.
+    Config.set("client_rest_transport", "request_timeout", "0")
+    sync_client_without_request_timeout = protocol.SyncClient("client", timeout=60)
+    assert sync_client_without_request_timeout._get_call_timeout() == 60
 
 
 async def test_pydantic():
@@ -330,7 +491,8 @@ async def test_pydantic():
         id: uuid.UUID
         name: str
 
-    @protocol.method(path="/test", operation="PUT", client_types=["api"])
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+    @protocol.method(path="/test", operation="PUT", client_types=[const.ClientType.api])
     def test_method(project: Project):
         """
         Create a new project
@@ -338,12 +500,12 @@ async def test_pydantic():
 
     method = protocol.common.UrlMethod(
         protocol.common.MethodProperties.methods["test_method"][0],
-        protocol.endpoints.CallTarget(),
+        protocol.common.CallTarget(),
         test_method,
         "test_method",
     )
     id = uuid.uuid4()
-    call = CallArguments(method, {"project": {"name": "test", "id": str(id)}}, {})
+    call = CallArguments(config=method, message={"project": {"name": "test", "id": str(id)}}, request_headers={})
     await call.process()
 
     project = call.call_args["project"]
@@ -351,7 +513,7 @@ async def test_pydantic():
     assert project.id == id
 
     with pytest.raises(exceptions.BadRequest):
-        call = CallArguments(method, {"project": {"name": "test", "id": "abcd"}}, {})
+        call = CallArguments(config=method, message={"project": {"name": "test", "id": "abcd"}}, request_headers={})
         await call.process()
 
 
@@ -397,13 +559,15 @@ async def test_pydantic_alias(server_config, async_finalizer):
         validate_: bool = pydantic.Field(..., alias="validate")
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="POST", client_types=[const.ClientType.api])
         def test_method(project: Project) -> ReturnValue[Project]:  # NOQA
             """
             Create a new project
             """
 
-        @protocol.typedmethod(path="/test2", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test2", operation="POST", client_types=[const.ClientType.api])
         def test_method2(project: list[Project]) -> ReturnValue[list[Project]]:  # NOQA
             """
             Create a new project
@@ -444,13 +608,14 @@ async def test_pydantic_alias(server_config, async_finalizer):
     await roundtrip(projectt)
 
 
-async def test_return_non_warnings(server_config, async_finalizer):
+async def test_return_non_warnings(server_config, async_finalizer, caplog):
     """
     Test return none but pushing warnings
     """
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="POST", client_types=[const.ClientType.api])
         def test_method(name: str) -> ReturnValue[None]:  # NOQA
             """
             Create a new project
@@ -479,6 +644,11 @@ async def test_return_non_warnings(server_config, async_finalizer):
     assert "warnings" in response.result["metadata"]
     assert "error1" in response.result["metadata"]["warnings"]
 
+    with caplog.at_level(logging.WARNING):
+        assert await client.test_method("x").value() is None
+        utils.log_contains(caplog, "inmanta.protocol.common", logging.WARNING, "error1")
+        utils.log_contains(caplog, "inmanta.protocol.common", logging.WARNING, "error2")
+
 
 async def test_invalid_handler():
     """
@@ -487,7 +657,8 @@ async def test_invalid_handler():
     with pytest.raises(ValueError):
 
         class ProjectServer(ServerSlice):
-            @protocol.method(path="/test", operation="POST", client_types=["api"])
+            @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+            @protocol.method(path="/test", operation="POST", client_types=[const.ClientType.api])
             def test_method(self):
                 """
                 Create a new project
@@ -508,7 +679,8 @@ async def test_return_value(server_config, async_finalizer):
         name: str
 
     class ProjectServer(ServerSlice):
-        @protocol.method(path="/test", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.method(path="/test", operation="POST", client_types=[const.ClientType.api])
         def test_method(project: Project) -> ReturnValue[Project]:  # NOQA
             """
             Create a new project
@@ -545,17 +717,20 @@ async def test_return_model(server_config, async_finalizer):
         name: str
 
     class ProjectServer(ServerSlice):
-        @protocol.method(path="/test", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.method(path="/test", operation="POST", client_types=[const.ClientType.api])
         def test_method(project: Project) -> Project:  # NOQA
             """
             Create a new project
             """
 
-        @protocol.method(path="/test2", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.method(path="/test2", operation="POST", client_types=[const.ClientType.api])
         def test_method2(project: Project) -> None:  # NOQA
             pass
 
-        @protocol.method(path="/test3", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.method(path="/test3", operation="POST", client_types=[const.ClientType.api])
         def test_method3(project: Project) -> None:  # NOQA
             pass
 
@@ -604,7 +779,8 @@ async def test_data_envelope(server_config, async_finalizer):
         name: str
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="POST", client_types=[const.ClientType.api])
         def test_method(project: Project) -> ReturnValue[Project]:  # NOQA
             pass
 
@@ -613,7 +789,8 @@ async def test_data_envelope(server_config, async_finalizer):
             new_project = project.copy()
             return ReturnValue(response=new_project)
 
-        @protocol.typedmethod(path="/test2", operation="POST", client_types=["api"], envelope_key="method")
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test2", operation="POST", client_types=[const.ClientType.api], envelope_key="method")
         def test_method2(project: Project) -> ReturnValue[Project]:  # NOQA
             pass
 
@@ -622,7 +799,8 @@ async def test_data_envelope(server_config, async_finalizer):
             new_project = project.copy()
             return ReturnValue(response=new_project)
 
-        @protocol.method(path="/test3", operation="POST", client_types=["api"], envelope=True)
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.method(path="/test3", operation="POST", client_types=[const.ClientType.api], envelope=True)
         def test_method3(project: Project):  # NOQA
             pass
 
@@ -630,7 +808,10 @@ async def test_data_envelope(server_config, async_finalizer):
         async def test_method3(self, project: dict) -> Apireturn:
             return 200, {"id": 1, "name": 2}
 
-        @protocol.method(path="/test4", operation="POST", client_types=["api"], envelope=True, envelope_key="project")
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.method(
+            path="/test4", operation="POST", client_types=[const.ClientType.api], envelope=True, envelope_key="project"
+        )
         def test_method4(project: Project):  # NOQA
             pass
 
@@ -685,7 +866,8 @@ async def test_invalid_paths():
     """
     with pytest.raises(InvalidPathException) as e:
 
-        @protocol.method(path="test", operation="PUT", client_types=["api"], api_prefix="x", api_version=2)
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.method(path="test", operation="PUT", client_types=[const.ClientType.api], api_prefix="x", api_version=2)
         def test_method(name):
             pass
 
@@ -693,7 +875,10 @@ async def test_invalid_paths():
 
     with pytest.raises(InvalidPathException) as e:
 
-        @protocol.method(path="/test/<othername>", operation="PUT", client_types=["api"], api_prefix="x", api_version=2)
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.method(
+            path="/test/<othername>", operation="PUT", client_types=[const.ClientType.api], api_prefix="x", api_version=2
+        )
         def test_method2(name):
             pass
 
@@ -707,11 +892,13 @@ async def test_nested_paths(server_config, async_finalizer):
         name: str
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test/<data>", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test/<data>", operation="GET", client_types=[const.ClientType.api])
         def test_method(data: str) -> Project:  # NOQA
             pass
 
-        @protocol.typedmethod(path="/test/<data>/config", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test/<data>/config", operation="GET", client_types=[const.ClientType.api])
         def test_method2(data: str) -> Project:  # NOQA
             pass
 
@@ -750,7 +937,8 @@ async def test_list_basemodel_argument(server_config, async_finalizer):
         name: str
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="POST", client_types=[const.ClientType.api])
         def test_method(data: list[Project], data2: list[int]) -> Project:  # NOQA
             pass
 
@@ -782,7 +970,8 @@ async def test_dict_basemodel_argument(server_config, async_finalizer):
         name: str
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="POST", client_types=[const.ClientType.api])
         def test_method(data: dict[str, Project], data2: dict[str, int]) -> Project:  # NOQA
             pass
 
@@ -815,7 +1004,8 @@ async def test_dict_with_optional_values(server_config, async_finalizer):
         val: Optional[types]
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="POST", client_types=[const.ClientType.api])
         def test_method(data: dict[str, Optional[types]]) -> Result:  # NOQA
             pass
 
@@ -825,7 +1015,8 @@ async def test_dict_with_optional_values(server_config, async_finalizer):
             assert "test" in data
             return Result(val=data["test"])
 
-        @protocol.typedmethod(path="/test", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test", operation="GET", client_types=[const.ClientType.api])
         def test_method2(data: Optional[str] = None) -> None:  # NOQA
             pass
 
@@ -867,7 +1058,8 @@ async def test_dict_and_list_return(server_config, async_finalizer):
         name: str
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="POST", client_types=[const.ClientType.api])
         def test_method(data: Project) -> list[Project]:  # NOQA
             pass
 
@@ -875,7 +1067,8 @@ async def test_dict_and_list_return(server_config, async_finalizer):
         async def test_method(self, data: Project) -> list[Project]:  # NOQA
             return [Project(name="test_method")]
 
-        @protocol.typedmethod(path="/test2", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test2", operation="POST", client_types=[const.ClientType.api])
         def test_method2(data: Project) -> list[str]:  # NOQA
             pass
 
@@ -908,7 +1101,8 @@ async def test_method_definition():
     """
     with pytest.raises(InvalidMethodDefinition) as e:
 
-        @protocol.typedmethod(path="/test", operation="PUT", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="PUT", client_types=[const.ClientType.api])
         def test_method1(name) -> None:
             """
             Create a new project
@@ -918,30 +1112,36 @@ async def test_method_definition():
 
     with pytest.raises(InvalidMethodDefinition) as e:
 
-        @protocol.typedmethod(path="/test", operation="PUT", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="PUT", client_types=[const.ClientType.api])
         def test_method2(name: Iterator[str]) -> None:
             """
             Create a new project
             """
 
-    assert "Type collections.abc.Iterator[str] of argument name can only be generic List, Dict or Literal" in str(e.value)
+    assert (
+        "Type collections.abc.Iterator[str] of argument name can only be generic list / Sequence, dict / Mapping or Literal"
+        in str(e.value)
+    )
 
     with pytest.raises(InvalidMethodDefinition) as e:
 
-        @protocol.typedmethod(path="/test", operation="PUT", client_types=["api"])
-        def test_method3(name: list[object]) -> None:
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="PUT", client_types=[const.ClientType.api])
+        def test_method3(name: list[tuple]) -> None:
             """
             Create a new project
             """
 
     assert (
-        "Type object of argument name must be one of BaseModel, Enum, UUID, str, float, int, bool, datetime, "
-        "bytes, AnyUrl or a List of these types or a Dict with str keys and values of these types."
+        "Type tuple of argument name must be one of BaseModel, Enum, UUID, str, float, int, bool, datetime, "
+        "bytes, AnyUrl, SecretStr or a List of these types or a Dict with str keys and values of these types."
     ) in str(e.value)
 
     with pytest.raises(InvalidMethodDefinition) as e:
 
-        @protocol.typedmethod(path="/test", operation="PUT", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="PUT", client_types=[const.ClientType.api])
         def test_method4(name: dict[int, str]) -> None:
             """
             Create a new project
@@ -951,24 +1151,27 @@ async def test_method_definition():
 
     with pytest.raises(InvalidMethodDefinition) as e:
 
-        @protocol.typedmethod(path="/test", operation="PUT", client_types=["api"])
-        def test_method5(name: dict[str, object]) -> None:
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="PUT", client_types=[const.ClientType.api])
+        def test_method5(name: dict[str, tuple]) -> None:
             """
             Create a new project
             """
 
     assert (
-        "Type object of argument name must be one of BaseModel, Enum, UUID, str, float, int, bool, datetime, "
-        "bytes, AnyUrl or a List of these types or a Dict with str keys and values of these types."
+        "Type tuple of argument name must be one of BaseModel, Enum, UUID, str, float, int, bool, datetime, "
+        "bytes, AnyUrl, SecretStr or a List of these types or a Dict with str keys and values of these types."
     ) in str(e.value)
 
-    @protocol.typedmethod(path="/service_types/<service_type>", operation="DELETE", client_types=["api"])
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+    @protocol.typedmethod(path="/service_types/<service_type>", operation="DELETE", client_types=[const.ClientType.api])
     def lcm_service_type_delete(tid: uuid.UUID, service_type: str) -> None:
         """Delete an existing service type."""
 
 
 def test_optional():
-    @protocol.typedmethod(path="/service_types/<service_type>", operation="DELETE", client_types=["api"])
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+    @protocol.typedmethod(path="/service_types/<service_type>", operation="DELETE", client_types=[const.ClientType.api])
     def lcm_service_type_delete(tid: uuid.UUID, service_type: str, version: Optional[str] = None) -> None:
         """Delete an existing service type."""
 
@@ -979,7 +1182,8 @@ async def test_union_types(server_config, async_finalizer):
     AttributeTypes = Union[SimpleTypes, list[SimpleTypes], dict[str, SimpleTypes]]  # NOQA
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test", operation="GET", client_types=[const.ClientType.api])
         def test_method(data: SimpleTypes, version: Optional[int] = None) -> list[SimpleTypes]:  # NOQA
             pass
 
@@ -989,7 +1193,8 @@ async def test_union_types(server_config, async_finalizer):
                 return data
             return [data]
 
-        @protocol.typedmethod(path="/testp", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/testp", operation="POST", client_types=[const.ClientType.api])
         def test_methodp(data: AttributeTypes, version: Optional[int] = None) -> list[SimpleTypes]:  # NOQA
             pass
 
@@ -1039,7 +1244,8 @@ async def test_basemodel_validation(server_config, async_finalizer):
         value: str
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="POST", client_types=[const.ClientType.api])
         def test_method(data: Project) -> Project:  # NOQA
             pass
 
@@ -1103,14 +1309,19 @@ async def test_multi_version_method(server_config, async_finalizer):
         value: str
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test2", operation="POST", client_types=["api"], api_version=3)
-        @protocol.typedmethod(path="/test", operation="POST", client_types=["api"], api_version=2, envelope_key="data")
-        @protocol.typedmethod(path="/test", operation="POST", client_types=["api"], api_version=1, envelope_key="project")
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test2", operation="POST", client_types=[const.ClientType.api], api_version=3)
+        @protocol.typedmethod(
+            path="/test", operation="POST", client_types=[const.ClientType.api], api_version=2, envelope_key="data"
+        )
+        @protocol.typedmethod(
+            path="/test", operation="POST", client_types=[const.ClientType.api], api_version=1, envelope_key="project"
+        )
         def test_method(project: Project) -> Project:  # NOQA
             pass
 
         @protocol.handle(test_method)
-        async def test_method(self, project: Project) -> Project:  # NOQA
+        async def test_handle(self, project: Project) -> Project:  # NOQA
             return project
 
     rs = Server()
@@ -1180,8 +1391,13 @@ async def test_multi_version_handler(server_config, async_finalizer):
         value: str
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test", operation="POST", client_types=["api"], api_version=2, envelope_key="data")
-        @protocol.typedmethod(path="/test", operation="POST", client_types=["api"], api_version=1, envelope_key="project")
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(
+            path="/test", operation="POST", client_types=[const.ClientType.api], api_version=2, envelope_key="data"
+        )
+        @protocol.typedmethod(
+            path="/test", operation="POST", client_types=[const.ClientType.api], api_version=1, envelope_key="project"
+        )
         def test_method(project: Project) -> Project:  # NOQA
             pass
 
@@ -1218,7 +1434,8 @@ async def test_simple_return_type(server_config, async_finalizer):
     """Test methods with simple return types"""
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test", operation="POST", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="POST", client_types=[const.ClientType.api])
         def test_method(project: str) -> str:  # NOQA
             pass
 
@@ -1244,7 +1461,8 @@ async def test_html_content_type(server_config, async_finalizer):
     """Test whether API endpoints with a text/html content-type work."""
     html_content = "<html><body>test</body></html>"
 
-    @protocol.typedmethod(path="/test", operation="GET", client_types=["api"])
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+    @protocol.typedmethod(path="/test", operation="GET", client_types=[const.ClientType.api])
     def test_method() -> ReturnValue[str]:  # NOQA
         pass
 
@@ -1271,7 +1489,8 @@ async def test_html_content_type_with_utf8_encoding(server_config, async_finaliz
     """Test whether API endpoints with a "text/html; charset=UTF-8" content-type work."""
     html_content = "<html><body>test</body></html>"
 
-    @protocol.typedmethod(path="/test", operation="GET", client_types=["api"])
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+    @protocol.typedmethod(path="/test", operation="GET", client_types=[const.ClientType.api])
     def test_method() -> ReturnValue[str]:  # NOQA
         pass
 
@@ -1298,7 +1517,8 @@ async def test_octet_stream_content_type(server_config, async_finalizer):
     """Test whether API endpoints with an application/octet-stream content-type work."""
     byte_stream = b"test123"
 
-    @protocol.typedmethod(path="/test", operation="GET", client_types=["api"])
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+    @protocol.typedmethod(path="/test", operation="GET", client_types=[const.ClientType.api])
     def test_method() -> ReturnValue[bytes]:  # NOQA
         pass
 
@@ -1325,7 +1545,8 @@ async def test_zip_content_type(server_config, async_finalizer):
     """Test whether API endpoints with an application/zip content-type work."""
     zip_content = b"test123"
 
-    @protocol.typedmethod(path="/test", operation="GET", client_types=["api"])
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+    @protocol.typedmethod(path="/test", operation="GET", client_types=[const.ClientType.api])
     def test_method() -> ReturnValue[bytes]:  # NOQA
         pass
 
@@ -1350,7 +1571,8 @@ async def test_zip_content_type(server_config, async_finalizer):
 
 @pytest.fixture
 async def options_server():
-    @protocol.typedmethod(path="/test", operation="OPTIONS", client_types=["api"])
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+    @protocol.typedmethod(path="/test", operation="OPTIONS", client_types=[const.ClientType.api])
     def test_method() -> ReturnValue[str]:  # NOQA
         pass
 
@@ -1419,8 +1641,13 @@ async def test_tuple_index_out_of_range(server_config, async_finalizer):
         value: str
 
     class ProjectServer(ServerSlice):
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
         @protocol.typedmethod(
-            api_prefix="test", path="/project/<project>", operation="GET", arg_options=ENV_OPTS, client_types=["api"]
+            api_prefix="test",
+            path="/project/<project>",
+            operation="GET",
+            arg_options=ENV_OPTS,
+            client_types=[const.ClientType.api],
         )
         def test_method(
             tid: uuid.UUID, project: str, include_deleted: bool = False
@@ -1452,7 +1679,8 @@ async def test_tuple_index_out_of_range(server_config, async_finalizer):
 
 async def test_multiple_path_params(server_config, async_finalizer):
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=[const.ClientType.api])
         def test_method(id: str, name: str, age: int) -> str:  # NOQA
             pass
 
@@ -1475,6 +1703,7 @@ async def test_2151_method_header_parameter_in_body(async_finalizer, unused_tcp_
     async def _id(x: object, dct: dict[str, str]) -> object:
         return x
 
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
     @protocol.method(
         path="/testmethod",
         operation="POST",
@@ -1549,6 +1778,7 @@ async def test_2151_method_header_parameter_in_body(async_finalizer, unused_tcp_
 
 @pytest.mark.parametrize("return_value,valid", [(1, True), (None, True), ("Hello World!", False)])
 async def test_2277_typedmethod_return_optional(async_finalizer, return_value: object, valid: bool, server_config) -> None:
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
     @protocol.typedmethod(
         path="/typedtestmethod",
         operation="GET",
@@ -1582,15 +1812,64 @@ async def test_2277_typedmethod_return_optional(async_finalizer, return_value: o
         assert response.code == 400
 
 
-def test_method_strict_exception() -> None:
+def test_method_strict_exception_object() -> None:
+    """
+    Verify that an `Any` or `object` annotation is rejected, both as arg type and as return type
+    """
+
     with pytest.raises(InvalidMethodDefinition, match="Invalid type for argument arg: Any type is not allowed in strict mode"):
 
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
         @protocol.typedmethod(path="/testmethod", operation="POST", client_types=[const.ClientType.api])
         def test_method(arg: Any) -> None:
             pass
 
+    with pytest.raises(
+        InvalidMethodDefinition, match="Invalid type for argument arg: object type is not allowed in strict mode"
+    ):
+
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/testmethod_strict_object", operation="POST", client_types=[const.ClientType.api])
+        def test_method2(arg: object) -> None:
+            pass
+
+    with pytest.raises(
+        InvalidMethodDefinition, match="Invalid type for argument arg: object type is not allowed in strict mode"
+    ):
+
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/testmethod_strict_object_nested", operation="GET", client_types=[const.ClientType.api])
+        def test_method_return(arg: dict[str, object]) -> None:
+            pass
+
+    with pytest.raises(
+        InvalidMethodDefinition, match="Invalid type for argument return type: object type is not allowed in strict mode"
+    ):
+
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/testmethod_strict_object_return", operation="GET", client_types=[const.ClientType.api])
+        def test_method_return2() -> object:
+            pass
+
+
+def test_method_nonstrict_allows_object() -> None:
+    """
+    Verify that `object` annotations are allowed in nonstrict mode.
+    """
+
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+    @protocol.typedmethod(
+        path="/testmethod_nonstrict_object",
+        operation="POST",
+        client_types=[const.ClientType.api],
+        strict_typing=False,
+    )
+    def test_method(arg: object, mapping: dict[str, object]) -> object:
+        pass
+
 
 async def test_method_nonstrict_allowed(async_finalizer, server_config) -> None:
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
     @protocol.typedmethod(path="/zipsingle", operation="POST", client_types=[const.ClientType.api], strict_typing=False)
     def merge_dicts(one: dict[str, Any], other: dict[str, int], any_arg: Any) -> dict[str, Any]:
         """
@@ -1652,11 +1931,17 @@ async def test_method_nonstrict_allowed(async_finalizer, server_config) -> None:
             "/api/v1/test/1/monty?filter=a&filter=b&filter=%2C%26%3F%3D%25&filter=c&filter=.",
         ),
         (list[str], ["a ", "b", "c", ","], "/api/v1/test/1/monty?filter=a+&filter=b&filter=c&filter=%2C"),
+        # An annotated dict behaves like the dict it annotates.
+        (Annotated[dict[str, str], "metadata"], {"a": "b"}, "/api/v1/test/1/monty?filter.a=b"),
+        (Optional[Annotated[dict[str, list[str]], "metadata"]], {"a": ["b"]}, "/api/v1/test/1/monty?filter.a=b"),
     ],
 )
 async def test_dict_list_get_roundtrip(server_config, async_finalizer, param_type, param_value, expected_url):
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=["api"], strict_typing=False)
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(
+            path="/test/<id>/<name>", operation="GET", client_types=[const.ClientType.api], strict_typing=False
+        )
         def test_method(id: str, name: str, filter: param_type) -> Any:  # NOQA
             pass
 
@@ -1682,9 +1967,41 @@ async def test_dict_list_get_roundtrip(server_config, async_finalizer, param_typ
     assert response.result["data"] == param_value
 
 
+async def test_annotated_dict_query_string_post(server_config, async_finalizer):
+    """
+    Verify that an annotated dict argument, passed via the query string of a POST request, is parsed into a dict
+    instead of failing with a server error.
+    """
+
+    class ProjectServer(ServerSlice):
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test/<id>", operation="POST", client_types=[const.ClientType.api])
+        def test_method(id: str, filter: Optional[Annotated[dict[str, str], "metadata"]] = None) -> str | None:  # NOQA
+            pass
+
+        @protocol.handle(test_method)
+        async def test_method(
+            self, id: str, filter: Optional[Annotated[dict[str, str], "metadata"]] = None
+        ) -> str | None:  # NOQA
+            return ",".join(f"{key}={value}" for key, value in filter.items()) if filter is not None else ""
+
+    rs = Server()
+    server = ProjectServer(name="projectserver")
+    rs.add_slice(server)
+    await rs.start()
+    async_finalizer.add(server.stop)
+    async_finalizer.add(rs.stop)
+
+    request = HTTPRequest(url=f"http://localhost:{server_bind_port.get()}/api/v1/test/1?filter.a=b", method="POST", body="{}")
+    response = await AsyncHTTPClient().fetch(request, raise_error=False)
+    assert response.code == 200
+    assert json.loads(response.body)["data"] == "a=b"
+
+
 async def test_dict_get_optional(server_config, async_finalizer):
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=[const.ClientType.api])
         def test_method(id: str, name: str, filter: Optional[dict[str, str]] = None) -> str:  # NOQA
             pass
 
@@ -1716,7 +2033,8 @@ async def test_dict_get_optional(server_config, async_finalizer):
 
 async def test_dict_list_nested_get_optional(server_config, async_finalizer):
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=[const.ClientType.api])
         def test_method(id: str, name: str, filter: Optional[dict[str, list[str]]] = None) -> str:  # NOQA
             pass
 
@@ -1765,7 +2083,8 @@ async def test_dict_list_get_invalid(server_config, async_finalizer, param_type,
     with pytest.raises(InvalidMethodDefinition) as e:
 
         class ProjectServer(ServerSlice):
-            @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=["api"])
+            @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+            @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=[const.ClientType.api])
             def test_method(id: str, name: str, filter: param_type) -> str:  # NOQA
                 pass
 
@@ -1778,11 +2097,13 @@ async def test_dict_list_get_invalid(server_config, async_finalizer, param_type,
 
 async def test_list_get_optional(server_config, async_finalizer):
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=[const.ClientType.api])
         def test_method(id: str, name: str, sort: Optional[list[int]] = None) -> str:  # NOQA
             pass
 
-        @protocol.typedmethod(path="/test_uuid/<id>", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test_uuid/<id>", operation="GET", client_types=[const.ClientType.api])
         def test_method_uuid(id: str, sort: Optional[list[uuid.UUID]] = None) -> str:  # NOQA
             pass
 
@@ -1821,7 +2142,8 @@ async def test_list_get_optional(server_config, async_finalizer):
 
 async def test_dicts_multiple_get(server_config, async_finalizer):
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=[const.ClientType.api])
         def test_method(id: str, name: str, filter: dict[str, list[str]], another_filter: dict[str, str]) -> str:  # NOQA
             pass
 
@@ -1852,15 +2174,18 @@ async def test_dicts_multiple_get(server_config, async_finalizer):
 
 async def test_dict_list_get_by_url(server_config, async_finalizer):
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test/<id>/<name>", operation="GET", client_types=[const.ClientType.api])
         def test_method(id: str, name: str, filter: dict[str, str]) -> str:  # NOQA
             pass
 
-        @protocol.typedmethod(path="/test_list/<id>", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test_list/<id>", operation="GET", client_types=[const.ClientType.api])
         def test_method_list(id: str, filter: list[int]) -> str:  # NOQA
             pass
 
-        @protocol.typedmethod(path="/test_dict_of_lists/<id>", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test_dict_of_lists/<id>", operation="GET", client_types=[const.ClientType.api])
         def test_method_dict_of_lists(id: str, filter: dict[str, list[str]]) -> str:  # NOQA
             pass
 
@@ -1942,7 +2267,8 @@ async def test_api_datetime_utc(server_config, async_finalizer):
     naive_utc: datetime.datetime = now.astimezone(datetime.timezone.utc).replace(tzinfo=None)
 
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test", operation="GET", client_types=[const.ClientType.api])
         def test_method(timestamp: datetime.datetime) -> list[datetime.datetime]:
             pass
 
@@ -2020,6 +2346,7 @@ async def test_dict_of_list(server_config, async_finalizer):
         attr: int
 
     class ProjectServer(ServerSlice):
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
         @protocol.typedmethod(path="/test", operation="GET", client_types=[const.ClientType.api])
         def test_method(id: str) -> dict[str, list[APydanticType]]:
             pass
@@ -2044,7 +2371,8 @@ async def test_dict_of_list(server_config, async_finalizer):
 
 async def test_return_value_with_meta(server_config, async_finalizer):
     class ProjectServer(ServerSlice):
-        @protocol.typedmethod(path="/test", operation="GET", client_types=["api"])
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test", operation="GET", client_types=[const.ClientType.api])
         def test_method(with_warning: bool) -> ReturnValueWithMeta[str]:  # NOQA
             pass
 
@@ -2083,6 +2411,7 @@ async def test_kwargs(server_config, async_finalizer):
     """
 
     class ProjectServer(ServerSlice):
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
         @protocol.typedmethod(path="/test", operation="POST", client_types=[ClientType.api], varkw=True)
         def test_method(id: str, **kwargs: object) -> dict[str, str]:  # NOQA
             """
@@ -2113,6 +2442,7 @@ async def test_get_description_foreach_http_status_code() -> None:
     """
 
     class ProjectServer(ServerSlice):
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
         @protocol.typedmethod(path="/test", operation="POST", client_types=[ClientType.api], varkw=True)
         def test_method1(id: str, **kwargs: object) -> dict[str, str]:  # NOQA
             """
@@ -2123,6 +2453,7 @@ async def test_get_description_foreach_http_status_code() -> None:
             :raises 500: A server error.
             """
 
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
         @protocol.typedmethod(path="/test", operation="POST", client_types=[ClientType.api], varkw=True)
         def test_method2(id: str, **kwargs: object) -> dict[str, str]:  # NOQA
             """
@@ -2146,3 +2477,17 @@ async def test_get_description_foreach_http_status_code() -> None:
     assert response_code_to_description[200] == ""
     assert response_code_to_description[404] == ""
     assert response_code_to_description[500] == ""
+
+
+async def test_token_param_not_present_in_method_signature() -> None:
+    """
+    Verify that an exception is raised if the method defines a token_param, but
+    that parameter is not present in the signature of the method.
+    """
+    with pytest.raises(InvalidMethodDefinition) as excinfo:
+
+        @protocol.typedmethod(path="/test", operation="GET", client_types=[ClientType.api], token_param="test")
+        def test_method1() -> dict[str, str]:  # NOQA
+            pass
+
+    assert "token_param (test) is missing in parameters of method." in str(excinfo.value)

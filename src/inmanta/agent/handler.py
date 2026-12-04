@@ -17,14 +17,16 @@ Contact: code@inmanta.com
 """
 
 import base64
+import copy
 import inspect
+import itertools
 import json
 import logging
 import traceback
 import typing
 import uuid
 from abc import ABC, abstractmethod
-from collections import abc
+from collections.abc import Awaitable, Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from functools import partial
 from typing import Any, Callable, Generic, Optional, TypeVar, Union, cast, overload
@@ -32,13 +34,15 @@ from typing import Any, Callable, Generic, Optional, TypeVar, Union, cast, overl
 from tornado import concurrent
 
 import inmanta
-from inmanta import const, data, protocol, resources, tracing
+from inmanta import const, protocol, references, resources, tracing
 from inmanta.agent.cache import AgentCache
 from inmanta.const import ParameterSource, ResourceState
-from inmanta.data.model import AttributeStateChange, BaseModel, DiscoveredResource, LinkedDiscoveredResource
+from inmanta.dto.diff import AttributeStateChange
+from inmanta.dto.discovery import DiscoveredResourceInput
+from inmanta.dto.log import LogLine
 from inmanta.protocol import Result, json_encode
 from inmanta.stable_api import stable_api
-from inmanta.types import ResourceIdStr, SimpleTypes
+from inmanta.types import BaseModel, ResourceIdStr, SimpleTypes
 from inmanta.util import hash_file
 
 if typing.TYPE_CHECKING:
@@ -226,32 +230,36 @@ class LoggerABC(ABC):
 
     Child classes are responsible for implementing a _log_msg method with the
     concrete logging implementation.
+
+    The message takes its values from keyword arguments only, as named placeholders, for example
+    ctx.info("Created %(path)s", path=path). The message is formatted only when keyword arguments are given, so a
+    message without them is logged as is, also when it contains a percent sign.
     """
 
-    def critical(self, msg: str, *args: object, exc_info: bool = False, **kwargs: object) -> None:
-        self._log_msg(logging.CRITICAL, msg, *args, exc_info=exc_info, **kwargs)
+    def critical(self, msg: str, *, exc_info: bool = False, **kwargs: object) -> None:
+        self._log_msg(logging.CRITICAL, msg, exc_info=exc_info, **kwargs)
 
-    def error(self, msg: str, *args: object, exc_info: bool = False, **kwargs: object) -> None:
-        self._log_msg(logging.ERROR, msg, *args, exc_info=exc_info, **kwargs)
+    def error(self, msg: str, *, exc_info: bool = False, **kwargs: object) -> None:
+        self._log_msg(logging.ERROR, msg, exc_info=exc_info, **kwargs)
 
-    def warning(self, msg: str, *args: object, exc_info: bool = False, **kwargs: object) -> None:
-        self._log_msg(logging.WARNING, msg, *args, exc_info=exc_info, **kwargs)
+    def warning(self, msg: str, *, exc_info: bool = False, **kwargs: object) -> None:
+        self._log_msg(logging.WARNING, msg, exc_info=exc_info, **kwargs)
 
-    def info(self, msg: str, *args: object, exc_info: bool = False, **kwargs: object) -> None:
-        self._log_msg(logging.INFO, msg, *args, exc_info=exc_info, **kwargs)
+    def info(self, msg: str, *, exc_info: bool = False, **kwargs: object) -> None:
+        self._log_msg(logging.INFO, msg, exc_info=exc_info, **kwargs)
 
-    def debug(self, msg: str, *args: object, exc_info: bool = False, **kwargs: object) -> None:
-        self._log_msg(logging.DEBUG, msg, *args, exc_info=exc_info, **kwargs)
+    def debug(self, msg: str, *, exc_info: bool = False, **kwargs: object) -> None:
+        self._log_msg(logging.DEBUG, msg, exc_info=exc_info, **kwargs)
 
-    def exception(self, msg: str, *args: object, exc_info: bool = True, **kwargs: object) -> None:
-        self.error(msg, *args, exc_info=exc_info, **kwargs)
+    def exception(self, msg: str, *, exc_info: bool = True, **kwargs: object) -> None:
+        self.error(msg, exc_info=exc_info, **kwargs)
 
     @abstractmethod
     def _log_msg(
         self,
         level: int,
         msg: str,
-        *args: object,
+        *,
         exc_info: bool = False,
         **kwargs: object,
     ) -> None:
@@ -287,7 +295,7 @@ class HandlerContext(LoggerABC):
         self._action_id = action_id
         self._status: Optional[ResourceState] = None
         self._resource_state: Optional[const.HandlerResourceState] = None
-        self._logs: list[data.LogLine] = []
+        self._logs: list[LogLine] = []
         self.logger: logging.Logger
         if logger is None:
             self.logger = LOGGER
@@ -331,7 +339,7 @@ class HandlerContext(LoggerABC):
         return self._resource_state
 
     @property
-    def logs(self) -> list[data.LogLine]:
+    def logs(self) -> list[LogLine]:
         return self._logs
 
     def set_status(self, status: const.ResourceState) -> None:
@@ -347,10 +355,15 @@ class HandlerContext(LoggerABC):
 
     def set_resource_state(self, new_state: const.HandlerResourceState) -> None:
         """
-        Set the state of the resource
+        Set the state of the resource.
+        If setting the state to non_compliant, requires that the changes are registered first.
+        It is not possible to set the state to non_compliant and not register changes.
         """
+        if new_state is const.HandlerResourceState.non_compliant and len(self._changes) == 0:
+            raise InvalidOperation("Unable to set state to non_compliant before changes are set.")
+
         self._resource_state = new_state
-        if new_state == const.HandlerResourceState.skipped_for_dependency:
+        if new_state is const.HandlerResourceState.skipped_for_dependency:
             # This is the only state that is not present in const.ResourceState
             self._status = const.ResourceState.skipped
         else:
@@ -477,9 +490,7 @@ class HandlerContext(LoggerABC):
     def changes(self) -> dict[str, AttributeStateChange]:
         return self._changes
 
-    def _log_msg(self, level: int, msg: str, *args: object, exc_info: bool = False, **kwargs: object) -> None:
-        if len(args) > 0:
-            raise Exception("Args not supported")
+    def _log_msg(self, level: int, msg: str, *, exc_info: bool = False, **kwargs: object) -> None:
         if exc_info:
             kwargs["traceback"] = traceback.format_exc()
 
@@ -509,8 +520,8 @@ class HandlerContext(LoggerABC):
 
         packaged_kwargs = {k: clean_arg_value(k, v) for k, v in kwargs.items()}
 
-        log = data.LogLine.log(level, msg, **packaged_kwargs)
-        self.logger.log(level, "resource %s: %s", self._resource.id.resource_version_str(), log._data["msg"], exc_info=exc_info)
+        log = LogLine.log(level, msg, **packaged_kwargs)
+        self.logger.log(level, "resource %s: %s", self._resource.id.resource_version_str(), log.msg, exc_info=exc_info)
         self._logs.append(log)
 
 
@@ -529,7 +540,7 @@ class HandlerAPI(ABC, Generic[TResource]):
         :param io: Parameter for backwards compatibility. It is not used by the handler.
         """
         self._agent = agent
-        self._client: Optional[protocol.SessionClient] = None
+        self._client: Optional[protocol.Client] = None
 
         # explicit ioloop reference, as we don't want the ioloop for the current thread, but the one for the agent
         self._ioloop = agent.eventloop
@@ -546,7 +557,7 @@ class HandlerAPI(ABC, Generic[TResource]):
         self,
         ctx: HandlerContext,
         resource: TResource,
-        requires: abc.Mapping[ResourceIdStr, ResourceState],
+        requires: Mapping[ResourceIdStr, ResourceState],
     ) -> None:
         """
         Main entrypoint of the handler that will be called by the agent to deploy a resource on the server.
@@ -562,7 +573,7 @@ class HandlerAPI(ABC, Generic[TResource]):
         :param requires: A dictionary mapping the resource id of each dependency of the given resource to its resource state.
         """
 
-        def _call_resource_did_dependency_change() -> typing.Awaitable[Result]:
+        def _call_resource_did_dependency_change() -> Awaitable[Result[bool]]:
             return self.get_client().resource_did_dependency_change(
                 tid=self._agent.environment, rvid=resource.id.resource_version_str()
             )
@@ -580,8 +591,8 @@ class HandlerAPI(ABC, Generic[TResource]):
             return result.result["data"]
 
         def filter_resources_by_state(
-            reqs: abc.Mapping[ResourceIdStr, ResourceState], states: typing.Set[ResourceState]
-        ) -> abc.Mapping[ResourceIdStr, ResourceState]:
+            reqs: Mapping[ResourceIdStr, ResourceState], states: typing.Set[ResourceState]
+        ) -> Mapping[ResourceIdStr, ResourceState]:
             """
             Return a sub-dictionary of dependencies of this resource.
             Only keeping dependencies that are in a state that is in the provided set.
@@ -592,6 +603,15 @@ class HandlerAPI(ABC, Generic[TResource]):
 
             return {rid: state for rid, state in reqs.items() if state in states}
 
+        def execute_and_reload() -> None:
+            self.execute(ctx, resource)
+            if _should_reload():
+                self.do_reload(ctx, resource)
+
+        # report-only resources don't care about dependencies
+        if resource.report_only:
+            execute_and_reload()
+            return
         # Check if any dependencies got into any unexpected state
         dependencies_in_unexpected_state = filter_resources_by_state(
             requires,
@@ -627,9 +647,7 @@ class HandlerAPI(ABC, Generic[TResource]):
 
         failed_dependencies = [req for req, status in requires.items() if status != ResourceState.deployed]
         if not any(failed_dependencies):
-            self.execute(ctx, resource)
-            if _should_reload():
-                self.do_reload(ctx, resource)
+            execute_and_reload()
         else:
             ctx.set_resource_state(const.HandlerResourceState.skipped_for_dependency)
             ctx.info(
@@ -650,7 +668,7 @@ class HandlerAPI(ABC, Generic[TResource]):
         """
 
     @abstractmethod
-    def check_facts(self, ctx: HandlerContext, resource: TResource) -> dict[str, object]:
+    def check_facts(self, ctx: HandlerContext, resource: TResource) -> dict[str, str]:
         """
         This method is called by the agent to query for facts.
 
@@ -704,7 +722,7 @@ class HandlerAPI(ABC, Generic[TResource]):
         :param resource: The resource being handled.
         """
 
-    def facts(self, ctx: HandlerContext, resource: TResource) -> dict[str, object]:
+    def facts(self, ctx: HandlerContext, resource: TResource) -> dict[str, str]:
         """
         Override this method to implement fact querying. A queried fact can be reported back in two different ways:
         either via the return value of this method or by adding the fact to the HandlerContext via the
@@ -717,7 +735,7 @@ class HandlerAPI(ABC, Generic[TResource]):
         """
         return {}
 
-    def run_sync(self, func: typing.Callable[[], abc.Awaitable[T]]) -> T:
+    def run_sync(self, func: typing.Callable[[], Awaitable[T]]) -> T:
         """
         Run the given async function on the ioloop of the agent. It will block the current thread until the future
         resolves.
@@ -743,14 +761,17 @@ class HandlerAPI(ABC, Generic[TResource]):
 
         return f.result()
 
-    def get_client(self) -> protocol.SessionClient:
+    def get_client(self) -> protocol.Client:
         """
-        Get the client instance that identifies itself with the agent session.
+        Get a REST client for handler-initiated calls to the server.
 
-        :return: A client that is associated with the session of the agent that executes this handler.
+        Handlers run in executor processes that do not share the scheduler's websocket
+        connection, so this is a standalone REST client rather than a session-bound one.
+
+        :return: A client that authenticates as the "agent" endpoint.
         """
         if self._client is None:
-            self._client = protocol.SessionClient("agent", self._agent.sessionid)
+            self._client = protocol.Client("agent")
         return self._client
 
     def get_file(self, hash_id: str) -> Optional[bytes]:
@@ -761,7 +782,7 @@ class HandlerAPI(ABC, Generic[TResource]):
         :return: The content in the form of a bytestring or none is the content does not exist.
         """
 
-        def call() -> abc.Awaitable[Result]:
+        def call() -> Awaitable[Result]:
             return self.get_client().get_file(hash_id)
 
         result = self.run_sync(call)
@@ -784,7 +805,7 @@ class HandlerAPI(ABC, Generic[TResource]):
         :return: True if the file is available on the server.
         """
 
-        def call() -> typing.Awaitable[Result]:
+        def call() -> Awaitable[Result]:
             return self.get_client().stat_file(hash_id)
 
         result = self.run_sync(call)
@@ -798,13 +819,61 @@ class HandlerAPI(ABC, Generic[TResource]):
         :param content: A byte string with the content
         """
 
-        def call() -> abc.Awaitable[Result]:
+        def call() -> Awaitable[Result]:
             return self.get_client().upload_file(id=hash_id, content=base64.b64encode(content).decode("ascii"))
 
         try:
             self.run_sync(call)
         except Exception:
             raise Exception("Unable to upload file to the server.")
+
+
+def _cached_value(value: object) -> object:
+    """
+    The value with every reference the handler already resolved (see `Reference.get`) replaced by its value, also the ones
+    nested in lists and dicts. A reference that wasn't resolved is kept as is: the diff never resolves a reference itself.
+    """
+    match value:
+        case references.Reference() if value._reference_value_cached:
+            return value._reference_value
+        case list():
+            return [_cached_value(v) for v in value]
+        case dict():
+            return {k: _cached_value(v) for k, v in value.items()}
+        case _:
+            return value
+
+
+def _diff_lazy_references[R: resources.Resource](
+    diff: Callable[[R, R], dict[str, dict[str, typing.Any]]], current: R, desired: R
+) -> dict[str, dict[str, typing.Any]]:
+    """
+    Diff the current and the desired state when the desired state holds lazy references, because a field accepts them (see
+    `Resource.lazy_reference_fields`) or because its getter marked them lazy (see `references.lazy`):
+
+    - when the current state holds the same references, e.g. because the handler can't read the field back, the field
+      doesn't change.
+    - otherwise the field is compared with the values of the references the handler already resolved, e.g. in
+      `read_resource`. A reference that wasn't resolved never matches a current value.
+
+    The desired value of a change holds the references themselves, the handler resolves them when it applies the change.
+    The reported change holds the values of the references the handler resolved, and None for the others.
+    """
+    differing = [
+        field
+        for field in type(desired).fields
+        if references.contains_reference(getattr(desired, field)) and getattr(current, field) != getattr(desired, field)
+    ]
+    if not differing:
+        return diff(current, desired)
+    cached = copy.copy(desired)
+    for field in differing:
+        setattr(cached, field, _cached_value(getattr(desired, field)))
+    changes = diff(current, cached)
+    for field in differing:
+        if field in changes:
+            changes[field]["desired"] = getattr(desired, field)
+    return changes
 
 
 @stable_api
@@ -856,9 +925,9 @@ class ResourceHandler(HandlerAPI[TResource]):
                  fields that require changes.
         """
         current = self.check_resource(ctx, resource)
-        return self._diff(current, resource)
+        return _diff_lazy_references(self._diff, current, resource)
 
-    def do_changes(self, ctx: HandlerContext, resource: TResource, changes: abc.Mapping[str, abc.Mapping[str, object]]) -> None:
+    def do_changes(self, ctx: HandlerContext, resource: TResource, changes: Mapping[str, Mapping[str, object]]) -> None:
         """
         Do the changes required to bring the resource on this system in the state of the given resource.
 
@@ -877,9 +946,21 @@ class ResourceHandler(HandlerAPI[TResource]):
 
             with tracing.span("list_changes"):
                 changes = self.list_changes(ctx, resource)
-                ctx.update_changes(changes)
+                # the reported changes hold the values of the resolved references, see _diff_lazy_references
+                for field, change in changes.items():
+                    ctx.add_change(field, desired=_cached_value(change.get("desired")), current=change.get("current"))
 
-            if not dry_run:
+            if resource.report_only:
+                if changes:
+                    ctx.set_resource_state(const.HandlerResourceState.non_compliant)
+                    ctx.info(
+                        msg="Resource %(resource_id)s was marked as non-compliant.",
+                        resource_id=resource.id.resource_str(),
+                        changes=ctx.changes,
+                    )
+                else:
+                    ctx.set_resource_state(const.HandlerResourceState.deployed)
+            elif not dry_run:
                 with tracing.span("do_changes"):
                     self.do_changes(ctx, resource, changes)
                     ctx.set_resource_state(const.HandlerResourceState.deployed)
@@ -889,7 +970,7 @@ class ResourceHandler(HandlerAPI[TResource]):
             ctx.set_resource_state(const.HandlerResourceState.skipped_for_dependency)
             ctx.warning(
                 msg="Resource %(resource_id)s was skipped: %(reason)s",
-                resource_id=resource.id,
+                resource_id=resource.id.resource_str(),
                 reason=e.args,
             )
         except SkipResource as e:
@@ -901,7 +982,7 @@ class ResourceHandler(HandlerAPI[TResource]):
             ctx.set_resource_state(const.HandlerResourceState.failed)
             ctx.exception(
                 "An error occurred during deployment of %(resource_id)s (exception: %(exception)s)",
-                resource_id=resource.id,
+                resource_id=resource.id.resource_str(),
                 exception=f"{e.__class__.__name__}('{e}')",
             )
         finally:
@@ -915,7 +996,7 @@ class ResourceHandler(HandlerAPI[TResource]):
                 )
 
     @tracing.instrument("ResourceHandler.check_facts", extract_args=True)
-    def check_facts(self, ctx: HandlerContext, resource: TResource) -> dict[str, object]:
+    def check_facts(self, ctx: HandlerContext, resource: TResource) -> dict[str, str]:
         """
         This method is called by the agent to query for facts. It runs :func:`~inmanta.agent.handler.HandlerAPI.pre`
         and :func:`~inmanta.agent.handler.HandlerAPI.post`. This method calls
@@ -925,7 +1006,7 @@ class ResourceHandler(HandlerAPI[TResource]):
         :param resource: The resource to query facts for.
         :return: A dict with fact names as keys and facts values.
         """
-        facts = {}
+        facts: dict[str, str] = {}
         try:
             self.pre(ctx, resource)
             facts = self.facts(ctx, resource)
@@ -970,9 +1051,9 @@ class CRUDHandler(ResourceHandler[TPurgeableResource]):
         """
         This method is called by the handler when the resource should be created.
 
-        :param context: Context can be used to get values discovered in the read method. For example, the id used in API
-                        calls. This context should also be used to let the handler know what changes were made to the
-                        resource.
+        :param ctx: Context can be used to get values discovered in the read method. For example, the id used in API
+                    calls. This context should also be used to let the handler know what changes were made to the
+                    resource.
         :param resource: The desired resource state.
         """
 
@@ -1012,7 +1093,7 @@ class CRUDHandler(ResourceHandler[TPurgeableResource]):
         :return: A dict with key the name of the field and value another dict with "current" and "desired" as keys for
                  fields that require changes.
         """
-        return self._diff(current, desired)
+        return _diff_lazy_references(self._diff, current, desired)
 
     @tracing.instrument("CRUDHandler.execute", extract_args=True)
     def execute(self, ctx: HandlerContext, resource: TPurgeableResource, dry_run: bool = False) -> None:
@@ -1037,9 +1118,19 @@ class CRUDHandler(ResourceHandler[TPurgeableResource]):
                     changes["purged"] = dict(desired=desired.purged, current=True)
 
             for field, values in changes.items():
-                ctx.add_change(field, desired=values["desired"], current=values["current"])
+                ctx.add_change(field, desired=_cached_value(values["desired"]), current=values["current"])
 
-            if not dry_run:
+            if resource.report_only:
+                if changes:
+                    ctx.set_resource_state(const.HandlerResourceState.non_compliant)
+                    ctx.info(
+                        msg="Resource %(resource_id)s was marked as non-compliant.",
+                        resource_id=resource.id.resource_str(),
+                        changes=ctx.changes,
+                    )
+                else:
+                    ctx.set_resource_state(const.HandlerResourceState.deployed)
+            elif not dry_run:
                 if "purged" in changes:
                     if not changes["purged"]["desired"]:
                         ctx.debug("Calling create_resource")
@@ -1051,7 +1142,7 @@ class CRUDHandler(ResourceHandler[TPurgeableResource]):
                             self.delete_resource(ctx, desired)
 
                 elif not desired.purged and len(changes) > 0:
-                    ctx.debug("Calling update_resource", changes=changes)
+                    ctx.debug("Calling update_resource", changes=ctx.changes)
                     with tracing.span("update_resource"):
                         self.update_resource(ctx, dict(changes), desired)
 
@@ -1063,7 +1154,7 @@ class CRUDHandler(ResourceHandler[TPurgeableResource]):
             ctx.set_resource_state(const.HandlerResourceState.skipped_for_dependency)
             ctx.warning(
                 msg="Resource %(resource_id)s was skipped: %(reason)s",
-                resource_id=resource.id,
+                resource_id=resource.id.resource_str(),
                 reason=e.args,
             )
         except SkipResource as e:
@@ -1103,18 +1194,31 @@ class DiscoveryHandler(HandlerAPI[TDiscovery], Generic[TDiscovery, TDiscovered])
           the intent to discover resources of the second type TDiscovered already present on the network.
         - TDiscovered denotes the handler's Unmanaged Resource type. This is the type of the resources that have been
           discovered and reported to the server. Objects of this type must be pydantic objects.
+
+    The discovered resources are reported to the server in batches of at most `discovered_resources_batch_size`
+    resources, one request per batch. Lower it in a subclass when the discovered resources are large. If a batch fails,
+    or `discover_resources` raises an exception, the discovery resource fails and no further batches are sent. The
+    batches sent before it stay stored.
     """
 
-    def check_facts(self, ctx: HandlerContext, resource: TDiscovery) -> dict[str, object]:
+    discovered_resources_batch_size: typing.ClassVar[int] = 1000
+
+    def check_facts(self, ctx: HandlerContext, resource: TDiscovery) -> dict[str, str]:
         return {}
 
     @abstractmethod
     def discover_resources(
         self, ctx: HandlerContext, discovery_resource: TDiscovery
-    ) -> abc.Mapping[ResourceIdStr, TDiscovered]:
+    ) -> Mapping[ResourceIdStr, TDiscovered] | Iterable[tuple[ResourceIdStr, TDiscovered]]:
         """
         This method implements the resource discovery logic. This method will be called
         by the handler during deployment of the corresponding discovery resource.
+
+        :return: The discovered resources, keyed by resource id. This is either a mapping, or an iterable of
+            (resource id, discovered resource) pairs. An iterable is read one batch at a time, while the batches before
+            it are sent to the server. A generator therefore only needs to hold one batch in memory, e.g. when it
+            yields the results of a paginated API page by page. When a resource id occurs more than once, the last
+            occurrence is stored.
         """
         raise NotImplementedError()
 
@@ -1131,33 +1235,41 @@ class DiscoveryHandler(HandlerAPI[TDiscovery], Generic[TDiscovery, TDiscovered])
             self.pre(ctx, resource)
 
             def _call_discovered_resource_create_batch(
-                discovered_resources: abc.Sequence[DiscoveredResource],
-            ) -> typing.Awaitable[Result]:
+                discovered_resources: Sequence[DiscoveredResourceInput],
+            ) -> Awaitable[Result]:
                 return self.get_client().discovered_resource_create_batch(
                     tid=self._agent.environment,
                     discovered_resources=discovered_resources,
                 )
 
-            discovered_resources_raw: abc.Mapping[ResourceIdStr, TDiscovered] = self.discover_resources(ctx, resource)
-            discovered_resources: abc.Sequence[LinkedDiscoveredResource] = [
-                LinkedDiscoveredResource(
-                    discovered_resource_id=resource_id,
-                    values=values.model_dump(),
-                    discovery_resource_id=resource.id.resource_str(),
-                )
-                for resource_id, values in discovered_resources_raw.items()
-            ]
-            result = self.run_sync(partial(_call_discovered_resource_create_batch, discovered_resources))
+            discovered = self.discover_resources(ctx, resource)
+            discovered_items = discovered.items() if isinstance(discovered, Mapping) else discovered
+            nr_reported = 0
+            for batch in itertools.batched(discovered_items, self.discovered_resources_batch_size):
+                # dict() keeps the last occurrence of a resource id, since the server rejects a batch that holds an id twice
+                discovered_resources: Sequence[DiscoveredResourceInput] = [
+                    DiscoveredResourceInput(
+                        discovered_resource_id=resource_id,
+                        values=values.model_dump(),
+                        discovery_resource_id=resource.id.resource_str(),
+                    )
+                    for resource_id, values in dict(batch).items()
+                ]
+                result = self.run_sync(partial(_call_discovered_resource_create_batch, discovered_resources))
 
-            if result.code != 200:
-                assert result.result is not None  # Make mypy happy
-                ctx.set_resource_state(const.HandlerResourceState.failed)
-                error_msg_from_server = f": {result.result['message']}" if "message" in result.result else ""
-                ctx.error(
-                    "Failed to report discovered resources to the server (status code: %(code)s)%(error_msg_from_server)s",
-                    code=result.code,
-                    error_msg_from_server=error_msg_from_server,
-                )
+                if result.code != 200:
+                    assert result.result is not None  # Make mypy happy
+                    ctx.set_resource_state(const.HandlerResourceState.failed)
+                    error_msg_from_server = f": {result.result['message']}" if "message" in result.result else ""
+                    ctx.error(
+                        "Failed to report discovered resources to the server (status code: %(code)s)%(error_msg_from_server)s."
+                        " %(nr_reported)s discovered resources were reported before this failure.",
+                        code=result.code,
+                        error_msg_from_server=error_msg_from_server,
+                        nr_reported=nr_reported,
+                    )
+                    break
+                nr_reported += len(discovered_resources)
             else:
                 ctx.set_resource_state(const.HandlerResourceState.deployed)
         except SkipResourceForDependencies as e:
@@ -1265,13 +1377,10 @@ class PythonLogger(LoggerABC):
         self,
         level: int,
         msg: str,
-        *args: object,
+        *,
         exc_info: bool = False,
         **kwargs: object,
     ) -> None:
-        if len(args) > 0:
-            raise Exception("Args not supported")
-
         if kwargs:
             self.logger.log(level, msg, kwargs, exc_info=exc_info)
         else:

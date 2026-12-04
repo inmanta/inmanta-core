@@ -19,15 +19,11 @@ Contact: code@inmanta.com
 import asyncio
 import importlib
 import logging
-import pkgutil
-from collections.abc import Generator
-from pkgutil import ModuleInfo
 from types import ModuleType
 from typing import Optional
 
-import asyncpg
-
 from inmanta import logging as inmanta_logging
+from inmanta import util
 from inmanta.const import EXTENSION_MODULE, EXTENSION_NAMESPACE
 from inmanta.logging import FullLoggingConfig, InmantaLoggerConfig
 from inmanta.server import config
@@ -36,15 +32,6 @@ from inmanta.server.protocol import Server, ServerSlice
 from inmanta.stable_api import stable_api
 
 LOGGER = logging.getLogger(__name__)
-
-
-def iter_namespace(ns_pkg: ModuleType) -> Generator[ModuleInfo, None, None]:
-    """From python docs https://packaging.python.org/guides/creating-and-discovering-plugins/"""
-    # Specifying the second argument (prefix) to iter_modules makes the
-    # returned name an absolute name instead of a relative one. This allows
-    # import_module to work without having to do additional modification to
-    # the name.
-    return pkgutil.iter_modules(ns_pkg.__path__, ns_pkg.__name__ + ".")
 
 
 class PluginLoadFailed(Exception):
@@ -79,9 +66,6 @@ class InmantaBootloader:
     - starting the server and its slices in the correct order
     """
 
-    # Cache field for available extensions
-    AVAILABLE_EXTENSIONS: Optional[dict[str, str]] = None
-
     def __init__(self, configure_logging: bool = False) -> None:
         """
         :param configure_logging: This config option is used by the tests to configure the logging framework.
@@ -95,14 +79,10 @@ class InmantaBootloader:
 
         if configure_logging:
             inmanta_logger_config = inmanta_logging.InmantaLoggerConfig.get_instance()
-            inmanta_logger_config.apply_options(inmanta_logging.Options())
+            inmanta_logger_config.apply_options(inmanta_logging.Options(), component="server")
 
     async def start(self) -> None:
         self.start_loggers_for_extensions()
-        db_wait_time: int = config.db_wait_time.get()
-        if db_wait_time != 0:
-            # Wait for the database to be up before starting the server
-            await self.wait_for_db(db_wait_time)
 
         ctx = self.load_slices()
         version = ctx.get_feature_manager().get_product_metadata().version
@@ -132,9 +112,13 @@ class InmantaBootloader:
             await asyncio.wait_for(self._stop(), timeout=timeout)
 
     async def _stop(self) -> None:
-        await self.restserver.stop()
-        if self.feature_manager is not None:
-            await self.feature_manager.stop()
+        try:
+            await self.restserver.stop()
+        finally:
+            # Always attempt to stop the feature manager, even if exceptions
+            # were raised during the call to restserver.stop().
+            if self.feature_manager is not None:
+                await self.feature_manager.stop()
 
     @classmethod
     def get_available_extensions(cls) -> dict[str, str]:
@@ -142,19 +126,10 @@ class InmantaBootloader:
         Returns a dictionary of all available inmanta extensions.
         The key contains the name of the extension and the value the fully qualified path to the python package.
         """
-        if cls.AVAILABLE_EXTENSIONS is None:
-            try:
-                inmanta_ext = importlib.import_module(EXTENSION_NAMESPACE)
-            except ModuleNotFoundError:
-                # This only happens when a test case creates and activates a new venv
-                return {}
-            else:
-                cls.AVAILABLE_EXTENSIONS = {
-                    name[len(EXTENSION_NAMESPACE) + 1 :]: name for finder, name, ispkg in iter_namespace(inmanta_ext)
-                }
-        return dict(cls.AVAILABLE_EXTENSIONS)
+        return util.get_available_extensions()
 
     # Extension loading Phase I: from start to setup functions collected
+
     def _discover_plugin_packages(self, return_all_available_packages: bool = False) -> list[str]:
         """Discover all packages that are defined in the inmanta_ext namespace package. Filter available extensions based on
         enabled_extensions and disabled_extensions config in the server configuration.
@@ -270,37 +245,3 @@ class InmantaBootloader:
         if not only_register_environment_settings and not load_all_extensions:
             self.ctx = ctx
         return ctx
-
-    async def wait_for_db(self, db_wait_time: int) -> None:
-        """Wait for the database to be up by attempting to connect at intervals.
-
-        :param db_wait_time: Maximum time to wait for the database to be up, in seconds.
-        """
-
-        start_time = asyncio.get_event_loop().time()
-
-        # Retrieve database connection settings from the configuration
-        db_settings = {
-            "host": config.db_host.get(),
-            "port": config.db_port.get(),
-            "user": config.db_username.get(),
-            "password": config.db_password.get(),
-            "database": config.db_name.get(),
-        }
-        while True:
-            try:
-                # Attempt to create a database connection
-                conn = await asyncpg.connect(**db_settings, timeout=5)  # raises TimeoutError after 5 seconds
-                LOGGER.info("Successfully connected to the database.")
-                await conn.close(timeout=5)  # close the connection
-                return
-            except asyncio.TimeoutError:
-                LOGGER.info("Waiting for database to be up: Connection attempt timed out.")
-            except Exception:
-                LOGGER.info("Waiting for database to be up.", exc_info=True)
-            # Check if the maximum wait time has been exceeded
-            if 0 < db_wait_time < asyncio.get_event_loop().time() - start_time:
-                LOGGER.error("Timed out waiting for the database to be up.")
-                raise Exception("Database connection timeout after %d seconds." % db_wait_time)
-            # Sleep for a second before retrying
-            await asyncio.sleep(1)

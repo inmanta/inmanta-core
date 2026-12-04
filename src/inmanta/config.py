@@ -35,7 +35,10 @@ LOGGER = logging.getLogger(__name__)
 T = TypeVar("T")
 
 
-def _normalize_name(name: str) -> str:
+def normalize_name(name: str) -> str:
+    """
+    Normalize the name of a configuration option.
+    """
     return name.replace("_", "-")
 
 
@@ -64,7 +67,10 @@ def _get_from_env(section: str, name: str) -> Optional[str]:
 
 class LenientConfigParser(ConfigParser):
     def optionxform(self, name: str) -> str:
-        name = _normalize_name(name)
+        """
+        This method transforms option names on every get or set operation.
+        """
+        name = normalize_name(name)
         return super().optionxform(name)
 
     def _validate_value_types(self, *, section: str = "", option: str = "", value: str = "") -> None:
@@ -100,7 +106,6 @@ class Config:
         """
         Load the configuration file
         """
-
         cfg_files_in_config_dir: list[str]
         if config_dir and os.path.isdir(config_dir):
             cfg_files_in_config_dir = sorted(
@@ -115,16 +120,14 @@ class Config:
         files: list[str]
         if min_c_config_file is not None:
             files = [main_cfg_file] + cfg_files_in_config_dir + local_dot_inmanta_cfg_files + [min_c_config_file]
-            cls._min_c_config_file = min_c_config_file
 
         else:
             files = [main_cfg_file] + cfg_files_in_config_dir + local_dot_inmanta_cfg_files
-            cls._min_c_config_file = None
 
         config = LenientConfigParser(interpolation=Interpolation())
-        config.read(files)
-        cls.__instance = config
-        cls._config_dir = config_dir
+        loaded_files = config.read(files)
+        LOGGER.debug("Configuration files loaded: %s", loaded_files)
+        cls._save_loaded_config(config, config_dir, min_c_config_file)
 
     @classmethod
     def load_config_from_dict(
@@ -137,16 +140,54 @@ class Config:
         """
         config = LenientConfigParser(interpolation=Interpolation())
         config.read_dict(input_config)
+        cls._save_loaded_config(config, config_dir=None, min_c_config_file=None)
+
+    @classmethod
+    def _save_loaded_config(
+        cls, config: LenientConfigParser, config_dir: Optional[str], min_c_config_file: Optional[str]
+    ) -> None:
         cls.__instance = config
-        cls._config_dir = None
+        cls._config_dir = config_dir
+        cls._min_c_config_file = min_c_config_file
+        cls._config_updated()
 
     @classmethod
     def config_as_dict(cls) -> typing.Mapping[str, typing.Mapping[str, typing.Any]]:
         """
         Return the config as a dict, to be used with load_config_from_dict
+
+        This method only returns the configuration options that were actively
+        set by the user using a configuration file. This means:
+            * Configuration options set using environment variables are not included in the result.
+            * Configuration options that are left to their default values are not included in the result.
         """
         assert cls.__instance is not None
         return dict(cls.__instance.items())
+
+    @classmethod
+    def get_active_configuration_as_dict(cls) -> typing.Mapping[str, typing.Mapping[str, object]]:
+        """
+        Returns the values of the configuration options that are currently used (active configuration).
+
+        :returns: A dictionary that maps the configuration section name to a dictionary that maps
+                  the name of a configuration option to its value. This dictionary contains the
+                  active configuration exhaustively, i.e. values that were not explicitly set
+                  will be present in this dictionary using their default value.
+        """
+        from inmanta.protocol.auth import auth
+
+        # Collect the configuration for options that were defined using an instance of the Option class.
+        config_definitions: dict[str, dict[str, Option[object]]] = cls.get_config_options()
+        result = {
+            section: {config_name: option.get() for config_name, option in options.items()}
+            for section, options in config_definitions.items()
+        }
+        # Collect the JWT configuration. Those configuration options have a more free format and
+        # don't have an associated instance of the Option class.
+        jwt_configuration: dict[str, auth.AuthJWTConfig] = auth.AuthJWTConfig.get_all()
+        for section_name, jwt_config in jwt_configuration.items():
+            result[f"{auth.AUTH_JWT_PREFIX}{section_name}"] = jwt_config.get_as_dict()
+        return result
 
     @classmethod
     def _get_instance(cls) -> ConfigParser:
@@ -166,6 +207,18 @@ class Config:
         cls.__instance = None
         cls._config_dir = None
         cls._min_c_config_file = None
+        cls._config_updated()
+
+    @classmethod
+    def _config_updated(cls) -> None:
+        """
+        This method must be called every time the configuration is updated.
+        """
+        from inmanta.protocol.auth import auth
+
+        # Clear the cached JWT config. It might have become out of sync with
+        # the configuration in this class.
+        auth.AuthJWTConfig.reset()
 
     @overload
     @classmethod
@@ -185,23 +238,28 @@ class Config:
             return cls.get_instance()
 
         assert name is not None
-        name = _normalize_name(name)
+        name = normalize_name(name)
 
         option: Optional[Option[object]] = cls.validate_option_request(section, name, default_value)
-        return cls.get_for_option(option) if option is not None else cls._get_value(section, name, default_value)
+        return cls.get_for_option(option) if option is not None else cls.get_raw_value(section, name, default_value)
 
     @classmethod
     def get_for_option(cls, option: "Option[T]") -> T:
-        default_value = option.get_default_value()
-        raw_value: str | T = cls._get_value(option.section, option.name, default_value)
-        return option.validate(raw_value)
+        """
+        Returns the parsed and validated option. Unlike Option.get(), does not fall back to deprecated predecessor option.
+        """
+        return option.parse(cls.get_raw_value(option.section, option.name, None))
 
     @classmethod
-    def _get_value(cls, section: str, name: str, default_value: T) -> str | T:
+    def get_raw_value(cls, section: str, name: str, default_value: T) -> str | T:
+        """
+        Returns the option as the raw string as defined in the config file / env var, or default_value if it is not set.
+        To get the properly typed option value, with default value filled in, see get_for_option().
+        """
         cfg: ConfigParser = cls.get_instance()
         val: Optional[str] = _get_from_env(section, name)
         if val is not None:
-            LOGGER.debug(f"Setting {section}:{name} was set using an environment variable")
+            LOGGER.debug("Setting %s:%s was set using an environment variable", section, name)
             return val
         # Typing of this method in the sdk is not entirely accurate
         # It just returns the fallback, whatever its type
@@ -217,19 +275,22 @@ class Config:
         """
         Return a boolean from the configuration
         """
-        cls.validate_option_request(section, name, default_value)
-        return cls.get_instance().getboolean(section, name, fallback=default_value)
+        value = cls.get(section, name, default_value)
+        if value is None:
+            raise ValueError(f"Expected boolean value. Found: {value}")
+        return is_bool(value)
 
     @classmethod
     def set(cls, section: str, name: str, value: str) -> None:
         """
         Override a value
         """
-        name = _normalize_name(name)
+        name = normalize_name(name)
 
         if section not in cls.get_instance():
             cls.get_instance().add_section(section)
         cls.get_instance().set(section, name, value)
+        cls._config_updated()
 
     @classmethod
     def register_option(cls, option: "Option") -> None:
@@ -238,7 +299,7 @@ class Config:
     @classmethod
     def validate_option_request(cls, section: str, name: str, default_value: Optional[T]) -> Optional["Option[T]"]:
         if section not in cls.__config_definition:
-            LOGGER.warning("Config section %s not defined" % (section))
+            LOGGER.warning("Config section %s not defined", section)
             # raise Exception("Config section %s not defined" % (section))
             return None
         if name not in cls.__config_definition[section]:
@@ -248,8 +309,7 @@ class Config:
         opt = cls.__config_definition[section][name]
         if default_value is not None and opt.get_default_value() != default_value:
             LOGGER.warning(
-                "Inconsistent default value for option %s.%s: defined as %s, got %s"
-                % (section, name, opt.default, default_value)
+                "Inconsistent default value for option %s.%s: defined as %s, got %s", section, name, opt.default, default_value
             )
 
         return opt
@@ -321,7 +381,7 @@ def is_map(map_in: str | typing.Mapping[str, str]) -> typing.Mapping[str, str]:
         mappings = map_in.split(",")
 
         for mapping in mappings:
-            parts = re.split("=", mapping.strip(), 1)
+            parts = re.split("=", mapping.strip(), maxsplit=1)
             if len(parts) == 2:
                 key = parts[0].strip()
                 value = parts[1].strip()
@@ -356,7 +416,7 @@ def is_uuid_opt(value: Optional[str | uuid.UUID]) -> Optional[uuid.UUID]:
     return uuid.UUID(value)
 
 
-def is_int_opt(value: Optional[str]) -> Optional[int]:
+def is_int_opt(value: Optional[int | str]) -> Optional[int]:
     """optional int"""
     if value is None:
         return None
@@ -380,7 +440,7 @@ class Option(Generic[T]):
     :param documentation: the documentation for this option
     :param validator: a function responsible for turning the string representation of the option into the correct type.
         Its docstring is used as representation for the type of the option.
-    :param predecessor_option: The Option that was deprecated in favour of this option.
+    :param predecessor_option: The Option that was deprecated in favour of this option. Should not be nested.
     """
 
     def __init__(
@@ -390,28 +450,47 @@ class Option(Generic[T]):
         default: Union[T, Callable[[], T]],
         documentation: str,
         validator: Callable[[str | T], T] = is_str,
-        predecessor_option: Optional["Option"] = None,
+        predecessor_option: Optional["Option[T]"] = None,
     ) -> None:
         self.section = section
-        self.name = _normalize_name(name)
+        self.name = normalize_name(name)
         self.validator = validator
         self.documentation = documentation
         self.default = default
         self.predecessor_option = predecessor_option
         Config.register_option(self)
 
-    def get(self) -> T:
+    def get_full_name(self) -> str:
+        """
+        Returns the fully-qualified name of this config option.
+        """
+        return f"{self.section}.{self.name}"
+
+    def get_raw(self) -> str | None:
+        """
+        Returns this option as the raw string as defined in the config file / env var, or None if it is not set.
+        """
         raw_config: ConfigParser = Config.get()
-        if self.predecessor_option:
-            has_deprecated_option = raw_config.has_option(self.predecessor_option.section, self.predecessor_option.name)
-            has_new_option = raw_config.has_option(self.section, self.name)
-            if has_deprecated_option and not has_new_option:
-                warnings.warn(
-                    f"Config option {self.predecessor_option.name} is deprecated. Use {self.name} instead.",
-                    category=DeprecationWarning,
-                )
-                return self.predecessor_option.get()
-        return Config.get_for_option(self)
+        result: str | None = Config.get_raw_value(self.section, self.name, None)
+        if result is not None or not self.predecessor_option:
+            return result
+        predecessor_result: str | None = self.predecessor_option.get_raw()
+        if predecessor_result is not None:
+            warnings.warn(
+                f"Config option {self.predecessor_option.name} is deprecated. Use {self.name} instead.",
+                category=DeprecationWarning,
+            )
+            return predecessor_result
+        return None
+
+    def parse(self, value: str | None) -> T:
+        """
+        Parses the raw string value by running it through validate, or returns default value if None.
+        """
+        return self.validate(value if value is not None else self.get_default_value())
+
+    def get(self) -> T:
+        return self.parse(self.get_raw())
 
     def get_type(self) -> Optional[str]:
         if callable(self.validator):
@@ -464,9 +543,11 @@ def option_as_default(opt: Option[T]) -> Callable[[], T]:
 # Global config options are defined here
 #############################
 # flake8: noqa: H904
-state_dir = Option("config", "state_dir", "/var/lib/inmanta", "The directory where the server stores its state", is_str)
+state_dir: Option[str] = Option(
+    "config", "state_dir", "/var/lib/inmanta", "The directory where the server stores its state", is_str
+)
 
-log_dir = Option(
+log_dir: Option[str] = Option(
     "config",
     "log_dir",
     "/var/log/inmanta",
@@ -474,7 +555,7 @@ log_dir = Option(
     is_str,
 )
 
-logging_config = Option(
+logging_config: Option[str | None] = Option(
     section="config",
     name="logging_config",
     default=None,
@@ -498,7 +579,7 @@ def make_option_for_log_file(component_name: str) -> Option[str | None]:
 
 
 component_log_configs = {k: make_option_for_log_file(k) for k in ["server", "scheduler", "compiler"]}
-scheduler_log_config = component_log_configs["scheduler"]
+scheduler_log_config: Option[str | None] = component_log_configs["scheduler"]
 
 
 def get_executable() -> Optional[str]:
@@ -516,8 +597,12 @@ def get_default_nodename() -> str:
     return socket.gethostname()
 
 
-nodename = Option("config", "node-name", get_default_nodename, "Force the hostname of this machine to a specific value", is_str)
-feature_file_config = Option("config", "feature-file", None, "The location of the inmanta feature file.", is_str_opt)
+nodename: Option[str] = Option(
+    "config", "node-name", get_default_nodename, "Force the hostname of this machine to a specific value", is_str
+)
+feature_file_config: Option[str | None] = Option(
+    "config", "feature-file", None, "The location of the inmanta feature file.", is_str_opt
+)
 
 
 ###############################
@@ -530,17 +615,19 @@ class TransportConfig:
 
     def __init__(self, name: str, port: int = 8888) -> None:
         self.prefix = "%s_rest_transport" % name
-        self.host = Option(self.prefix, "host", "localhost", "IP address or hostname of the server", is_str)
-        self.port = Option(self.prefix, "port", port, "Server port", is_int)
-        self.ssl = Option(self.prefix, "ssl", False, "Connect using SSL?", is_bool)
-        self.ssl_ca_cert_file = Option(
+        self.host: Option[str] = Option(self.prefix, "host", "localhost", "IP address or hostname of the server", is_str)
+        self.port: Option[int] = Option(self.prefix, "port", port, "Server port", is_int)
+        self.ssl: Option[bool] = Option(self.prefix, "ssl", False, "Connect using SSL?", is_bool)
+        self.ssl_ca_cert_file: Option[str | None] = Option(
             self.prefix, "ssl_ca_cert_file", None, "CA cert file used to validate the server certificate against", is_str_opt
         )
-        self.token = Option(self.prefix, "token", None, "The bearer token to use to connect to the API", is_str_opt)
-        self.request_timeout = Option(
+        self.token: Option[str | None] = Option(
+            self.prefix, "token", None, "The bearer token to use to connect to the API", is_str_opt
+        )
+        self.request_timeout: Option[int] = Option(
             self.prefix, "request_timeout", 120, "The time before a request times out in seconds", is_int
         )
-        self.max_clients = Option(
+        self.max_clients: Option[int | None] = Option(
             self.prefix,
             "max_clients",
             None,

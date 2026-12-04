@@ -18,8 +18,10 @@ Contact: code@inmanta.com
 
 import asyncio
 import copy
+import dataclasses
 import datetime
 import enum
+import inspect
 import itertools
 import json
 import logging
@@ -29,9 +31,9 @@ import uuid
 import warnings
 from abc import ABC, abstractmethod
 from collections import abc, defaultdict
-from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence, Set
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterable, Iterator, Sequence, Set
 from configparser import RawConfigParser
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from itertools import chain
 from re import Pattern
 from typing import Generic, NewType, Optional, TypeVar, Union, cast, overload
@@ -39,6 +41,7 @@ from uuid import UUID
 
 import asyncpg
 import dateutil
+import more_itertools
 import pydantic
 import pydantic.tools
 import typing_inspect
@@ -51,23 +54,47 @@ import inmanta.protocol
 import inmanta.types
 from crontab import CronTab
 from inmanta import const, resources, util
-from inmanta.const import (
-    DATETIME_MIN_UTC,
-    NAME_RESOURCE_ACTION_LOGGER,
-    UNDEPLOYABLE_NAMES,
-    AgentStatus,
-    LogLevel,
-    ResourceState,
-)
+from inmanta.const import AgentStatus, ResourceState
 from inmanta.data import model as m
 from inmanta.data import schema
-from inmanta.data.model import AuthMethod, BaseModel, PagingBoundaries, PipConfig, api_boundary_datetime_normalizer
+from inmanta.data.model import AttributeStateChange, AuthMethod, BaseModel, PagingBoundaries, PipConfig, ReleasedResourceState
+from inmanta.data.sqlalchemy import AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles
 from inmanta.deploy import state
+from inmanta.dto.log import LogLine as LogLine  # noqa: F401  kept importable as data.LogLine
 from inmanta.protocol.exceptions import BadRequest, NotFound
 from inmanta.server import config
 from inmanta.stable_api import stable_api
-from inmanta.types import JsonType, PrimitiveTypes, ResourceIdStr, ResourceType, ResourceVersionIdStr
-from inmanta.util import parse_timestamp
+from inmanta.types import (
+    JsonType,
+    PrimitiveTypes,
+    ResourceIdStr,
+    ResourceType,
+    ResourceVersionIdStr,
+    api_boundary_datetime_normalizer,
+)
+from inmanta.vendor import pyformance
+from sqlalchemy import URL, AdaptedConnection, NullPool
+from sqlalchemy.dialects import registry
+from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import ConnectionPoolEntry
+
+"""
+Global reference to the SQL Alchemy engine
+Main APIs to interact with it:
+- start_engine()
+- stop_engine()
+"""
+ENGINE: AsyncEngine | None = None
+
+"""
+Object that creates async sessions.
+Used mainly by our GraphQL implementation via these APIs:
+- get_session_factory()
+- get_session()
+"""
+SESSION_FACTORY: async_sessionmaker[AsyncSession] | None = None
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -80,17 +107,29 @@ APILIMIT = 1000
 # Used as the 'default' parameter value for the Field class, when no default value has been set
 default_unset = object()
 
-PRIMITIVE_SQL_TYPES = Union[str, int, bool, datetime.datetime, UUID]
+# Defined in inmanta.types so that code that only needs the alias, such as the DTOs, does not have to import the database
+# access layer. Kept importable here because all its call sites are database code.
+PRIMITIVE_SQL_TYPES = inmanta.types.PRIMITIVE_SQL_TYPES
+
+# Building a TypeAdapter compiles a validator, so build the ones used per value once.
+BOOL_ADAPTER: pydantic.TypeAdapter[bool] = pydantic.TypeAdapter(bool)
+DATETIME_ADAPTER: pydantic.TypeAdapter[datetime.datetime] = pydantic.TypeAdapter(datetime.datetime)
 
 """
 Locking order rules:
 In general, locks should be acquired consistently with delete cascade lock order, which is top down. Additional lock orderings
 are as follows. This list should be extended when new locks (explicit or implicit) are introduced. The rules below are written
 as `A -> B`, meaning A should be locked before B in any transaction that acquires a lock on both.
-- Code -> ConfigurationModel
 - Agentprocess -> Agentinstance -> Agent
 - ResourcePersistentState -> Scheduler
 """
+
+
+class PartialBaseMissing(ValueError):
+    """
+    A base version was provided in the context of a partial export / partial model read, but the base version does not exist
+    or does not meet criteria.
+    """
 
 
 @enum.unique
@@ -220,7 +259,7 @@ class ArgumentCollector:
         self.offset = offset
         self.de_duplicate = de_duplicate
 
-    def __call__(self, entry: object) -> str:
+    def __call__(self, entry: object) -> typing.LiteralString:
         if self.de_duplicate and entry in self.args:
             return "$" + str(self.args.index(entry) + 1 + self.offset)
         self.args.append(entry)
@@ -308,8 +347,7 @@ class ColumnType:
             # It is as expected
             return value
         if self.base_type == bool:
-            ta = pydantic.TypeAdapter(bool)
-            return ta.validate_python(value)
+            return BOOL_ADAPTER.validate_python(value)
         if self.base_type == datetime.datetime and isinstance(value, str):
             return api_boundary_datetime_normalizer(dateutil.parser.isoparse(value))
         if issubclass(self.base_type, (str, int)) and isinstance(value, (str, int, bool)):
@@ -468,7 +506,6 @@ class SingleDatabaseOrder(DatabaseOrderV2, ABC):
 
     # Configuration methods
     @classmethod
-    # TODO: cache this!
     def get_valid_sort_columns(cls) -> dict[ColumnNameStr, ColumnType]:
         """Return all valid columns for lookup and their type"""
         raise NotImplementedError()
@@ -762,7 +799,6 @@ class AgentOrder(AbstractDatabaseOrderV2):
             ColumnNameStr("name"): TablePrefixWrapper("a", StringColumn),
             ColumnNameStr("process_name"): OptionalStringColumn,
             ColumnNameStr("paused"): BoolColumn,
-            ColumnNameStr("last_failover"): OptionalDateTimeColumn,
             ColumnNameStr("status"): StringColumn,
         }
 
@@ -839,6 +875,9 @@ class DiscoveredResourceOrder(SingleDatabaseOrder):
         """Describes the names and types of the columns that are valid for this DatabaseOrder"""
         return {
             ColumnNameStr("discovered_resource_id"): StringColumn,
+            ColumnNameStr("agent"): StringColumn,
+            ColumnNameStr("resource_type"): StringColumn,
+            ColumnNameStr("resource_id_value"): StringColumn,
         }
 
 
@@ -1124,41 +1163,18 @@ class Field(Generic[T]):
         if isinstance(value, self.field_type):
             return value
 
-        # asyncpg does not convert a jsonb field to a dict
-        if isinstance(value, str) and self.field_type is dict:
-            return json.loads(value)
         # asyncpg does not convert an enum field to an enum type
         if isinstance(value, str) and issubclass(self.field_type, enum.Enum):
             return self.field_type[value]
         # decode typed json
-        if isinstance(value, str) and issubclass(self.field_type, pydantic.BaseModel):
-            jsv = json.loads(value)
-            return self.field_type(**jsv)
+        if isinstance(value, dict) and issubclass(self.field_type, pydantic.BaseModel):
+            return self.field_type(**value)
         if self.field_type == pydantic.AnyHttpUrl:
             return pydantic.TypeAdapter(pydantic.AnyHttpUrl).validate_python(value)
 
         raise TypeError(
             f"Field {name} should have the correct type ({self.field_type.__name__} instead of {type(value).__name__})"
         )
-
-
-class DataDocument:
-    """
-    A baseclass for objects that represent data in inmanta. The main purpose of this baseclass is to group dict creation
-    logic. These documents are not stored in the database
-    (use BaseDocument for this purpose). It provides a to_dict method that the inmanta rpc can serialize. You can store
-    DataDocument children in BaseDocument fields, they will be serialized to dict. However, on retrieval this is not
-    performed.
-    """
-
-    def __init__(self, **kwargs: object) -> None:
-        self._data = kwargs
-
-    def to_dict(self) -> JsonType:
-        """
-        Return a dict representation of this object.
-        """
-        return self._data
 
 
 class InvalidAttribute(Exception):
@@ -1221,8 +1237,11 @@ class BaseDocument(metaclass=DocumentMeta):
         """
         if connection is not None:
             return util.nullcontext(connection)
+
         # Make mypy happy
+
         assert cls._connection_pool is not None
+
         return cls._connection_pool.acquire()
 
     @classmethod
@@ -1324,14 +1343,18 @@ class BaseDocument(metaclass=DocumentMeta):
         if "__ignore_fields__" in cls.__dict__:
             ignore = cls.__ignore_fields__
 
+        # Read the annotations before the loop below: as of Python 3.14 the first read caches them in the class dict
+        # (PEP 649), which would resize the dict that loop iterates over.
+        annotations = inspect.get_annotations(cls)
+
         for attribute, value in cls.__dict__.items():
             if attribute.startswith("_"):
                 continue
             elif isinstance(value, Field):
                 warnings.warn(f"Field {attribute} should be defined using annotations instead of Field.")
                 cls._fields_metadata[attribute] = value
-            elif cls.__annotations__ and attribute in cls.__annotations__:
-                annotation = cls.__annotations__[attribute]
+            elif annotations and attribute in annotations:
+                annotation = annotations[attribute]
                 cls._fields_metadata[attribute] = cls._annotation_to_field(
                     attribute,
                     annotation,
@@ -1342,7 +1365,7 @@ class BaseDocument(metaclass=DocumentMeta):
                 )
 
         # attributes that do not have a default value will only be present in __annotations__ and not in __dict__
-        for attribute, annotation in cls.__annotations__.items():
+        for attribute, annotation in annotations.items():
             if not attribute.startswith("_") and attribute not in cls._fields_metadata:
                 cls._fields_metadata[attribute] = cls._annotation_to_field(
                     attribute,
@@ -1416,30 +1439,14 @@ class BaseDocument(metaclass=DocumentMeta):
     @classmethod
     def set_connection_pool(cls, pool: asyncpg.pool.Pool) -> None:
         if cls._connection_pool:
-            raise Exception(f"Connection already set on {cls} ({cls._connection_pool}!")
+            raise Exception(f"Connection already set on {cls} ({cls._connection_pool})!")
         cls._connection_pool = pool
 
     @classmethod
-    async def close_connection_pool(cls) -> None:
+    def remove_connection_pool(cls) -> None:
         if not cls._connection_pool:
             return
-        try:
-            await asyncio.wait_for(cls._connection_pool.close(), config.db_connection_timeout.get())
-        except asyncio.TimeoutError:
-            cls._connection_pool.terminate()
-            # Don't propagate this exception but just write a log message. This way:
-            #   * A timeout here still makes sure that the other server slices get stopped
-            #   * The tests don't fail when this timeout occurs
-            LOGGER.exception("A timeout occurred while closing the connection pool to the database")
-        except asyncio.CancelledError:
-            cls._connection_pool.terminate()
-            # Propagate cancel
-            raise
-        except Exception:
-            LOGGER.exception("An unexpected exception occurred while closing the connection pool to the database")
-            raise
-        finally:
-            cls._connection_pool = None
+        cls._connection_pool = None
 
     def __setattr__(self, name: str, value: object) -> None:
         if name[0] == "_":
@@ -1488,7 +1495,7 @@ class BaseDocument(metaclass=DocumentMeta):
         """
         Insert a new document based on the instance passed. Validation is done based on the defined fields.
         """
-        (column_names, values) = self._get_column_names_and_values()
+        column_names, values = self._get_column_names_and_values()
         column_names_as_sql_string = ",".join(column_names)
         values_as_parameterized_sql_string = ",".join(["$" + str(i) for i in range(1, len(values) + 1)])
         query = (
@@ -1497,12 +1504,6 @@ class BaseDocument(metaclass=DocumentMeta):
             f"VALUES ({values_as_parameterized_sql_string})"
         )
         await self._execute_query(query, *values, connection=connection)
-
-    async def insert_with_overwrite(self, connection: Optional[asyncpg.connection.Connection] = None) -> None:
-        """
-        Insert a new document based on the instance passed. If the document already exists, overwrite it.
-        """
-        return await self.insert_many_with_overwrite([self], connection=connection)
 
     @classmethod
     async def _fetchval(cls, query: str, *values: object, connection: Optional[asyncpg.connection.Connection] = None) -> object:
@@ -1591,43 +1592,6 @@ class BaseDocument(metaclass=DocumentMeta):
         async with cls.get_connection(connection) as con:
             await con.copy_records_to_table(table_name=cls.table_name(), columns=columns, records=records, schema_name="public")
 
-    @classmethod
-    async def insert_many_with_overwrite(
-        cls, documents: Sequence["BaseDocument"], *, connection: Optional[asyncpg.connection.Connection] = None
-    ) -> None:
-        """
-        Insert new documents. If the document already exists, overwrite it.
-        """
-        if not documents:
-            return
-        column_names = cls.get_field_names()
-        primary_key_fields = cls._get_names_of_primary_key_fields()
-        primary_key_string = ",".join(primary_key_fields)
-        update_set = set(column_names) - set(cls._get_names_of_primary_key_fields())
-        update_set_string = ",\n".join([f"{item} = EXCLUDED.{item}" for item in update_set])
-
-        values: list[list[object]] = [document._get_column_names_and_values()[1] for document in documents]
-
-        column_names_as_sql_string = ", ".join(column_names)
-
-        number_of_columns = len(values[0])
-        placeholders = ", ".join(
-            [
-                "(" + ", ".join([f"${doc * number_of_columns + col}" for col in range(1, number_of_columns + 1)]) + ")"
-                for doc in range(len(values))
-            ]
-        )
-
-        query = f"""INSERT INTO {cls.table_name()}
-                    ({column_names_as_sql_string})
-                    VALUES {placeholders}
-                    ON CONFLICT ({primary_key_string})
-                    DO UPDATE SET
-                    {update_set_string};"""
-
-        flattened_values = [item for sublist in values for item in sublist]
-        await cls._execute_query(query, *flattened_values)
-
     def add_default_values_when_undefined(self, **kwargs: object) -> dict[str, object]:
         result = dict(kwargs)
         for name, field in self._fields.items():
@@ -1644,9 +1608,9 @@ class BaseDocument(metaclass=DocumentMeta):
         kwargs = self._convert_field_names_to_db_column_names(kwargs)
         for name, value in kwargs.items():
             setattr(self, name, value)
-        (column_names, values) = self._get_column_names_and_values()
+        column_names, values = self._get_column_names_and_values()
         values_as_parameterized_sql_string = ",".join([column_names[i - 1] + "=$" + str(i) for i in range(1, len(values) + 1)])
-        (filter_statement, values_for_filter) = self._get_filter_on_primary_key_fields(offset=len(column_names) + 1)
+        filter_statement, values_for_filter = self._get_filter_on_primary_key_fields(offset=len(column_names) + 1)
         values = values + values_for_filter
         query = "UPDATE " + self.table_name() + " SET " + values_as_parameterized_sql_string + " WHERE " + filter_statement
         await self._execute_query(query, *values, connection=connection)
@@ -1673,8 +1637,8 @@ class BaseDocument(metaclass=DocumentMeta):
         kwargs = self._convert_field_names_to_db_column_names(kwargs)
         for name, value in kwargs.items():
             setattr(self, name, value)
-        (set_statement, values_set_statement) = self._get_set_statement(**kwargs)
-        (filter_statement, values_for_filter) = self._get_filter_on_primary_key_fields(offset=len(kwargs) + 1)
+        set_statement, values_set_statement = self._get_set_statement(**kwargs)
+        filter_statement, values_for_filter = self._get_filter_on_primary_key_fields(offset=len(kwargs) + 1)
         values = values_set_statement + values_for_filter
         query = "UPDATE " + self.table_name() + " SET " + set_statement + " WHERE " + filter_statement
         await self._execute_query(query, *values, connection=connection)
@@ -1803,7 +1767,7 @@ class BaseDocument(metaclass=DocumentMeta):
             no_obj = False
 
         query = cls._convert_field_names_to_db_column_names(query)
-        (filter_statement, values) = cls._get_composed_filter(**query)
+        filter_statement, values = cls._get_composed_filter(**query)
         selected_columns = " * "
         if columns:
             selected_columns = ",".join([cls.validate_field_name(column) for column in columns])
@@ -1860,7 +1824,7 @@ class BaseDocument(metaclass=DocumentMeta):
             no_obj = False
 
         query = cls._convert_field_names_to_db_column_names(query)
-        (filter_statement, values) = cls._get_composed_filter(**query)
+        filter_statement, values = cls._get_composed_filter(**query)
         filter_statements = filter_statement.split(" AND ") if filter_statement != "" else []
         if start is not None:
             filter_statements.append(f"{page_by_column} > $" + str(len(values) + 1))
@@ -1888,7 +1852,7 @@ class BaseDocument(metaclass=DocumentMeta):
         Delete all documents that match the given query
         """
         query = cls._convert_field_names_to_db_column_names(query)
-        (filter_statement, values) = cls._get_composed_filter(**query)
+        filter_statement, values = cls._get_composed_filter(**query)
         query = "DELETE FROM " + cls.table_name()
         if filter_statement:
             query += " WHERE " + filter_statement
@@ -1906,7 +1870,7 @@ class BaseDocument(metaclass=DocumentMeta):
         for key, value in query.items():
             cls.validate_field_name(key)
             name = cls._add_column_name_prefix_if_needed(key, col_name_prefix)
-            (filter_statement, value) = cls._get_filter(name, value, index_count)
+            filter_statement, value = cls._get_filter(name, value, index_count)
             filter_statements.append(filter_statement)
             values.extend(value)
             index_count += len(value)
@@ -1926,7 +1890,7 @@ class BaseDocument(metaclass=DocumentMeta):
         if isinstance(value, dict):
             return json_encode(value)
 
-        if isinstance(value, (DataDocument, BaseModel)):
+        if isinstance(value, BaseModel):
             return json_encode(value)
 
         if isinstance(value, list):
@@ -1965,19 +1929,19 @@ class BaseDocument(metaclass=DocumentMeta):
     ) -> tuple[str, list[object]]:
         match query_type:
             case QueryType.EQUALS:
-                (filter_statement, filter_values) = cls._get_filter(key, value, index_count)
+                filter_statement, filter_values = cls._get_filter(key, value, index_count)
             case QueryType.IS_NOT_NULL:
-                (filter_statement, filter_values) = cls.get_is_not_null_filter(key)
+                filter_statement, filter_values = cls.get_is_not_null_filter(key)
             case QueryType.CONTAINS:
-                (filter_statement, filter_values) = cls.get_contains_filter(key, value, index_count)
+                filter_statement, filter_values = cls.get_contains_filter(key, value, index_count)
             case QueryType.CONTAINS_PARTIAL:
-                (filter_statement, filter_values) = cls.get_contains_partial_filter(key, value, index_count)
+                filter_statement, filter_values = cls.get_contains_partial_filter(key, value, index_count)
             case QueryType.RANGE:
-                (filter_statement, filter_values) = cls.get_range_filter(key, value, index_count)
+                filter_statement, filter_values = cls.get_range_filter(key, value, index_count)
             case QueryType.NOT_CONTAINS:
-                (filter_statement, filter_values) = cls.get_not_contains_filter(key, value, index_count)
+                filter_statement, filter_values = cls.get_not_contains_filter(key, value, index_count)
             case QueryType.COMBINED:
-                (filter_statement, filter_values) = cls.get_filter_for_combined_query_type(
+                filter_statement, filter_values = cls.get_filter_for_combined_query_type(
                     key, cast(dict[QueryType, object], value), index_count
                 )
             case _ as _never:
@@ -2028,7 +1992,7 @@ class BaseDocument(metaclass=DocumentMeta):
             filter_statement, filter_values = cls.get_filter_for_query_type(query_type, name, value, index)
             filters.append((filter_statement, filter_values))
             index += len(filter_values)
-        (filter_statement, values) = cls._combine_filter_statements(filters)
+        filter_statement, values = cls._combine_filter_statements(filters)
 
         return (filter_statement, values)
 
@@ -2064,7 +2028,7 @@ class BaseDocument(metaclass=DocumentMeta):
         """
         filter_statement: str
         values: list[object]
-        (filter_statement, values) = cls._combine_filter_statements(
+        filter_statement, values = cls._combine_filter_statements(
             (
                 f"{name} {operator.pg_value} ${str(index + i)}",
                 [cls._get_value(bound)],
@@ -2133,7 +2097,7 @@ class BaseDocument(metaclass=DocumentMeta):
         """
         Delete this document
         """
-        (filter_as_string, values) = self._get_filter_on_primary_key_fields()
+        filter_as_string, values = self._get_filter_on_primary_key_fields()
         query = "DELETE FROM " + self.table_name() + " WHERE " + filter_as_string
         await self._execute_query(query, *values, connection=connection)
 
@@ -2334,6 +2298,7 @@ AUTO_DEPLOY = "auto_deploy"
 AUTOSTART_AGENT_DEPLOY_INTERVAL = "autostart_agent_deploy_interval"
 AUTOSTART_AGENT_REPAIR_INTERVAL = "autostart_agent_repair_interval"
 RESET_DEPLOY_PROGRESS_ON_START = "reset_deploy_progress_on_start"
+REDEPLOY_FAILED_ON_EXPORT = "redeploy_failed_on_export"
 AUTOSTART_ON_START = "autostart_on_start"
 AGENT_AUTH = "agent_auth"
 SERVER_COMPILE = "server_compile"
@@ -2362,19 +2327,20 @@ class Setting:
         update_model: bool = False,
         agent_restart: bool = False,
         allowed_values: Optional[list[m.EnvSettingType]] = None,
+        section: Optional[str] = None,
     ) -> None:
         """
         :param name: The name of the setting.
         :param type: The type of the value. This type is mainly used for documentation purpose.
-        :param default: An optional default value for this setting. When a default is set and the
-                        is requested from the database, it will return the default value and also store
-                        the default value in the database.
+        :param default: An optional default value for this setting. The default is stored for every environment when the
+                        server starts or the environment is created.
         :param doc: The documentation/help string for this setting
         :param validator: A validation and casting function for input settings. Should raise ValueError if validation fails.
         :param recompile: Trigger a recompile of the model when a setting is updated?
         :param update_model: Update the configuration model (git pull on project and repos)
         :param agent_restart: Restart autostarted agents when this settings is updated.
         :param allowed_values: list of possible values (if type is enum)
+        :param section: the config section this parameter should go into, optional for backward compatibility with <iso9
         """
         self.name: str = name
         self.typ: str = typ
@@ -2385,6 +2351,7 @@ class Setting:
         self.update = update_model
         self.agent_restart = agent_restart
         self.allowed_values = allowed_values
+        self.section = section
 
     @property
     def default(self) -> Optional[m.EnvSettingType]:
@@ -2393,6 +2360,29 @@ class Setting:
             return dict(self._default)
         else:
             return self._default
+
+    def get_setting_definition_for_api(
+        self, setting_details: m.EnvironmentSettingDetails | None
+    ) -> m.EnvironmentSettingDefinitionAPI:
+        """
+        Returns the definition of the given setting as it would be served out over the API.
+
+        :param setting_details: The setting details as stored in the database or None if this
+                                setting is not present in the database.
+        """
+        return m.EnvironmentSettingDefinitionAPI(
+            name=self.name,
+            type=self.typ,
+            default=self._default,
+            doc=self.doc,
+            recompile=self.recompile,
+            update_model=self.update,
+            agent_restart=self.agent_restart,
+            allowed_values=self.allowed_values,
+            section=self.section,
+            protected=setting_details.protected if setting_details else False,
+            protected_by=setting_details.protected_by if setting_details else None,
+        )
 
     def to_dict(self) -> JsonType:
         return {
@@ -2403,6 +2393,7 @@ class Setting:
             "update": self.update,
             "agent_restart": self.agent_restart,
             "allowed_values": self.allowed_values,
+            "section": self.section,
         }
 
     def to_dto(self) -> m.EnvironmentSetting:
@@ -2415,7 +2406,114 @@ class Setting:
             update_model=self.update,
             agent_restart=self.agent_restart,
             allowed_values=self.allowed_values,
+            section=self.section,
         )
+
+
+class EnvironmentSettingsContainer(BaseModel):
+    """
+    Container object that stores all the environment settings for a certain environment in the db.
+    """
+
+    settings: dict[str, m.EnvironmentSettingDetails] = {}
+
+    def has(self, setting_name: str) -> bool:
+        """
+        Return True iff the given setting_name is present in this settings container.
+        """
+        return setting_name in self.settings
+
+    def get_all(self) -> dict[str, m.EnvironmentSettingDetails]:
+        return {k: v.model_copy(deep=True) for k, v in self.settings.items()}
+
+    def get(self, setting_name: str) -> m.EnvironmentSettingDetails:
+        return self.settings[setting_name]
+
+    def get_value(self, setting_name: str) -> m.EnvSettingType:
+        """
+        Return the value of the given setting in this settings container.
+        A KeyError is raised if the given setting is not present in this settings container.
+        """
+        return self.settings[setting_name].value
+
+    def set(self, setting_name: str, env_setting_details: m.EnvironmentSettingDetails) -> None:
+        """
+        Set the details for the given setting.
+        """
+        self.settings[setting_name] = env_setting_details
+
+    def remove(self, setting_name: str) -> None:
+        """
+        Remove the given setting from this settings container.
+        """
+        self.settings.pop(setting_name, None)
+
+    def get_all_setting_values(self) -> dict[str, m.EnvSettingType]:
+        """
+        Return a dictionary with as key the name of a setting and as value the value for that setting
+        in this settings container.
+        """
+        return {setting_name: setting_details.value for setting_name, setting_details in self.settings.items()}
+
+    def is_protected(self, setting_name: str) -> bool:
+        """
+        Return True iff the given setting is protected.
+        """
+        return setting_name in self.settings and self.settings[setting_name].protected
+
+    def get_protected_by(self, setting_name: str) -> m.ProtectedBy | None:
+        try:
+            protected_by = self.settings[setting_name].protected_by
+        except KeyError:
+            return None
+        else:
+            if protected_by is None:
+                return None
+            else:
+                return m.ProtectedBy(protected_by)
+
+    def get_protected_by_description(self, setting_name: str) -> str | None:
+        """
+        Returns a detail description about why the given setting is protected.
+        Or None, if the given setting is not protected.
+        """
+        protected_by: m.ProtectedBy | None = self.get_protected_by(setting_name)
+        if not protected_by:
+            return None
+        return protected_by.get_detailed_description()
+
+    def _clear_protection(self, setting_name: str) -> None:
+        """
+        Mark the given environent setting as unprotected.
+        """
+        if setting_name in self.settings:
+            self.settings[setting_name].protected = False
+            self.settings[setting_name].protected_by = None
+
+    def set_and_protect(
+        self,
+        protected_settings: dict[str, m.EnvSettingType],
+        protected_by: m.ProtectedBy,
+    ) -> None:
+        """
+        Set the values for the given environment settings and mark them as protected.
+        All other environment settings protected by the same ProtectedBy marker will
+        have their protection status cleared.
+        """
+        # Update settings and mark as protected
+        for setting_name, setting_value in protected_settings.items():
+            self.set(
+                setting_name,
+                m.EnvironmentSettingDetails(
+                    value=setting_value,
+                    protected=True,
+                    protected_by=protected_by,
+                ),
+            )
+        # Remove protection status other settings
+        for setting_name in self.settings.keys() - protected_settings.keys():
+            if self.is_protected(setting_name) and self.get_protected_by(setting_name) is protected_by:
+                self._clear_protection(setting_name)
 
 
 @stable_api
@@ -2428,21 +2526,13 @@ class Environment(BaseDocument):
     :param project: The project this environment belongs to.
     :param repo_url: The repository url that contains the configuration model code for this environment.
     :param repo_branch: The repository branch that contains the configuration model code for this environment.
-    :param settings:
-
-        Key/value settings for this environment. This dictionary does not necessarily contain a key
-        for every environment setting known by the server. This is done for backwards compatibility reasons.
-        When a setting was renamed, we need to determine whether the old or the new setting has to be taken into
-        account. The logic to decide that is the following:
-
-        * When the name of the new setting is present in this settings dictionary or when the name of the old
-          setting is not present in the settings dictionary, use the new setting.
-
-        * Otherwise, use the setting with the old name.
-
+    :param settings: Key/value settings for this environment. This dictionary does not necessarily contain a key
+                     for every environment setting known by the server.
     :param last_version: The last version number that was reserved for this environment
     :param description: The description of the environment
     :param icon: An icon for the environment
+    :param halted: Whether the environment is halted
+    :param is_marked_for_deletion: Whether this environment is marked for deletion
     """
 
     __primary_key__ = ("id",)
@@ -2452,7 +2542,7 @@ class Environment(BaseDocument):
     project: uuid.UUID
     repo_url: str = ""
     repo_branch: str = ""
-    settings: dict[str, m.EnvSettingType] = {}
+    settings: EnvironmentSettingsContainer = EnvironmentSettingsContainer()
     last_version: int = 0
     halted: bool = False
     description: str = ""
@@ -2466,7 +2556,7 @@ class Environment(BaseDocument):
             project_id=self.project,
             repo_url=self.repo_url,
             repo_branch=self.repo_branch,
-            settings=self.settings,
+            settings=self.settings.get_all_setting_values(),
             halted=self.halted,
             is_marked_for_deletion=self.is_marked_for_deletion,
             description=self.description,
@@ -2481,28 +2571,47 @@ class Environment(BaseDocument):
             doc="When this boolean is set to true, the orchestrator will automatically release a new version "
             "that was compiled by the orchestrator itself.",
             validator=convert_boolean,
+            section="deploy",
         ),
         AUTOSTART_AGENT_DEPLOY_INTERVAL: Setting(
             name=AUTOSTART_AGENT_DEPLOY_INTERVAL,
             typ="str",
             default="600",
-            doc="The deployment interval of the autostarted agents. Can be specified as a number of seconds"
-            " or as a cron-like expression. Set this to 0 to disable the automatic scheduling of deploy runs."
-            " When specified as an integer, it must be smaller than the repair interval",
+            doc=(
+                "Set the frequency of deploy runs (i.e. only trigger a deploy for resources that are not "
+                "compliant as far as we know). "
+                "When specified as an integer, this will set the wait time (in seconds) before attempting to redeploy a "
+                "resource after an unsuccessful deployment, on a per-resource basis. "
+                "When specified as a cron-like expression, a global deploy (i.e. for all resources that have a known "
+                "divergence with their desired state) will be run following a cron-like time-to-run specification, interpreted "
+                "in UTC. The expected format is ``[sec] min hour dom month dow [year]`` (If only 6 values are provided, they "
+                "are interpreted as ``min hour dom month dow year``). A deploy will be requested at the scheduled time. "
+                "Set this to 0 to disable the scheduled deploy runs. "
+                "When specified as an integer, it must be smaller than the repair interval."
+            ),
             validator=validate_cron_or_int,
             agent_restart=False,
+            section="agent",
         ),
         AUTOSTART_AGENT_REPAIR_INTERVAL: Setting(
             name=AUTOSTART_AGENT_REPAIR_INTERVAL,
             typ="str",
             default="86400",
             doc=(
-                "The repair interval of the autostarted agents. Can be specified as a number of seconds"
-                " or as a cron-like expression. Set this to 0 to disable the automatic scheduling of repair runs."
-                " When specified as an integer, it must be larger than the deploy interval"
+                "Set the frequency of repair runs (i.e. trigger a deploy regardless of the assumed "
+                "state of the resource(s)). When specified as an integer, this will set the wait time (in seconds) before "
+                "re-scheduling a resource for deployment after the previous deployment has ended, regardless of success or "
+                "failure, on a per-resource basis. When specified as a cron-like expression, a global repair (i.e. a full "
+                "deploy for all resources, regardless of their assumed desired state and regardless of their actual state) "
+                "will be run following a cron-like time-to-run specification, interpreted in UTC. The expected format is "
+                "`[sec] min hour dom month dow [year]` ( If only 6 values are provided, they are interpreted as "
+                "`min hour dom month dow year`). A repair will be requested at the scheduled time. "
+                "Setting this to 0 to disable the scheduled repair runs. When specified as an integer, it must be "
+                "larger than the deploy interval."
             ),
             validator=validate_cron_or_int,
             agent_restart=False,
+            section="agent",
         ),
         RESET_DEPLOY_PROGRESS_ON_START: Setting(
             name=RESET_DEPLOY_PROGRESS_ON_START,
@@ -2516,6 +2625,21 @@ class Environment(BaseDocument):
                 " on). Enable this in case there are issues with restoring the deployment state at restart."
             ),
             agent_restart=True,
+            section="scheduler",
+        ),
+        REDEPLOY_FAILED_ON_EXPORT: Setting(
+            name=REDEPLOY_FAILED_ON_EXPORT,
+            typ="bool",
+            default=False,
+            doc=(
+                "When a new model version is exported, the orchestrator only deploys resources that are new, that have an"
+                " updated desired state or that became unblocked by the new model version. Resources for which a previous"
+                " deployment failed are not redeployed, but they are still picked up by repair runs and by an explicit"
+                " deploy trigger. When this option is enabled, the orchestrator deploys everything that is not in a known"
+                " good state, including resources for which a previous deployment failed."
+            ),
+            validator=convert_boolean,
+            section="scheduler",
         ),
         AUTOSTART_ON_START: Setting(
             name=AUTOSTART_ON_START,
@@ -2523,6 +2647,7 @@ class Environment(BaseDocument):
             typ="bool",
             validator=convert_boolean,
             doc="Automatically start agents when the server starts instead of only just in time.",
+            section="agent",
         ),
         SERVER_COMPILE: Setting(
             name=SERVER_COMPILE,
@@ -2530,6 +2655,7 @@ class Environment(BaseDocument):
             typ="bool",
             validator=convert_boolean,
             doc="Allow the server to compile the configuration model.",
+            section="compiler",
         ),
         AUTO_FULL_COMPILE: Setting(
             name=AUTO_FULL_COMPILE,
@@ -2543,6 +2669,7 @@ class Environment(BaseDocument):
                 " compilation may have to wait in the compile queue for some time, depending on the size of the queue and the"
                 " RECOMPILE_BACKOFF environment setting. This setting has no effect when server_compile is disabled."
             ),
+            section="compiler",
         ),
         RESOURCE_ACTION_LOGS_RETENTION: Setting(
             name=RESOURCE_ACTION_LOGS_RETENTION,
@@ -2550,6 +2677,7 @@ class Environment(BaseDocument):
             typ="int",
             validator=convert_int,
             doc="The number of days to retain resource-action logs",
+            section="storage",
         ),
         AVAILABLE_VERSIONS_TO_KEEP: Setting(
             name=AVAILABLE_VERSIONS_TO_KEEP,
@@ -2557,6 +2685,7 @@ class Environment(BaseDocument):
             typ="int",
             validator=convert_int,
             doc="The number of versions to keep stored in the database, excluding the latest released version.",
+            section="storage",
         ),
         PROTECTED_ENVIRONMENT: Setting(
             name=PROTECTED_ENVIRONMENT,
@@ -2564,6 +2693,7 @@ class Environment(BaseDocument):
             typ="bool",
             validator=convert_boolean,
             doc="When set to true, this environment cannot be cleared or deleted.",
+            section="environment",
         ),
         NOTIFICATION_RETENTION: Setting(
             name=NOTIFICATION_RETENTION,
@@ -2571,6 +2701,7 @@ class Environment(BaseDocument):
             typ="int",
             validator=convert_int,
             doc="The number of days to retain notifications for",
+            section="storage",
         ),
         RECOMPILE_BACKOFF: Setting(
             name=RECOMPILE_BACKOFF,
@@ -2579,6 +2710,7 @@ class Environment(BaseDocument):
             validator=convert_positive_float,
             doc="""The number of seconds to wait before the server may attempt to do a new recompile.
                     Recompiles are triggered after facts updates for example.""",
+            section="compiler",
         ),
         ENVIRONMENT_METRICS_RETENTION: Setting(
             name=ENVIRONMENT_METRICS_RETENTION,
@@ -2587,36 +2719,81 @@ class Environment(BaseDocument):
             doc="The number of hours that environment metrics have to be retained before they are cleaned up. "
             "Default=336 hours (2 weeks). Set to 0 to disable automatic cleanups.",
             validator=convert_int,
+            section="storage",
         ),
     }
 
     @classmethod
-    def get_setting_definition(cls, setting_name: str) -> Setting:
+    def get_default_for_setting(cls, setting_name: str) -> Optional[m.EnvSettingType]:
         """
-        Return the definition of the setting with the given name.
+        Returns the default value for the setting with the given name.
         """
         if setting_name not in cls._settings:
             raise KeyError()
-        return cls._settings[setting_name]
+        return cls._settings[setting_name].default
+
+    @classmethod
+    def get_setting_definitions_for_api(
+        cls, settings: dict[str, m.EnvironmentSettingDetails]
+    ) -> dict[str, m.EnvironmentSettingDefinitionAPI]:
+        """
+        Returns a dictionary that maps each of the given settings to their definitions as they would be served out over the API.
+        """
+        return {
+            setting_name: setting_def.get_setting_definition_for_api(setting_details=settings.get(setting_name, None))
+            for setting_name, setting_def in cls._settings.items()
+        }
+
+    @classmethod
+    def get_default_settings(cls) -> dict[str, m.EnvironmentSettingDetails]:
+        """
+        Returns the details of every setting that has a default, set to that default.
+        """
+        return {
+            name: m.EnvironmentSettingDetails(value=cls._get_validated_default(setting))
+            for name, setting in cls._settings.items()
+            if setting.default is not None
+        }
+
+    @classmethod
+    def _get_validated_default(cls, setting: Setting) -> m.EnvSettingType:
+        """
+        Returns the default of the given setting, passed through its validator. The setting must have a default.
+        """
+        default = setting.default
+        assert default is not None
+        return setting.validator(default) if callable(setting.validator) else default
+
+    @classmethod
+    async def store_missing_setting_defaults(cls, connection: Optional[asyncpg.connection.Connection] = None) -> None:
+        """
+        Store the default of every setting that has no stored value yet, for all environments. Stored values are kept.
+        """
+        defaults = cls.get_default_settings()
+        query = f"""
+            UPDATE {cls.table_name()}
+            SET settings=jsonb_set(settings, '{{settings}}', $1::jsonb || COALESCE(settings->'settings', '{{}}'::jsonb), TRUE)
+            WHERE NOT COALESCE(settings->'settings', '{{}}'::jsonb) ?& $2::text[]
+        """
+        await cls._execute_query(query, cls._get_value(defaults), list(defaults.keys()), connection=connection)
 
     async def get(self, key: str, connection: Optional[asyncpg.connection.Connection] = None) -> m.EnvSettingType:
         """
         Get a setting in this environment.
 
         :param key: The name/key of the setting. It should be defined in _settings otherwise a keyerror will be raised.
+        :param connection: Unused, the settings are read from this object.
         """
         if key not in self._settings:
             raise KeyError()
 
-        if key in self.settings:
-            return self.settings[key]
+        if self.settings.has(key):
+            return self.settings.get_value(key)
 
-        default_value = self._settings[key].default
-        if default_value is None:
+        # Defaults are stored when the server starts or the environment is created. This covers settings registered later.
+        if self._settings[key].default is None:
             raise KeyError()
-
-        await self.set(key, default_value, connection=connection, allow_override=False)
-        return self.settings[key]
+        return self._get_validated_default(self._settings[key])
 
     async def set(
         self,
@@ -2640,24 +2817,39 @@ class Environment(BaseDocument):
             value = self._settings[key].validator(value)
 
         type = translate_to_postgres_type(self._settings[key].typ)
-        (filter_statement, values) = self._get_composed_filter(name=self.name, project=self.project, offset=5)
+        filter_statement, values = self._get_composed_filter(name=self.name, project=self.project, offset=5)
         query = f"""
                 UPDATE {self.table_name()}
                 SET settings=(
-                        CASE WHEN $1 IS FALSE AND settings ? $2::text
-                        THEN settings
-                        ELSE jsonb_set(settings, $3::text[], to_jsonb($4::{type}), TRUE)
-                        END
-                    )
+                    CASE
+                        WHEN $1 IS FALSE AND (settings->'settings') ? $2::text
+                            -- The name of the setting is present in the settings dictionary,
+                            -- but allow_override is disabled -> Don't change it
+                            THEN settings
+                        WHEN (settings->'settings') ? $2::text
+                            -- The name of the setting is present in the settings dictionary.
+                            -- -> Only update the value field.
+                            THEN jsonb_set(settings,  ARRAY['settings', $2, 'value'], to_jsonb($3::{type}), TRUE)
+                        ELSE
+                            -- The name of the setting is not present in the settings dictionary.
+                            -- Put a full EnvironmentSettingsDetails dictionary in place.
+                            jsonb_set(settings,  ARRAY['settings', $2], $4::jsonb, TRUE)
+                    END
+                )
                 WHERE {filter_statement}
                 RETURNING settings
         """
-        values = [allow_override, self._get_value(key), self._get_value([key]), self._get_value(value)] + values
+        values = [
+            allow_override,
+            self._get_value(key),
+            self._get_value(value),
+            self._get_value(m.EnvironmentSettingDetails(value=value)),
+        ] + values
         new_value = await self._fetchval(query, *values, connection=connection)
         new_value_parsed = cast(
-            dict[str, m.EnvSettingType], self.get_field_metadata()["settings"].from_db(name="settings", value=new_value)
+            EnvironmentSettingsContainer, self.get_field_metadata()["settings"].from_db(name="settings", value=new_value)
         )
-        self.settings[key] = new_value_parsed[key]
+        self.settings.set(setting_name=key, env_setting_details=new_value_parsed.settings[key])
 
     async def unset(self, key: str) -> None:
         """
@@ -2669,13 +2861,31 @@ class Environment(BaseDocument):
             raise KeyError()
 
         if self._settings[key].default is None:
-            (filter_statement, values) = self._get_composed_filter(name=self.name, project=self.project, offset=2)
-            query = "UPDATE " + self.table_name() + " SET settings=settings - $1" + " WHERE " + filter_statement
+            filter_statement, values = self._get_composed_filter(name=self.name, project=self.project, offset=2)
+            query = f"""
+                UPDATE {self.table_name()}
+                SET settings->'settings'=(settings->'settings') - $1
+                WHERE {filter_statement}
+            """
             values = [self._get_value(key)] + values
             await self._execute_query(query, *values)
-            del self.settings[key]
+            self.settings.remove(key)
         else:
             await self.set(key, self._settings[key].default)
+
+    async def set_protected_environment_settings(
+        self,
+        protected_settings: dict[str, m.EnvSettingType],
+        protected_by: m.ProtectedBy,
+        connection: Optional[asyncpg.connection.Connection] = None,
+    ) -> None:
+        # Perform update in-memory without altering self
+        settings_copy = self.settings.model_copy(deep=True)
+        settings_copy.set_and_protect(protected_settings, protected_by)
+        # Update the database
+        await self.update_fields(settings=settings_copy, connection=connection)
+        # The database update succeeded -> we can update self
+        self.settings = settings_copy
 
     async def mark_for_deletion(self, connection: Optional[asyncpg.connection.Connection] = None) -> None:
         """Mark an environment as being in the process of deletion."""
@@ -2699,22 +2909,32 @@ class Environment(BaseDocument):
         """
         async with self.get_connection(connection=connection) as con:
             await Agent.delete_all(environment=self.id, connection=con)
-            await AgentInstance.delete_all(tid=self.id, connection=con)
-            await AgentProcess.delete_all(environment=self.id, connection=con)
+            await SchedulerSession.delete_all(environment=self.id, connection=con)
             await Compile.delete_all(environment=self.id, connection=con)  # Triggers cascading delete on report table
             await Parameter.delete_all(environment=self.id, connection=con)
             await Notification.delete_all(environment=self.id, connection=con)
-            await Code.delete_all(environment=self.id, connection=con)
+
+            # As per the docstring, don't rely on PostgreSQL cascading delete. Instead, delete all
+            # entries that reference InmantaModules first, and only then the InmantaModules themselves.
+            await AgentModules.delete_all(environment=self.id, connection=con)
+            await ConfigurationModelModules.delete_all(environment=self.id, connection=con)
+            await ModuleFiles.delete_all(environment=self.id, connection=con)
+            await InmantaModule.delete_all(environment=self.id, connection=con)
+
             await DiscoveredResource.delete_all(environment=self.id, connection=con)
             await EnvironmentMetricsGauge.delete_all(environment=self.id, connection=con)
             await EnvironmentMetricsTimer.delete_all(environment=self.id, connection=con)
-            await DryRun.delete_all(environment=self.id, connection=con)
+            await DryRun.delete_dryruns(environment=self.id, connection=con)
             await UnknownParameter.delete_all(environment=self.id, connection=con)
             await self._execute_query(
                 "DELETE FROM public.resourceaction_resource WHERE environment=$1", self.id, connection=con
             )
             await ResourceAction.delete_all(environment=self.id, connection=con)
-            await Resource.delete_all(environment=self.id, connection=con)
+            await self._execute_query(
+                "DELETE FROM public.resource_set_configuration_model WHERE environment=$1", self.id, connection=con
+            )
+            await ResourceSet.delete_all(environment=self.id, connection=con)
+            # Resources are deleted via cascade
             await ConfigurationModel.delete_all(environment=self.id, connection=con)
             await ResourcePersistentState.delete_all(environment=self.id, connection=con)
             await Scheduler.delete_all(environment=self.id, connection=con)
@@ -2867,6 +3087,7 @@ class Parameter(BaseDocument):
     """
     A parameter that can be used in the configuration model
 
+    :param id: The id of the parameter
     :param name: The name of the parameter
     :param value: The value of the parameter
     :param environment: The environment this parameter belongs to
@@ -2874,8 +3095,7 @@ class Parameter(BaseDocument):
     :param resource_id: An optional resource id
     :param updated: When was the parameter updated last
     :param expires: Boolean denoting whether this parameter expires.
-
-    :todo Add history
+    :param metadata: Metadata for the parameter
     """
 
     __primary_key__ = ("id", "name", "environment")
@@ -2900,8 +3120,16 @@ class Parameter(BaseDocument):
         Retrieve the list of parameters that were updated before a specified datetime for environments that are not halted
         """
         query = f"""
+        WITH latest_released_version AS(
+            SELECT max(c.version) AS version, c.environment
+            FROM {ConfigurationModel.table_name()} AS c
+            WHERE c.released
+            GROUP BY c.environment
+        )
         SELECT p.*
-        FROM {cls.table_name()} AS p INNER JOIN {Environment.table_name()} AS e ON p.environment=e.id
+        FROM {cls.table_name()} AS p
+        INNER JOIN {Environment.table_name()} AS e
+            ON p.environment=e.id
         WHERE NOT e.halted
             AND p.updated < $1
             AND p.expires
@@ -2912,12 +3140,13 @@ class Parameter(BaseDocument):
                 OR EXISTS(
                     SELECT 1
                     FROM {Resource.table_name()} AS r
+                    INNER JOIN resource_set_configuration_model AS rscm
+                        ON rscm.environment=r.environment
+                        AND rscm.resource_set=r.resource_set
+                    INNER JOIN latest_released_version AS lrv
+                        ON rscm.model=lrv.version
+                        AND rscm.environment=lrv.environment
                     WHERE r.environment=p.environment
-                        AND r.model=(
-                            SELECT max(c.version)
-                            FROM {ConfigurationModel.table_name()} AS c
-                            WHERE c.environment=p.environment AND c.released
-                        )
                         AND r.resource_id=p.resource_id
                 )
             );
@@ -2969,11 +3198,14 @@ class UnknownParameter(BaseDocument):
     A parameter that the compiler indicated that was unknown. This parameter causes the configuration model to be
     incomplete for a specific environment.
 
-    :param name:
-    :param resource_id:
-    :param source:
-    :param environment:
+    :param id: The id of this unknown parameter
+    :param name: The name of the unknown parameter
+    :param resource_id: An optional resource id
+    :param source: The source of the unknown parameter
+    :param environment: The environment this unknown parameter belongs to
     :param version: The version id of the configuration model on which this parameter was reported
+    :param metadata: Metadata for the unknown parameter
+    :param resolved: Whether this unknown parameter has been resolved
     """
 
     __primary_key__ = ("id",)
@@ -3042,15 +3274,29 @@ class UnknownParameter(BaseDocument):
                  is not exported by the partial compile)
         """
         query = f"""
+            WITH resources_with_version AS (
+                SELECT r.resource_id,
+                       rs.name AS resource_set_name,
+                       r.environment,
+                       rscm.model
+                FROM resource_set_configuration_model AS rscm
+                INNER JOIN {ResourceSet.table_name()} AS rs
+                    ON rscm.environment=rs.environment
+                    AND rscm.resource_set=rs.id
+                INNER JOIN {Resource.table_name()} AS r
+                    ON rs.environment=r.environment AND rs.id=r.resource_set
+                WHERE rscm.environment=$1 AND rscm.model=$2
+            )
             SELECT u.*
-            FROM {cls.table_name()} AS u LEFT JOIN {Resource.table_name()} AS r
-                ON u.environment=r.environment AND u.version=r.model AND u.resource_id=r.resource_id
+            FROM {cls.table_name()} AS u
+            LEFT JOIN resources_with_version AS rwv
+                ON u.environment=rwv.environment AND u.version=rwv.model AND u.resource_id=rwv.resource_id
             WHERE
                 u.environment=$1
                 AND u.version=$2
                 AND u.resolved IS FALSE
-                AND (r.resource_id IS NULL OR NOT r.resource_id=ANY($4))
-                AND (r.resource_set IS NULL OR NOT r.resource_set=ANY($3))
+                AND (rwv.resource_id IS NULL OR NOT rwv.resource_id=ANY($4))
+                AND (rwv.resource_set_name IS NULL OR NOT rwv.resource_set_name=ANY($3))
         """
         async with cls.get_connection(connection) as con:
             result = await con.fetch(
@@ -3063,13 +3309,15 @@ class UnknownParameter(BaseDocument):
             return [cls(from_postgres=True, **uk) for uk in result]
 
 
-class AgentProcess(BaseDocument):
+class SchedulerSession(BaseDocument):
     """
     A process in the infrastructure that has (had) a session as an agent.
 
+    :param sid: Scheduler ID
     :param hostname: The hostname of the device.
     :param environment: To what environment is this process bound
-    :param last_seen: When did the server receive data from the node for the last time.
+    :param first_seen: When the server first received data from this process
+    :param expired: When this process expired
     """
 
     __primary_key__ = ("sid",)
@@ -3078,58 +3326,47 @@ class AgentProcess(BaseDocument):
     hostname: str
     environment: uuid.UUID
     first_seen: Optional[datetime.datetime] = None
-    last_seen: Optional[datetime.datetime] = None
     expired: Optional[datetime.datetime] = None
 
     @classmethod
-    async def get_live(cls, environment: Optional[uuid.UUID] = None) -> list["AgentProcess"]:
+    async def get_live(cls, environment: Optional[uuid.UUID] = None) -> list["SchedulerSession"]:
         if environment is not None:
             result = await cls.get_list(
-                limit=DBLIMIT, environment=environment, expired=None, order_by_column="last_seen", order="ASC NULLS LAST"
+                limit=DBLIMIT, environment=environment, expired=None, order_by_column="first_seen", order="ASC NULLS LAST"
             )
         else:
-            result = await cls.get_list(limit=DBLIMIT, expired=None, order_by_column="last_seen", order="ASC NULLS LAST")
+            result = await cls.get_list(limit=DBLIMIT, expired=None, order_by_column="first_seen", order="ASC NULLS LAST")
         return result
 
     @classmethod
     async def get_by_sid(
         cls, sid: uuid.UUID, connection: Optional[asyncpg.connection.Connection] = None
-    ) -> Optional["AgentProcess"]:
+    ) -> Optional["SchedulerSession"]:
         objects = await cls.get_list(limit=DBLIMIT, connection=connection, expired=None, sid=sid)
         if len(objects) == 0:
             return None
         elif len(objects) > 1:
-            LOGGER.exception("Multiple objects with the same unique id found!")
+            LOGGER.error("Multiple objects with the same unique id found!")
             return objects[0]
         else:
             return objects[0]
 
     @classmethod
-    async def seen(
+    async def register(
         cls,
         env: uuid.UUID,
-        nodename: str,
+        hostname: str,
         sid: uuid.UUID,
         now: datetime.datetime,
         connection: Optional[asyncpg.connection.Connection] = None,
     ) -> None:
-        """
-        Update the last_seen parameter of the process and mark as not expired.
-        """
-        proc = await cls.get_one(connection=connection, sid=sid)
-        if proc is None:
-            proc = cls(hostname=nodename, environment=env, first_seen=now, last_seen=now, sid=sid)
-            await proc.insert(connection=connection)
-        else:
-            await proc.update_fields(connection=connection, last_seen=now, expired=None)
+        """Register a new scheduler session.
 
-    @classmethod
-    async def update_last_seen(
-        cls, sid: uuid.UUID, last_seen: datetime.datetime, connection: Optional[asyncpg.connection.Connection] = None
-    ) -> None:
-        aps = await cls.get_by_sid(sid=sid, connection=connection)
-        if aps:
-            await aps.update_fields(connection=connection, last_seen=last_seen)
+        The caller must ensure uniqueness of the session ID. Calling this method
+        with a duplicate ``sid`` raises a database constraint violation.
+        """
+        proc = cls(hostname=hostname, environment=env, first_seen=now, sid=sid)
+        await proc.insert(connection=connection)
 
     @classmethod
     async def expire_process(
@@ -3138,6 +3375,17 @@ class AgentProcess(BaseDocument):
         aps = await cls.get_by_sid(sid=sid, connection=connection)
         if aps is not None:
             await aps.update_fields(connection=connection, expired=now)
+
+    @classmethod
+    async def clean_up_expired_for_env(
+        cls, environment: uuid.UUID, connection: Optional[asyncpg.connection.Connection] = None
+    ) -> None:
+        """Delete all expired session records for the given environment.
+
+        Uses raw SQL because delete_all() does not support IS NOT NULL filters.
+        """
+        query = f"DELETE FROM {cls.table_name()} WHERE environment=$1 AND expired IS NOT NULL"
+        await cls._execute_query(query, cls._get_value(environment), connection=connection)
 
     @classmethod
     async def expire_all(cls, now: datetime.datetime, connection: Optional[asyncpg.connection.Connection] = None) -> None:
@@ -3150,31 +3398,23 @@ class AgentProcess(BaseDocument):
 
     @classmethod
     async def cleanup(cls, nr_expired_records_to_keep: int) -> None:
+        # Uses ROW_NUMBER() to rank expired records per (environment, hostname) by recency,
+        # then deletes all beyond the retention limit in a single pass. This replaces a correlated
+        # COUNT(*) subquery that re-scanned the table for every candidate row (O(n^2)).
         query = f"""
-            WITH halted_env AS (
-                SELECT id FROM environment WHERE halted = true
-            )
-            DELETE FROM {cls.table_name()} AS a1
-            WHERE a1.expired IS NOT NULL AND
-                  a1.environment NOT IN (SELECT id FROM halted_env) AND
-                  (
-                    -- Take nr_expired_records_to_keep into account
-                    SELECT count(*)
-                    FROM {cls.table_name()} a2
-                    WHERE a1.environment=a2.environment AND
-                          a1.hostname=a2.hostname AND
-                          a2.expired IS NOT NULL AND
-                          a2.expired > a1.expired
-                  ) >= $1
-                  AND
-                  -- Agent process only has expired agent instances
-                  NOT EXISTS(
-                    SELECT 1
-                    FROM {cls.table_name()} AS agentprocess
-                    INNER JOIN {AgentInstance.table_name()} AS agentinstance
-                    ON agentinstance.process = agentprocess.sid
-                    WHERE agentprocess.sid = a1.sid AND agentinstance.expired IS NULL
-                  );
+            DELETE FROM {cls.table_name()}
+            WHERE sid IN (
+                SELECT sid FROM (
+                    SELECT sid, ROW_NUMBER() OVER (
+                        PARTITION BY environment, hostname
+                        ORDER BY expired DESC
+                    ) AS rn
+                    FROM {cls.table_name()}
+                    WHERE expired IS NOT NULL
+                      AND environment NOT IN (SELECT id FROM environment WHERE halted = true)
+                ) ranked
+                WHERE rn > $1
+            );
         """
         await cls._execute_query(query, cls._get_value(nr_expired_records_to_keep))
 
@@ -3190,103 +3430,8 @@ class AgentProcess(BaseDocument):
             hostname=self.hostname,
             environment=self.environment,
             first_seen=self.first_seen,
-            last_seen=self.last_seen,
             expired=self.expired,
         )
-
-
-TAgentInstance = TypeVar("TAgentInstance", bound="AgentInstance")
-
-
-class AgentInstance(BaseDocument):
-    """
-    A physical server/node in the infrastructure that reports to the management server.
-
-    :param hostname: The hostname of the device.
-    :param last_seen: When did the server receive data from the node for the last time.
-    """
-
-    __primary_key__ = ("id",)
-
-    # TODO: add env to speed up cleanup
-    id: uuid.UUID
-    process: uuid.UUID
-    name: str
-    expired: Optional[datetime.datetime] = None
-    tid: uuid.UUID
-
-    @classmethod
-    async def active_for(
-        cls: type[TAgentInstance],
-        tid: uuid.UUID,
-        endpoint: str,
-        process: Optional[uuid.UUID] = None,
-        connection: Optional[asyncpg.connection.Connection] = None,
-    ) -> list[TAgentInstance]:
-        if process is not None:
-            objects = await cls.get_list(expired=None, tid=tid, name=endpoint, connection=connection)
-        else:
-            objects = await cls.get_list(expired=None, tid=tid, name=endpoint, connection=connection)
-        return objects
-
-    @classmethod
-    async def active(cls: type[TAgentInstance]) -> list[TAgentInstance]:
-        objects = await cls.get_list(expired=None)
-        return objects
-
-    @classmethod
-    async def log_instance_creation(
-        cls: type[TAgentInstance],
-        tid: uuid.UUID,
-        process: uuid.UUID,
-        endpoints: set[str],
-        connection: Optional[asyncpg.connection.Connection] = None,
-    ) -> None:
-        """
-        Create new agent instances for a given session.
-        """
-        if not endpoints:
-            return
-        async with cls.get_connection(connection) as con:
-            await con.executemany(
-                f"""
-                INSERT INTO
-                {cls.table_name()}
-                (id, tid, process, name, expired)
-                VALUES ($1, $2, $3, $4, null)
-                ON CONFLICT ON CONSTRAINT {cls.table_name()}_unique DO UPDATE
-                SET expired = null
-                ;
-                """,
-                [tuple(map(cls._get_value, (cls._new_id(), tid, process, name))) for name in endpoints],
-            )
-
-    @classmethod
-    async def log_instance_expiry(
-        cls: type[TAgentInstance],
-        sid: uuid.UUID,
-        endpoints: set[str],
-        now: datetime.datetime,
-        connection: Optional[asyncpg.connection.Connection] = None,
-    ) -> None:
-        """
-        Expire specific instances for a given session id.
-        """
-        if not endpoints:
-            return
-        instances: list[TAgentInstance] = await cls.get_list(connection=connection, process=sid)
-        for ai in instances:
-            if ai.name in endpoints:
-                await ai.update_fields(connection=connection, expired=now)
-
-    @classmethod
-    async def expire_all(cls, now: datetime.datetime, connection: Optional[asyncpg.connection.Connection] = None) -> None:
-        query = f"""
-                UPDATE {cls.table_name()}
-                SET expired=$1
-                WHERE expired IS NULL
-        """
-        await cls._execute_query(query, cls._get_value(now), connection=connection)
 
 
 class Agent(BaseDocument):
@@ -3295,9 +3440,7 @@ class Agent(BaseDocument):
 
     :param environment: The environment this resource is defined in
     :param name: The name of this agent
-    :param last_failover: Moment at which the primary was last changed
     :param paused: is this agent paused (if so, skip it)
-    :param primary: what is the current active instance (if none, state is down)
     :param unpause_on_resume: whether this agent should be unpaused when resuming from environment-wide halt. Used to
         persist paused state when halting.
     """
@@ -3306,14 +3449,8 @@ class Agent(BaseDocument):
 
     environment: uuid.UUID
     name: str
-    last_failover: Optional[datetime.datetime] = None
     paused: bool = False
-    id_primary: Optional[uuid.UUID] = None
     unpause_on_resume: Optional[bool] = None
-
-    @property
-    def primary(self) -> Optional[uuid.UUID]:
-        return self.id_primary
 
     @classmethod
     def get_valid_field_names(cls) -> list[str]:
@@ -3324,43 +3461,30 @@ class Agent(BaseDocument):
     async def get_statuses(
         cls, env_id: uuid.UUID, agent_names: Set[str], *, connection: Optional[asyncpg.connection.Connection] = None
     ) -> dict[str, Optional[AgentStatus]]:
+        live_sessions = await SchedulerSession.get_live(environment=env_id)
+        has_active_session = len(live_sessions) > 0
+        agents = await cls.get_list(environment=env_id, connection=connection)
+        agents_by_name: dict[str, "Agent"] = {agent.name: agent for agent in agents}
         result: dict[str, Optional[AgentStatus]] = {}
         for agent_name in agent_names:
-            agent = await cls.get_one(environment=env_id, name=agent_name, connection=connection)
+            agent = agents_by_name.get(agent_name)
             if agent:
-                result[agent_name] = agent.get_status()
+                result[agent_name] = agent.get_status(has_active_session=has_active_session)
             else:
                 result[agent_name] = None
         return result
 
-    def get_status(self) -> AgentStatus:
+    def get_status(self, *, has_active_session: bool) -> AgentStatus:
+        """Compute the agent status given live-session knowledge.
+
+        ``has_active_session`` must be supplied by the caller (typically by querying
+        :class:`SchedulerSession`). The authoritative version-of-truth for agent status
+        on the API surface is :class:`AgentView`, which performs the equivalent check in
+        SQL — prefer it when the data is paged or filtered.
+        """
         if self.paused:
             return AgentStatus.paused
-        if self.primary is not None:
-            return AgentStatus.up
-        return AgentStatus.down
-
-    def to_dict(self) -> JsonType:
-        base = BaseDocument.to_dict(self)
-        if self.last_failover is None:
-            base["last_failover"] = ""
-
-        if self.primary is None:
-            base["primary"] = ""
-        else:
-            base["primary"] = base["id_primary"]
-            del base["id_primary"]
-
-        base["state"] = self.get_status().value
-
-        return base
-
-    @classmethod
-    def _convert_field_names_to_db_column_names(cls, field_dict: dict[str, object]) -> dict[str, object]:
-        if "primary" in field_dict:
-            field_dict["id_primary"] = field_dict["primary"]
-            del field_dict["primary"]
-        return field_dict
+        return AgentStatus.up if has_active_session else AgentStatus.down
 
     @classmethod
     async def get(
@@ -3379,8 +3503,8 @@ class Agent(BaseDocument):
     ) -> None:
         query = """
             INSERT INTO agent
-            (last_failover,paused,id_primary,unpause_on_resume,environment,name)
-            VALUES (now(),FALSE,NULL,NULL,$1,$2)
+            (paused,unpause_on_resume,environment,name)
+            VALUES (FALSE,NULL,$1,$2)
             ON CONFLICT DO NOTHING
         """
         values = [cls._get_value(environment), cls._get_value(endpoint)]
@@ -3428,8 +3552,8 @@ class Agent(BaseDocument):
         :return A list of agent names that have been paused/unpaused by this method.
         """
         if endpoint is None:
-            query = f"UPDATE {cls.table_name()} SET paused=$1 WHERE environment=$2 RETURNING name"
-            values = [cls._get_value(paused), cls._get_value(env)]
+            query = f"UPDATE {cls.table_name()} SET paused=$1 WHERE environment=$2 AND name!=$3 RETURNING name"
+            values = [cls._get_value(paused), cls._get_value(env), const.AGENT_SCHEDULER_ID]
         else:
             query = f"UPDATE {cls.table_name()} SET paused=$1 WHERE environment=$2 AND name=$3 RETURNING name"
             values = [cls._get_value(paused), cls._get_value(env), cls._get_value(endpoint)]
@@ -3456,55 +3580,11 @@ class Agent(BaseDocument):
         await cls._execute_query(query, *values, connection=connection)
 
     @classmethod
-    async def update_primary(
-        cls,
-        env: uuid.UUID,
-        endpoints_with_new_primary: Sequence[tuple[str, Optional[uuid.UUID]]],
-        now: datetime.datetime,
-        connection: Optional[asyncpg.connection.Connection] = None,
-    ) -> None:
-        """
-        Update the primary agent instance for agents present in the database.
-
-        :param env: The environment of the agent
-        :param endpoints_with_new_primary: Contains a tuple (agent-name, sid) for each agent that has got a new
-                                           primary agent instance. The sid in the tuple is the session id of the new
-                                           primary. If the session id is None, the Agent doesn't have a primary anymore.
-        :param now: Timestamp of this failover
-        """
-        for endpoint, sid in endpoints_with_new_primary:
-            # Lock mode is required because we will update in this transaction
-            # Deadlocks with cleanup otherwise
-            agent = await cls.get(env, endpoint, connection=connection, lock=RowLockMode.FOR_NO_KEY_UPDATE)
-            if agent is None:
-                continue
-
-            if sid is None:
-                await agent.update_fields(last_failover=now, primary=None, connection=connection)
-            else:
-                instances = await AgentInstance.active_for(tid=env, endpoint=agent.name, process=sid, connection=connection)
-                if instances:
-                    await agent.update_fields(last_failover=now, id_primary=instances[0].id, connection=connection)
-                else:
-                    await agent.update_fields(last_failover=now, id_primary=None, connection=connection)
-
-    @classmethod
-    async def mark_all_as_non_primary(cls, connection: Optional[asyncpg.connection.Connection] = None) -> None:
-        query = f"""
-                UPDATE {cls.table_name()}
-                SET id_primary=NULL
-                WHERE id_primary IS NOT NULL
-        """
-        await cls._execute_query(query, connection=connection)
-
-    @classmethod
     async def clean_up(cls, connection: Optional[asyncpg.connection.Connection] = None) -> None:
         query = """
 DELETE FROM public.agent AS a
-WHERE -- have no primary ID set (that are down)
-      id_primary IS NULL
-      -- not used by any version
-      AND NOT EXISTS (
+WHERE -- not used by any version
+      NOT EXISTS (
           SELECT 1
           FROM public.resource AS re
           WHERE a.environment=re.environment
@@ -3532,6 +3612,9 @@ class Report(BaseDocument):
     :param name: The name of this step
     :param errstream: what was reported on system err
     :param outstream: what was reported on system out
+    :param id: The id of this report
+    :param compile: The compile this report belongs to
+    :param returncode: The return code of the command
     """
 
     __primary_key__ = ("id",)
@@ -3562,6 +3645,7 @@ class Compile(BaseDocument):
     """
     A run of the compiler
 
+    :param id: The id of this compile run
     :param environment: The environment this resource is defined in
     :param requested: Time the compile was requested
     :param started: Time the compile started
@@ -3588,6 +3672,10 @@ class Compile(BaseDocument):
         By default, notifications are enabled only for exporting compiles.
     :param failed_compile_message: Optional message to use when a notification for a failed compile is created
     :param soft_delete: Prevents deletion of resources in removed_resource_sets if they are being exported.
+    :param links: An object that contains relevant links to this compile.
+        It is a dictionary where the key is something that identifies one or more links
+        and the value is a list of urls. i.e. {"instances": ["link-1',"link-2"], "compiles": ["link-3"]}
+    :param reinstall_project_and_venv: True iff perform a clean checkout of the project and re-create the compiler venv.
     """
 
     __primary_key__ = ("id",)
@@ -3625,6 +3713,8 @@ class Compile(BaseDocument):
     failed_compile_message: Optional[str] = None
 
     soft_delete: bool = False
+    links: dict[str, list[str]] = {}
+    reinstall_project_and_venv: bool = False
 
     @classmethod
     async def get_substitute_by_id(cls, compile_id: uuid.UUID, connection: Optional[Connection] = None) -> Optional["Compile"]:
@@ -3784,6 +3874,7 @@ class Compile(BaseDocument):
                 c.exporter_plugin,
                 c.notify_failed_compile,
                 c.failed_compile_message,
+                c.links,
                 r.id as report_id,
                 r.started report_started,
                 r.completed report_completed,
@@ -3819,6 +3910,7 @@ class Compile(BaseDocument):
                     comp.exporter_plugin,
                     comp.notify_failed_compile,
                     comp.failed_compile_message,
+                    comp.links,
                     rep.id as report_id,
                     rep.started as report_started,
                     rep.completed as report_completed,
@@ -3850,21 +3942,27 @@ class Compile(BaseDocument):
             return None
         requested_compile = records[0]
 
-        # Reports should be included from the substituted compile (as well)
-        reports = [
-            m.CompileRunReport(
-                id=report["report_id"],
-                started=report["report_started"],
-                completed=report["report_completed"],
-                command=report["command"],
-                name=report["name"],
-                errstream=report["errstream"],
-                outstream=report["outstream"],
-                returncode=report["returncode"],
-            )
-            for report in result
-            if report.get("report_id")
-        ]
+        # Concatenate the links of the requested compile and all substitute compiles
+        links: dict[str, set[str]] = defaultdict(set)
+        reports = []
+        for compile in result:
+            # Reports should be included from the substituted compile (as well)
+            if compile.get("report_id"):
+                reports.append(
+                    m.CompileRunReport(
+                        id=compile["report_id"],
+                        started=compile["report_started"],
+                        completed=compile["report_completed"],
+                        command=compile["command"],
+                        name=compile["name"],
+                        errstream=compile["errstream"],
+                        outstream=compile["outstream"],
+                        returncode=compile["returncode"],
+                    )
+                )
+            for name, url in cast(dict[str, list[str]], compile.get("links", {})).items():
+                links[name].add(*url)
+
         return m.CompileDetails(
             id=requested_compile["id"],
             remote_id=requested_compile["remote_id"],
@@ -3876,21 +3974,18 @@ class Compile(BaseDocument):
             version=requested_compile["version"],
             do_export=requested_compile["do_export"],
             force_update=requested_compile["force_update"],
-            metadata=json.loads(requested_compile["metadata"]) if requested_compile["metadata"] else {},
-            environment_variables=(
-                json.loads(requested_compile["used_environment_variables"])
-                if requested_compile["used_environment_variables"] is not None
-                else {}
-            ),
-            requested_environment_variables=(json.loads(requested_compile["requested_environment_variables"])),
-            mergeable_environment_variables=(json.loads(requested_compile["mergeable_environment_variables"])),
+            metadata=requested_compile["metadata"] or {},
+            environment_variables=requested_compile["used_environment_variables"] or {},
+            requested_environment_variables=requested_compile["requested_environment_variables"],
+            mergeable_environment_variables=requested_compile["mergeable_environment_variables"],
             partial=requested_compile["partial"],
             removed_resource_sets=requested_compile["removed_resource_sets"],
             exporter_plugin=requested_compile["exporter_plugin"],
             notify_failed_compile=requested_compile["notify_failed_compile"],
             failed_compile_message=requested_compile["failed_compile_message"],
-            compile_data=json.loads(requested_compile["compile_data"]) if requested_compile["compile_data"] else None,
+            compile_data=requested_compile["compile_data"],
             reports=reports,
+            links={key: sorted(list(links)) for key, links in links.items()},
         )
 
     def to_dto(self) -> m.CompileRun:
@@ -3912,6 +4007,7 @@ class Compile(BaseDocument):
             exporter_plugin=self.exporter_plugin,
             notify_failed_compile=self.notify_failed_compile,
             failed_compile_message=self.failed_compile_message,
+            links=self.links,
         )
 
     def to_dict(self) -> JsonType:
@@ -3927,74 +4023,6 @@ class Compile(BaseDocument):
         out = super().to_dict()
         out["environment_variables"] = environment_variables
         return out
-
-
-class LogLine(DataDocument):
-    """
-    LogLine data document.
-
-    An instance of this class only has one attribute: _data.
-    This unique attribute is a dict, with the following keys:
-        - msg: the message to write to logs (value type: str)
-        - args: the args that can be passed to the logger (value type: list)
-        - level: the log level of the message (value type: str, example: "CRITICAL")
-        - kwargs: the key-word args that where used to generated the log (value type: list)
-        - timestamp: the time at which the LogLine was created (value type: datetime.datetime)
-    """
-
-    @property
-    def msg(self) -> str:
-        return self._data["msg"]
-
-    @property
-    def args(self) -> list:
-        return self._data["args"]
-
-    @property
-    def log_level(self) -> LogLevel:
-        level: str = self._data["level"]
-        return LogLevel[level]
-
-    @property
-    def timestamp(self) -> datetime.datetime:
-        return cast(datetime.datetime, self._data["timestamp"])
-
-    def write_to_logger(self, logger: logging.Logger) -> None:
-        logger.log(self.log_level.to_int, self.msg, *self.args)
-
-    def write_to_logger_for_resource(
-        self, agent: str, resource_version_string: ResourceVersionIdStr, exc_info: bool = False
-    ) -> None:
-        logging.getLogger(NAME_RESOURCE_ACTION_LOGGER).getChild(agent).log(
-            self.log_level.to_int, "resource %s: %s", resource_version_string, self._data["msg"], exc_info=exc_info
-        )
-
-    @classmethod
-    def log(
-        cls,
-        level: Union[int, const.LogLevel],
-        msg: str,
-        timestamp: Optional[datetime.datetime] = None,
-        **kwargs: object,
-    ) -> "LogLine":
-        if timestamp is None:
-            timestamp = datetime.datetime.now().astimezone()
-
-        log_line = msg % kwargs
-        return cls(level=LogLevel(level).name, msg=log_line, args=[], kwargs=kwargs, timestamp=timestamp)
-
-    def __getstate__(self) -> str:
-        if "timestamp" not in self._data:
-            self._data["timestamp"] = datetime.datetime.now().astimezone()
-        # make pickle use json to keep leaking stuff
-        # Will make the objects into json-like things
-        # This method exists only to keep IPC light compatible with the json based RPC
-        return json_encode(self._data)
-
-    def __setstate__(self, state: str) -> None:
-        # This method exists only to keep IPC light compatible with the json based RPC
-        self._data = json.loads(state)
-        self._data["timestamp"] = parse_timestamp(cast(str, self._data["timestamp"]))
 
 
 @stable_api
@@ -4042,15 +4070,12 @@ class ResourceAction(BaseDocument):
         if self.changes == {}:
             self.changes = None
 
-        # load message json correctly
         if from_postgres and self.messages:
             new_messages = []
             for message in self.messages:
-                message = json.loads(message)
                 if "timestamp" in message:
-                    ta = pydantic.TypeAdapter(datetime.datetime)
                     # use pydantic instead of datetime.strptime because strptime has trouble parsing isoformat timezone offset
-                    timestamp = ta.validate_python(message["timestamp"])
+                    timestamp = DATETIME_ADAPTER.validate_python(message["timestamp"])
                     if timestamp.tzinfo is None:
                         raise Exception("Found naive timestamp in the database, this should not be possible")
                     message["timestamp"] = timestamp
@@ -4205,7 +4230,11 @@ class ResourceAction(BaseDocument):
 
         query = f"""
             WITH non_halted_envs AS (
-                SELECT id, (COALESCE((settings->>'resource_action_logs_retention')::int, $1)) AS retention_days
+                SELECT
+                    id,
+                    (
+                        COALESCE((settings->'settings'->'resource_action_logs_retention'->>'value')::int, $1)
+                    ) AS retention_days
                 FROM {Environment.table_name()}
                 WHERE NOT halted
             )
@@ -4235,11 +4264,14 @@ class ResourceAction(BaseDocument):
         exclude_changes: Optional[list[const.Change]] = None,
     ) -> list["ResourceAction"]:
         query = """SELECT DISTINCT ra.*
-                    FROM public.resource as r
+                    FROM public.resource_set_configuration_model as rscm
+                    INNER JOIN public.resource as r
+                        ON r.resource_set=rscm.resource_set
+                        AND r.environment=rscm.environment
                     INNER JOIN public.resourceaction_resource as jt
                         ON r.environment = jt.environment
                         AND r.resource_id = jt.resource_id
-                        AND r.model = jt.resource_version
+                        AND rscm.model = jt.resource_version
                     INNER JOIN public.resourceaction as ra
                         ON ra.action_id = jt.resource_action_id
                         WHERE r.environment=$1 AND ra.environment=$1"""
@@ -4356,8 +4388,8 @@ class ResourceAction(BaseDocument):
             # Step 1: Get the resource
             # also check we are currently deploying
 
-            resource: Optional[Resource] = await Resource.get_one(
-                environment=env.id, resource_id=resource_id_str, model=resource_id.version, connection=connection
+            resource: Optional[Resource] = await Resource.get_resource_for_version(
+                environment=env.id, resource_id=resource_id_str, version=resource_id.version, connection=connection
             )
 
             if resource is None:
@@ -4368,10 +4400,10 @@ class ResourceAction(BaseDocument):
             )
             assert resource_state is not None  # resource state must exist if resource exists
 
-            if resource.status != const.ResourceState.deploying:
+            if not resource_state.is_deploying:
                 raise BadRequest(
                     "Fetching resource events only makes sense when the resource is currently deploying. Current deploy state"
-                    f" for resource {resource_version_id_str} is {resource.status}."
+                    f" for resource {resource_version_id_str} is {resource_state.last_non_deploying_status}."
                 )
 
             # Step 2:
@@ -4436,6 +4468,26 @@ class ResourcePersistentState(BaseDocument):
     """
     To avoid write contention, the `Compliance` is split up in different fields that are written from different code
     paths. See get_compliance_status() for the associated logic.
+
+    :param environment: The environment this resource belongs to
+    :param resource_id: The id of the resource
+    :param resource_type: The type of the resource
+    :param agent: The name of the agent responsible for running this resource
+    :param resource_id_value: The attribute value from the resource id
+    :param created: When this resource was first created
+    :param last_handler_run_at: The timestamp of the last handler run for this resource
+    :param current_intent_attribute_hash: The attribute hash of the latest released version
+    :param last_deployed_attribute_hash: The attribute hash of the last completed handler run
+    :param last_deployed_version: The model version of the last completed handler run
+    :param last_success: The start time of the last handler run that completed without failure
+    :param last_produced_events: The end time of the last handler run where an effective change was produced
+    :param is_undefined: Whether the desired state for this resource is undefined
+    :param orphaned_after: The last version where this resource was seen before being orphaned
+    :param is_deploying: Whether this resource is currently being run by the handler
+    :param last_handler_run: The result of the last handler run for this resource
+    :param last_handler_run_compliant: Whether the last handler run reported the resource as compliant
+    :param blocked: The blocked state of this resource
+    :param last_non_deploying_status: The last status of the resource that is not a deploying status
     """
 
     @classmethod
@@ -4452,17 +4504,19 @@ class ResourcePersistentState(BaseDocument):
     agent: str
     resource_id_value: str
 
+    # When this resource was first created
+    created: datetime.datetime
     # Field based on content from the resource actions
-    last_deploy: Optional[datetime.datetime] = None
+    last_handler_run_at: Optional[datetime.datetime] = None
     # When a resource is updated in a new model version, it might take some time until this update reaches the scheduler.
     # This is the attribute hash that the scheduler considers the last released attribute hash for the given resource.
     current_intent_attribute_hash: Optional[str] = None
     # Last deployment completed of any kind, including marking-deployed-for-know-good-state for increments
     # i.e. the end time of the last deploy
     last_deployed_attribute_hash: Optional[str] = None
-    # Hash used in last_deploy
+    # Hash used in last_handler_run_at
     last_deployed_version: Optional[int] = None
-    # Model version of last_deploy
+    # Model version of last_handler_run_at
     last_success: Optional[datetime.datetime] = None
     # last actual deployment completed without failure. i.e start time of the last deploy where status == ResourceState.deployed
     last_produced_events: Optional[datetime.datetime] = None
@@ -4472,9 +4526,13 @@ class ResourcePersistentState(BaseDocument):
     # Written at version release time
     is_undefined: bool
     # Written when a new version is processed by the scheduler
-    is_orphan: bool
+    orphaned_after: int | None = None
+    # Set to true when a version starts its deployment, set to false when it finishes
+    is_deploying: bool
     # Written at deploy time (except for NEW -> no race condition possible with deploy path)
-    last_deploy_result: state.DeployResult
+    last_handler_run: state.HandlerResult
+    # Was the last run compliant, used for recovering scheduler state
+    last_handler_run_compliant: Optional[bool] = None
     # Written both when processing a new version and at deploy time. As such, this should be updated
     # under the scheduler lock to prevent race conditions with the deploy time updates.
     blocked: state.Blocked
@@ -4482,22 +4540,28 @@ class ResourcePersistentState(BaseDocument):
     # Written at deploy time (Exception for initial record creation  -> no race condition possible with deploy path)
     last_non_deploying_status: const.NonDeployingResourceState = const.NonDeployingResourceState.available
 
+    # A foreign key to the resource_diff table.
+    # It is populated on `send_deploy_done` when the handler sets the resource state to `non_compliant`.
+    # It is cleaned up also on `send_deploy_done` when the handler reports any other resource state.
+    # This field is only meaningful when the Compliance of this resource is `NON_COMPLIANT` according to get_compliance_status()
+    non_compliant_diff: Optional[uuid.UUID] = None
+
     @classmethod
     async def mark_as_orphan(
-        cls,
-        environment: UUID,
-        resource_ids: Set[ResourceIdStr],
-        connection: Optional[Connection] = None,
+        cls, environment: UUID, orphaned_resources: typing.Mapping[ResourceIdStr, int], connection: Optional[Connection] = None
     ) -> None:
         """
-        Set the is_orphan column to True on all given resources.
+        Set the orphaned_after column to the last seen version of the given resources
         """
         query = f"""
-            UPDATE {cls.table_name()}
-            SET is_orphan=TRUE
-            WHERE environment=$1 AND resource_id=ANY($2)
+        UPDATE {cls.table_name()}
+        SET orphaned_after=v.value::int
+        FROM UNNEST($2::text[], $3::int[]) AS v(rid, value)
+        WHERE environment=$1 AND resource_id=v.rid
         """
-        await cls._execute_query(query, environment, resource_ids, connection=connection)
+        await cls._execute_query(
+            query, environment, list(orphaned_resources.keys()), list(orphaned_resources.values()), connection=connection
+        )
 
     @classmethod
     async def update_resource_intent(
@@ -4520,7 +4584,6 @@ class ResourcePersistentState(BaseDocument):
                 resource_id,
                 resource_details.attribute_hash,
                 resource_state.compliance is state.Compliance.UNDEFINED,
-                False,
                 *([resource_state.blocked.db_value().name] if update_blocked_state else []),
             )
             for resource_id, (resource_state, resource_details) in intent.items()
@@ -4532,8 +4595,8 @@ class ResourcePersistentState(BaseDocument):
                     SET
                         current_intent_attribute_hash=$3,
                         is_undefined=$4,
-                        is_orphan=$5
-                        {", blocked=$6" if update_blocked_state else ""}
+                        orphaned_after=NULL
+                        {", blocked=$5" if update_blocked_state else ""}
                     WHERE environment=$1 AND resource_id=$2
                 """,
                 values,
@@ -4561,10 +4624,16 @@ class ResourcePersistentState(BaseDocument):
     ) -> None:
         """
         Make sure that the resource_persistent_state table has a record for each resource present in the
-        given model version. This method assumes that the given model_version is the latest released version.
+        given model version. This method assumes that the given model_version is the latest released version and that the table
+        has already been populated for the previously released version.
         """
         await cls._execute_query(
             f"""
+            WITH previous_released_version AS (
+                SELECT max(c.version) AS version
+                FROM {ConfigurationModel.table_name()} AS c
+                WHERE c.environment = $1 AND c.released AND c.version < $2
+            )
             INSERT INTO {cls.table_name()} (
                 environment,
                 resource_id,
@@ -4573,9 +4642,11 @@ class ResourcePersistentState(BaseDocument):
                 resource_id_value,
                 current_intent_attribute_hash,
                 is_undefined,
-                is_orphan,
-                last_deploy_result,
-                blocked
+                orphaned_after,
+                is_deploying,
+                last_handler_run,
+                blocked,
+                created
             )
             SELECT
                 r.environment,
@@ -4584,44 +4655,797 @@ class ResourcePersistentState(BaseDocument):
                 r.agent,
                 r.resource_id_value,
                 r.attribute_hash,
-                r.status = 'undefined'::public.resourcestate,
+                r.is_undefined,
+                NULL,
                 FALSE,
                 'NEW',
                 CASE
                     WHEN
-                        r.status = 'undefined'::public.resourcestate
-                        OR r.status = 'skipped_for_undefined'::public.resourcestate
+                        r.is_undefined
                     THEN 'BLOCKED'
                     ELSE 'NOT_BLOCKED'
-                END
-            FROM {Resource.table_name()} AS r
-            WHERE r.environment=$1 AND r.model=$2 AND NOT EXISTS(
-                SELECT *
-                FROM {cls.table_name()} AS rps
-                WHERE rps.environment=r.environment AND rps.resource_id=r.resource_id
-            )
+                END,
+                now()
+            FROM resource_set_configuration_model AS rscm
+            INNER JOIN {Resource.table_name()} AS r
+                ON rscm.environment=r.environment
+                AND rscm.resource_set=r.resource_set
+            WHERE rscm.environment=$1 AND rscm.model=$2
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM resource_set_configuration_model AS prev_rscm
+                    INNER JOIN previous_released_version AS prev
+                        ON prev_rscm.model = prev.version
+                    WHERE prev_rscm.environment = rscm.environment
+                        AND prev_rscm.resource_set = rscm.resource_set
+                )
+            ON CONFLICT DO NOTHING
             """,
             environment,
             model_version,
             connection=connection,
         )
 
+    @classmethod
+    async def persist_non_compliant_diff(
+        cls,
+        environment: uuid.UUID,
+        resource_id: ResourceIdStr,
+        created_at: datetime.datetime,
+        diff: abc.Mapping[str, object],
+        *,
+        connection: Optional[asyncpg.connection.Connection] = None,
+    ) -> uuid.UUID:
+        """
+        Persist the non-compliant diff into the resource_diff table.
+
+        :returns: the id of the created diff
+        """
+        query = """
+            INSERT INTO resource_diff (id, environment, resource_id, created, diff)
+            VALUES (gen_random_uuid(), $1, $2, $3, $4)
+            RETURNING id
+        """
+        record = await cls._fetchrow(query, environment, resource_id, created_at, json.dumps(diff), connection=connection)
+        assert record  # make mypy happy
+        return uuid.UUID(str(record["id"]))
+
+    @classmethod
+    async def purge_old_diffs(cls) -> None:
+        """
+        Purge every diff that is older than RESOURCE_ACTION_LOGS_RETENTION
+        and not currently referenced by the rps table
+        """
+        default_retention_time = Environment._settings[RESOURCE_ACTION_LOGS_RETENTION].default
+
+        query = f"""
+            WITH non_halted_envs AS (
+                SELECT
+                    id,
+                    (
+                        COALESCE((settings->'settings'->'resource_action_logs_retention'->>'value')::int, $1)
+                    ) AS retention_days
+                FROM {Environment.table_name()}
+                WHERE NOT halted
+            )
+            DELETE FROM public.resource_diff AS rd
+            USING non_halted_envs
+            WHERE rd.environment=non_halted_envs.id
+                AND rd.created < now() AT TIME ZONE 'UTC' - make_interval(days => non_halted_envs.retention_days)
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM {cls.table_name()} AS rps
+                  WHERE rps.environment=rd.environment
+                    AND rps.resource_id=rd.resource_id
+                    AND rps.non_compliant_diff=rd.id
+              );
+        """
+        await cls._execute_query(query, default_retention_time)
+
+    @classmethod
+    async def update_persistent_state(
+        cls,
+        environment: uuid.UUID,
+        resource_id: ResourceIdStr,
+        is_deploying: bool | None = None,
+        last_handler_run_at: datetime.datetime | None = None,
+        last_deployed_version: int | None = None,
+        last_non_deploying_status: Optional[const.NonDeployingResourceState] = None,
+        last_success: Optional[datetime.datetime] = None,
+        last_produced_events: Optional[datetime.datetime] = None,
+        last_deployed_attribute_hash: Optional[str] = None,
+        last_handler_run_compliant: Optional[bool] = None,
+        non_compliant_diff: Optional[uuid.UUID] = None,
+        cleanup_non_compliant_diff: Optional[bool] = False,
+        connection: Optional[asyncpg.connection.Connection] = None,
+        # TODO[#8541]: accept state.ResourceState and write blocked status as well
+        last_handler_run: Optional[state.HandlerResult] = None,
+    ) -> None:
+        """Update the data in the resource_persistent_state table"""
+        args = ArgumentCollector(2)
+
+        invalues = {
+            "is_deploying": is_deploying,
+            "last_handler_run_at": last_handler_run_at,
+            "last_non_deploying_status": last_non_deploying_status,
+            "last_success": last_success,
+            "last_produced_events": last_produced_events,
+            "last_deployed_attribute_hash": last_deployed_attribute_hash,
+            "last_deployed_version": last_deployed_version,
+            "last_handler_run_compliant": last_handler_run_compliant,
+            "non_compliant_diff": non_compliant_diff,
+        }
+        query_parts = [f"{k}={args(v)}" for k, v in invalues.items() if v is not None]
+        if last_handler_run:
+            query_parts.append(f"last_handler_run={args(last_handler_run.name)}")
+        if not query_parts:
+            return
+        if cleanup_non_compliant_diff:
+            if non_compliant_diff is not None:
+                raise Exception("Cannot provide both non_compliant_diff and cleanup_non_compliant_diff")
+            query_parts.append("non_compliant_diff=NULL")
+        query = f"UPDATE public.resource_persistent_state SET {','.join(query_parts)} WHERE environment=$1 and resource_id=$2"
+
+        result = await cls._execute_query(query, environment, resource_id, *args.args, connection=connection)
+        if result == "UPDATE 0":
+            raise NotFound(
+                "Unable to find an entry in the resource_persistent_state table "
+                f"for resource with id {resource_id} in environment {environment}"
+            )
+
     def get_compliance_status(self) -> Optional[state.Compliance]:
         """
         Return the Compliance associated with this resource_persistent_state. Returns None for orphaned resources.
         """
-        if self.is_orphan:
-            return None
-        elif self.is_undefined:
-            return state.Compliance.UNDEFINED
-        elif (
-            self.last_deployed_attribute_hash is None or self.current_intent_attribute_hash != self.last_deployed_attribute_hash
-        ):
-            return state.Compliance.HAS_UPDATE
-        elif self.last_deploy_result is state.DeployResult.DEPLOYED:
-            return state.Compliance.COMPLIANT
-        else:
-            return state.Compliance.NON_COMPLIANT
+        return state.get_compliance_status(
+            self.orphaned_after,
+            self.is_undefined,
+            self.last_deployed_attribute_hash,
+            self.current_intent_attribute_hash,
+            self.last_handler_run_compliant,
+        )
+
+    @classmethod
+    async def get_compliance_report(
+        cls, env: uuid.UUID, resource_ids: Sequence[ResourceIdStr]
+    ) -> dict[ResourceIdStr, m.ResourceComplianceDiff]:
+        async with cls.get_connection() as connection:
+            query = f"""
+            SELECT r.resource_id,
+                COALESCE((r.attributes->>'report_only')::boolean, false) AS report_only,
+                rd.diff,
+                rps.last_handler_run_at AS last_handler_run_at,
+                rps.is_undefined,
+                rps.last_deployed_attribute_hash,
+                rps.current_intent_attribute_hash,
+                rps.last_handler_run,
+                rps.blocked,
+                rps.last_handler_run_compliant
+            FROM {Scheduler.table_name()} AS s
+            INNER JOIN public.resource_set_configuration_model AS rscm
+                ON s.environment=rscm.environment
+                AND s.last_processed_model_version=rscm.model
+            INNER JOIN {Resource.table_name()} AS r
+                ON rscm.environment=r.environment
+                AND rscm.resource_set=r.resource_set
+            INNER JOIN UNNEST($2::text[]) AS requested_rids(resource_id)
+                ON requested_rids.resource_id=r.resource_id
+            INNER JOIN {cls.table_name()} AS rps
+                ON r.environment=rps.environment
+                AND r.resource_id=rps.resource_id
+            LEFT JOIN public.resource_diff AS rd
+                ON rps.non_compliant_diff=rd.id
+            WHERE
+                rps.environment=$1
+                AND rps.orphaned_after IS NULL
+            """
+            result = await cls.select_query(query, [env, resource_ids], no_obj=True, connection=connection)
+            if len(result) != len(resource_ids):
+                missing_rids = set(resource_ids) - {ResourceIdStr(str(r["resource_id"])) for r in result}
+                raise NotFound(f"Unable to find the following resource ids in the active version: {missing_rids}")
+            diff: dict[ResourceIdStr, m.ResourceComplianceDiff] = {}
+            for record in result:
+                compliance_status = state.get_compliance_status(
+                    orphaned_after=None,  # We filter out orphan resources in the query
+                    is_undefined=cast(bool, record["is_undefined"]),
+                    last_deployed_attribute_hash=cast(str | None, record["last_deployed_attribute_hash"]),
+                    current_intent_attribute_hash=cast(str | None, record["current_intent_attribute_hash"]),
+                    last_handler_run_compliant=cast(bool, record["last_handler_run_compliant"]),
+                )
+                diff[ResourceIdStr(str(record["resource_id"]))] = m.ResourceComplianceDiff(
+                    report_only=cast(bool, record["report_only"]),
+                    attribute_diff=(
+                        cast(dict[str, AttributeStateChange] | None, record["diff"])
+                        if compliance_status is state.Compliance.NON_COMPLIANT
+                        else None
+                    ),
+                    compliance=compliance_status,
+                    last_handler_run=state.HandlerResult(str(record["last_handler_run"]).lower()),
+                    last_handler_run_at=cast(datetime.datetime | None, record["last_handler_run_at"]),
+                )
+            return diff
+
+
+class InvalidResourceSetMigration(Exception):
+    """
+    Raise this exception when a resource is migrated to another resource set in a partial compile
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class ResourceSet(BaseDocument):
+    """
+    A set of resources
+
+    :param environment: The environment this resource set belongs to
+    :param id: The id of this resource set. Unique per environment.
+    :param name: The name of this resource set, None if it is the default set
+    """
+
+    environment: uuid.UUID
+    id: uuid.UUID
+    name: Optional[str]
+
+    @classmethod
+    def table_name(cls) -> str:
+        return "resource_set"
+
+    @classmethod
+    def get_printable_name_for_resource_set(cls, native: str | None) -> str:
+        if native is None:
+            return "<SHARED>"
+        return native
+
+    @classmethod
+    async def get_resource_sets_in_version(
+        cls, environment: uuid.UUID, version: int, connection: Optional[asyncpg.connection.Connection] = None
+    ) -> list["ResourceSet"]:
+        """
+        Returns the resource sets in the given version. Only meant for testing.
+        """
+        query = f"""
+            SELECT rs.*
+            FROM public.resource_set_configuration_model rscm
+            INNER JOIN {cls.table_name()} rs
+                ON rs.id=rscm.resource_set
+            WHERE rscm.environment=$1 AND rscm.model=$2
+                """
+        query_result = await cls._fetch_query(
+            query,
+            environment,
+            version,
+            connection=connection,
+        )
+        result = [cls(from_postgres=True, **record) for record in query_result]
+        # Could not express this constraint in the database
+        assert len({rs.name for rs in result}) == len(
+            result
+        ), "Inconsistency in the database, a resource set cannot be present more than once in the same model version"
+        return result
+
+    @classmethod
+    async def validate_resource_sets_in_version(
+        cls,
+        environment: uuid.UUID,
+        version: int,
+        updated_resource_sets: set[str | None],
+        *,
+        connection: asyncpg.connection.Connection,
+    ) -> None:
+        """
+        Checks for duplicate resources and resource_sets in the target version.
+        This should only happen when we try to migrate a resource to another resource set (base -> target)
+        while the base resource set is not present in the partial compile.
+        """
+        query = """
+            SELECT
+              r.resource_id, array_agg(rs.name) AS name
+            FROM resource_set_configuration_model AS rscm
+            INNER JOIN resource_set AS rs
+                ON rscm.environment=rs.environment
+                AND rscm.resource_set=rs.id
+            INNER JOIN resource AS r
+                ON rs.environment=r.environment
+                AND rs.id=r.resource_set
+            WHERE rscm.environment=$1
+                AND rscm.model=$2
+            GROUP BY r.resource_id
+            HAVING COUNT(*) > 1
+        """
+        records = await cls._fetch_query(query, environment, version, connection=connection)
+        if records:
+            rid_to_resource_sets: dict[str, dict[str, str]] = {}
+            for record in records:
+                resource_id = str(record["resource_id"])
+                resource_set_names = list(record["name"])
+                if len(resource_set_names) > 2:
+                    # Should never be possible for a resource id to be present in more than 2 resource sets at this stage
+                    # suggests a bug in one of the sql queries
+                    raise Exception(
+                        f"Resource {resource_id} appears in {len(resource_set_names)} resource sets "
+                        f"on version {version}: {resource_set_names}."
+                        "This should not be possible. Please create a support ticket. "
+                        f"Updated resource sets: {updated_resource_sets}"
+                    )
+                rid_to_resource_sets[resource_id] = {}
+                for name in resource_set_names:
+                    key = "new" if name in updated_resource_sets else "old"
+                    if key in rid_to_resource_sets[resource_id]:
+                        # Should never be possible for a resource id to be present in either:
+                        # - 2 updated resource sets
+                        # - 2 unchanged resource sets
+                        # It means we have a bug somewhere
+                        resource_set_type = "updated" if key == "new" else "unchanged"
+                        raise Exception(
+                            f"Resource {resource_id} appears in multiple {resource_set_type} resource sets: "
+                            f"[{name}, {rid_to_resource_sets[resource_id]}] on version {version} of the model. "
+                            "This should not be possible. Please create a support ticket. "
+                            f"Updated resource sets: {updated_resource_sets}"
+                        )
+                    rid_to_resource_sets[resource_id][key] = name
+
+            # This is the only case that should be reachable by the user.
+            # The other 2 are just fail safes
+            msg = (
+                "The following resource(s) are included in the partial compile, but they were already present in"
+                " a resource set that is not part of the partial compile:\n"
+            )
+            msg += "\n".join(
+                f"    {rid} exists in resource set {cls.get_printable_name_for_resource_set(resource_sets["old"])} "
+                "and the partial compile adds it to resource set "
+                f"{cls.get_printable_name_for_resource_set(resource_sets["new"])}"
+                for rid, resource_sets in rid_to_resource_sets.items()
+            )
+            msg += "\nA resource cannot belong to more than one resource set at the same time."
+            raise InvalidResourceSetMigration(msg)
+
+    @classmethod
+    async def insert_sets_and_resources(
+        cls,
+        environment: uuid.UUID,
+        target_version: int,
+        updated_resources: abc.Collection[m.Resource],
+        base_version: Optional[int] = None,
+        deleted_resource_sets: Optional[abc.Set[str]] = None,
+        *,
+        connection: asyncpg.connection.Connection,
+    ) -> abc.Set[uuid.UUID]:
+        """
+        Inserts resources and resource sets and links resource sets to the target version.
+
+        In case of a full compile, expects to receive every resource set.
+
+        In case of a partial compile, expects to receive all sets with changes, and all resources for those sets (including
+        the shared set, which is treated like any other). We insert the updated resource sets and we link to the target version:
+            - The resource sets that we just updated
+            - Every resource set in the base version except:
+                - Resource sets we want to delete
+                - Resource sets with the same name as one of the updated resource sets (they are now outdated)
+
+        :param environment: The environment of these resources.
+        :param target_version: The version which we want to link the resource sets to
+        :param updated_resources: A list of resources to insert.
+            On a full compile, this list should contain all resources present in the version.
+            On a partial compile, this list should contain all resources belonging to a resource set that was changed.
+        :param base_version: This is the version which the partial compile is based on. None if we are doing a full compile.
+        :param deleted_resource_sets: These are the resource set names from the base version which were removed
+            in this partial compile. Not applicable for a full compile.
+        :param connection: The connection to use. Must be in a transaction context.
+        :return: The ids the updated resource sets were inserted under. Unchanged resource set ids are not included.
+        """
+
+        is_partial_update = base_version is not None
+
+        updated_resource_sets: set[str | None] = set()
+        resource_data: dict[str, list[object]] = defaultdict(list)
+        for r in updated_resources:
+            updated_resource_sets.add(r.resource_set)
+            resource_data["resource_id"].append(str(r.resource_id))
+            resource_data["resource_type"].append(r.resource_type)
+            resource_data["resource_id_value"].append(r.resource_id_value)
+            resource_data["agent"].append(r.agent)
+            resource_data["attributes"].append(r.attributes)
+            resource_data["attribute_hash"].append(util.make_attribute_hash(r.resource_id, r.attributes))
+            resource_data["is_undefined"].append(r.is_undefined)
+            resource_data["resource_set"].append(r.resource_set)
+        resource_data_db: dict[str, object] = {k: cls._get_value(v) for k, v in resource_data.items()}
+
+        # common arguments to all queries
+        # $1: environment
+        # $2: target_version
+        common_values: tuple[object, object] = (cls._get_value(environment), cls._get_value(target_version))
+
+        if is_partial_update:
+            # copy all old sets except for the ones that are being exported or deleted in this partial update
+            deleted_resource_sets = deleted_resource_sets if deleted_resource_sets is not None else set()
+
+            has_shared_resource_set = None in updated_resource_sets
+            # link every resource_set that was present in the base version to the target version
+            with pyformance.timer("sql.insert_sets_and_resources.copy_sets").time():
+                await cls._execute_query(
+                    f"""\
+                    INSERT INTO public.resource_set_configuration_model(
+                        environment,
+                        model,
+                        resource_set
+                    )
+                    SELECT
+                        $1,
+                        $2,
+                        rscm.resource_set
+                    FROM public.resource_set_configuration_model AS rscm
+                    INNER JOIN resource_set AS rs
+                        ON rscm.environment=rs.environment
+                        AND rscm.resource_set=rs.id
+                    WHERE rscm.environment=$1
+                        AND rscm.model=$3
+                        -- only insert resource sets that are not on updated_resource_sets --
+                        AND (
+                            SELECT rs.name = ANY($4::text[]) {'OR rs.name IS NULL' if has_shared_resource_set else ''}
+                            FROM resource_set AS rs
+                            WHERE
+                                rs.environment = rscm.environment
+                                AND rs.id = rscm.resource_set
+                        ) IS NOT true
+                    """,
+                    *common_values,
+                    cls._get_value(base_version),
+                    cls._get_value((updated_resource_sets | deleted_resource_sets) - {None}),
+                    connection=connection,
+                )
+
+        # insert the updated resource sets and resources into the database and link everything together
+        # (resource -> set and set -> model)
+        with pyformance.timer("sql.insert_sets_and_resources.insert").time():
+            inserted_resource_sets = await cls._fetch_query(
+                """\
+                -- insert resource sets and keep track of name-id mapping
+                WITH inserted_resource_sets AS (
+                    INSERT INTO public.resource_set (environment, id, name)
+                    SELECT
+                        $1,
+                        gen_random_uuid() AS id,
+                        UNNEST($3::text[])
+                    RETURNING name, id
+                -- link resource sets to model version
+                ), linked_resource_sets AS (
+                    INSERT INTO public.resource_set_configuration_model(
+                       environment,
+                       model,
+                       resource_set
+                    )
+                    SELECT
+                        $1,
+                        $2,
+                        irs.id
+                    FROM inserted_resource_sets AS irs
+                ), resource_data AS (
+                    SELECT
+                        UNNEST($4::text[]) AS resource_id,
+                        UNNEST($5::text[]) AS resource_type,
+                        UNNEST($6::text[]) AS resource_id_value,
+                        UNNEST($7::text[]) AS agent,
+                        UNNEST($8::jsonb[]) AS attributes,
+                        UNNEST($9::text[]) AS attribute_hash,
+                        UNNEST($10::boolean[]) AS is_undefined,
+                        UNNEST($11::text[]) AS resource_set
+                ), inserted_resources AS (
+                    -- insert resources
+                    INSERT INTO public.resource(
+                        environment,
+                        resource_id,
+                        resource_type,
+                        resource_id_value,
+                        agent,
+                        attributes,
+                        attribute_hash,
+                        is_undefined,
+                        resource_set
+                    )
+                    SELECT
+                        $1,
+                        r.resource_id,
+                        r.resource_type,
+                        r.resource_id_value,
+                        r.agent,
+                        r.attributes,
+                        r.attribute_hash,
+                        r.is_undefined,
+                        rs.id
+                    FROM resource_data AS r
+                    -- this join has been tested to be up to four times faster than joining with
+                    -- resource_configuration_model, even if the latter would have the name column directly
+                    -- (for 5k models, 5k sets, updating 1-1000 sets, with 100-10k resources per set).
+                    -- Order of magnitude for reference: 0.5s when updating 10 sets with 1k resources per set.
+                    INNER JOIN inserted_resource_sets AS rs
+                        ON r.resource_set IS NOT DISTINCT FROM rs.name
+                )
+                -- The ids the sets were inserted under. gen_random_uuid() produces them inside this statement, so
+                -- returning them here is what spares the caller a second query to find them.
+                SELECT irs.id FROM inserted_resource_sets AS irs
+                """,
+                *common_values,
+                cls._get_value(updated_resource_sets),
+                # insert as separate arrays rather than jsonb because jsob has a size limit
+                resource_data_db.get("resource_id", []),
+                resource_data_db.get("resource_type", []),
+                resource_data_db.get("resource_id_value", []),
+                resource_data_db.get("agent", []),
+                resource_data_db.get("attributes", []),
+                resource_data_db.get("attribute_hash", []),
+                resource_data_db.get("is_undefined", []),
+                resource_data_db.get("resource_set", []),
+                connection=connection,
+            )
+
+        if is_partial_update:
+            with pyformance.timer("sql.insert_sets_and_resources.validate").time():
+                await cls.validate_resource_sets_in_version(
+                    environment=environment,
+                    version=target_version,
+                    updated_resource_sets=updated_resource_sets,
+                    connection=connection,
+                )
+
+        return {cast(uuid.UUID, record["id"]) for record in inserted_resource_sets}
+
+    @classmethod
+    async def get_requires_that_can_form_cycle(
+        cls,
+        environment: uuid.UUID,
+        base_version: int,
+        version: int,
+        resource_set_ids: abc.Set[uuid.UUID],
+        *,
+        connection: asyncpg.connection.Connection,
+    ) -> dict[ResourceIdStr, set[ResourceIdStr]]:
+        """
+        Return the requires relationships of the given version that can be part of a requires cycle.
+
+        This method assumes that the requires relationships of the base version don't contain a cycle. This holds because a
+        full compile is required after an upgrade of the server and the server checks the entire model of a full compile
+        for cycles. As such, every cycle in the given version contains a requires relationship u -> v that doesn't exist in
+        the base version, and all resources of that cycle are reachable from v and can reach u. Only the requires
+        relationships between such resources are returned. When the result is empty, the given version doesn't contain a
+        cycle. When the result is not empty, it may or may not contain a cycle.
+
+        :param environment: The environment of the versions.
+        :param base_version: The version of the configuration model that the given version is based on.
+        :param version: The version of the configuration model that is checked for cycles.
+        :param resource_set_ids: The ids of the resource sets of the given version that are not part of the base version.
+                                 Only the requires relationships of these resource sets can be new with respect to the
+                                 base version.
+        :param connection: The connection to use.
+        :return: Maps the id of a resource to the ids of the resources it requires.
+        """
+        # The recursive queries only track resource ids and not transfers.
+        # This is done to improve the performance of the query, because a resource
+        # can have many incoming and outgoing requires relationships.
+        query = """
+            WITH RECURSIVE new_requires AS (
+                SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
+                FROM public.resource AS r
+                CROSS JOIN LATERAL jsonb_array_elements_text(
+                    COALESCE(r.attributes->'requires', '[]'::jsonb)
+                ) AS req(resource_id_dependency)
+                WHERE r.environment=$1
+                    AND r.resource_set=ANY($3::uuid[])
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM public.resource AS base_r
+                        INNER JOIN public.resource_set_configuration_model AS base_rscm
+                            ON base_rscm.environment=base_r.environment
+                            AND base_rscm.resource_set=base_r.resource_set
+                            AND base_rscm.model=$4
+                        WHERE base_r.environment=$1
+                            AND base_r.resource_id=r.resource_id
+                            AND base_r.attributes->'requires' @> jsonb_build_array(req.resource_id_dependency)
+                    )
+            ), reachable_from_dependencies(resource_id) AS (
+                SELECT n.resource_id_dependency FROM new_requires AS n
+                UNION
+                SELECT req.resource_id_dependency
+                FROM reachable_from_dependencies AS reachable
+                INNER JOIN public.resource AS r
+                    ON r.environment=$1
+                    AND r.resource_id=reachable.resource_id
+                INNER JOIN public.resource_set_configuration_model AS rscm
+                    ON rscm.environment=r.environment
+                    AND rscm.resource_set=r.resource_set
+                    AND rscm.model=$2
+                CROSS JOIN LATERAL jsonb_array_elements_text(
+                    COALESCE(r.attributes->'requires', '[]'::jsonb)
+                ) AS req(resource_id_dependency)
+            ), reaching_dependents(resource_id) AS (
+                SELECT n.resource_id_dependent FROM new_requires AS n
+                UNION
+                SELECT r.resource_id
+                FROM reaching_dependents AS reaching
+                -- This containment query is served by the resource_attributes_index GIN index
+                INNER JOIN public.resource AS r
+                    ON r.environment=$1
+                    AND r.attributes @> jsonb_build_object('requires', jsonb_build_array(reaching.resource_id))
+                INNER JOIN public.resource_set_configuration_model AS rscm
+                    ON rscm.environment=r.environment
+                    AND rscm.resource_set=r.resource_set
+                    AND rscm.model=$2
+            ), resources_that_can_be_in_cycle AS (
+                SELECT resource_id FROM reachable_from_dependencies
+                INTERSECT
+                SELECT resource_id FROM reaching_dependents
+            ), reqs_from_resources_that_can_be_in_cycle AS (
+                SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
+                FROM public.resource AS r
+                INNER JOIN public.resource_set_configuration_model AS rscm
+                    ON rscm.environment=r.environment
+                    AND rscm.resource_set=r.resource_set
+                    AND rscm.model=$2
+                INNER JOIN resources_that_can_be_in_cycle AS dependent
+                    ON dependent.resource_id=r.resource_id
+                CROSS JOIN LATERAL jsonb_array_elements_text(
+                    COALESCE(r.attributes->'requires', '[]'::jsonb)
+                ) AS req(resource_id_dependency)
+                WHERE r.environment=$1
+            )
+            SELECT req.resource_id_dependent, req.resource_id_dependency
+            FROM reqs_from_resources_that_can_be_in_cycle AS req
+            INNER JOIN resources_that_can_be_in_cycle AS dependency
+                ON dependency.resource_id=req.resource_id_dependency
+        """
+        with pyformance.timer("sql.get_requires_that_can_form_cycle").time():
+            records = await cls._fetch_query(
+                query,
+                cls._get_value(environment),
+                cls._get_value(version),
+                cls._get_value(list(resource_set_ids)),
+                cls._get_value(base_version),
+                connection=connection,
+            )
+        result: dict[ResourceIdStr, set[ResourceIdStr]] = defaultdict(set)
+        for record in records:
+            result[cast(ResourceIdStr, record["resource_id_dependent"])].add(
+                cast(ResourceIdStr, record["resource_id_dependency"])
+            )
+        return result
+
+    @classmethod
+    async def get_requires_on_removed_resources(
+        cls,
+        environment: uuid.UUID,
+        base_version: int,
+        version: int,
+        resource_set_ids: abc.Set[uuid.UUID],
+        *,
+        connection: asyncpg.connection.Connection,
+    ) -> dict[ResourceIdStr, set[ResourceIdStr]]:
+        """
+        Return the requires relationships that refer to a resource that was removed by the partial export.
+
+        Only the resources in the resource sets that were copied from the base version can have such a requires
+        relationship. The requires relationships of the resources in the partial compile are closed. This has
+        been checked on the API boundary.
+
+        :param environment: The environment of the versions.
+        :param base_version: The version of the configuration model that the given version is based on.
+        :param version: The version of the configuration model created by the partial export.
+        :param resource_set_ids: The ids of the resource sets of the given version that were written by the partial export.
+        :param connection: The connection to use.
+        :return: Maps the id of a resource to the ids of the removed resources it requires.
+        """
+        # The CTE is materialized and uses a set difference, so that it is evaluated only once.
+        removed_resources_query = """
+            WITH replaced_resource_sets AS MATERIALIZED (
+                -- The resource sets that were updated or deleted by the partial export
+                SELECT base_rscm.resource_set
+                FROM public.resource_set_configuration_model AS base_rscm
+                WHERE base_rscm.environment=$1
+                    AND base_rscm.model=$3
+                EXCEPT
+                SELECT rscm.resource_set
+                FROM public.resource_set_configuration_model AS rscm
+                WHERE rscm.environment=$1
+                    AND rscm.model=$2
+            )
+            -- The resources of the replaced resource sets that are not present in the updated resource sets
+            SELECT base_r.resource_id
+            FROM replaced_resource_sets AS replaced
+            INNER JOIN public.resource AS base_r
+                ON base_r.environment=$1
+                AND base_r.resource_set=replaced.resource_set
+            EXCEPT
+            SELECT r.resource_id
+            FROM public.resource AS r
+            WHERE r.environment=$1
+                AND r.resource_set=ANY($4::uuid[])
+        """
+        # The removed resources are passed as an array parameter, so that the membership test is a hashed filter on each
+        # requires relationship. A join is not used, because the planner can't estimate the size of the new version.
+        requires_to_deleted_resources_query = """
+            SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
+            FROM public.resource_set_configuration_model AS rscm
+            INNER JOIN public.resource AS r
+                ON r.environment=rscm.environment
+                AND r.resource_set=rscm.resource_set
+            CROSS JOIN LATERAL jsonb_array_elements_text(
+                COALESCE(r.attributes->'requires', '[]'::jsonb)
+            ) AS req(resource_id_dependency)
+            WHERE rscm.environment=$1
+                AND rscm.model=$2
+                AND rscm.resource_set <> ALL($3::uuid[])
+                AND req.resource_id_dependency = ANY($4::text[])
+        """
+        with pyformance.timer("sql.get_requires_on_removed_resources").time():
+            removed = await cls._fetch_query(
+                removed_resources_query,
+                cls._get_value(environment),
+                cls._get_value(version),
+                cls._get_value(base_version),
+                cls._get_value(list(resource_set_ids)),
+                connection=connection,
+            )
+            if not removed:
+                return {}
+            records = await cls._fetch_query(
+                requires_to_deleted_resources_query,
+                cls._get_value(environment),
+                cls._get_value(version),
+                cls._get_value(list(resource_set_ids)),
+                [record["resource_id"] for record in removed],
+                connection=connection,
+            )
+        result: dict[ResourceIdStr, set[ResourceIdStr]] = defaultdict(set)
+        for record in records:
+            result[cast(ResourceIdStr, record["resource_id_dependent"])].add(
+                cast(ResourceIdStr, record["resource_id_dependency"])
+            )
+        return result
+
+    @classmethod
+    async def clear_resource_sets_in_version(
+        cls,
+        environment: uuid.UUID,
+        version: int,
+        *,
+        connection: asyncpg.connection.Connection,
+    ) -> None:
+        """
+        Deletes entries on resource_set_configuration_model that relate to this environment and version.
+        Deletes resource sets that no longer have entries in resource_set_configuration_model
+        Deletes resources associated with those resource sets (via cascade).
+
+        :param environment: The environment from which to delete the resource sets
+        :param version: The version to delete from the resource_set_configuration_model table.
+        :param connection: The connection to use
+        """
+
+        # Delete all links from the resource set to this version
+        await cls._execute_query(
+            """
+            DELETE FROM resource_set_configuration_model AS rscm
+            WHERE rscm.environment=$1 AND rscm.model=$2
+            RETURNING rscm.resource_set
+            """,
+            environment,
+            version,
+            connection=connection,
+        )
+        # Delete resource sets that are no longer linked to a configuration model
+        await cls._execute_query(
+            """
+            DELETE FROM resource_set AS rs
+            WHERE NOT EXISTS (
+                SELECT 1
+                FROM resource_set_configuration_model AS rscm
+                WHERE rscm.environment=rs.environment
+                AND rscm.resource_set=rs.id
+            ) AND rs.environment=$1
+            """,
+            environment,
+            connection=connection,
+        )
 
 
 @stable_api
@@ -4630,22 +5454,20 @@ class Resource(BaseDocument):
     A specific version of a resource. This entity contains the desired state of a resource.
 
     :param environment: The environment this resource version is defined in
-    :param model: The version of the configuration model this resource state is associated with
     :param resource_id: The id of the resource (without the version)
     :param resource_type: The type of the resource
     :param resource_id_value: The attribute value from the resource id
-    :param agent: The name of the agent responsible for deploying this resource
+    :param agent: The name of the agent responsible for running this resource
     :param attributes: The desired state for this version of the resource as a dict of attributes
     :param attribute_hash: hash of the attributes, excluding requires, provides and version,
                            used to determine if a resource describes the same state across versions
-    :param status: The state of this resource, used e.g. in scheduling
-    :param resource_set: The resource set this resource belongs to. Used when doing partial compiles.
+    :param is_undefined: If the desired state for resource is undefined
+    :param resource_set: The id of the resource set this resource belongs to.
     """
 
-    __primary_key__ = ("environment", "model", "resource_id")
+    __primary_key__ = ("environment", "resource_set", "resource_id")
 
     environment: uuid.UUID
-    model: int
 
     # ID related
     resource_id: ResourceIdStr
@@ -4657,71 +5479,9 @@ class Resource(BaseDocument):
     # State related
     attributes: dict[str, object] = {}
     attribute_hash: Optional[str]
-    status: const.ResourceState = const.ResourceState.available
+    is_undefined: bool = False
 
-    resource_set: Optional[str] = None
-
-    # internal field to handle cross agent dependencies
-    # if this resource is updated, it must notify all RV's in this list
-    # the list contains full rv id's
-    provides: list[ResourceIdStr] = []
-
-    # Methods for backward compatibility
-    @property
-    def resource_version_id(self) -> ResourceVersionIdStr:
-        # This field was removed from the DB, this method keeps code compatibility
-        return resources.Id.set_version_in_id(self.resource_id, self.model)
-
-    @classmethod
-    def __mangle_dict(cls, record: dict) -> None:
-        """
-        Transform the dict of attributes as it exists here/in the database to the backward compatible form
-        Operates in-place
-        """
-        version = record["model"]
-        parsed_id = resources.Id.parse_id(record["resource_id"])
-        parsed_id.set_version(version)
-        record["resource_version_id"] = parsed_id.resource_version_str()
-        record["id"] = record["resource_version_id"]
-        record["resource_type"] = parsed_id.entity_type
-        if "requires" in record["attributes"]:
-            record["attributes"]["requires"] = [
-                resources.Id.set_version_in_id(id, version) for id in record["attributes"]["requires"]
-            ]
-        # Due to a bug, the version field has always been present in the attributes dictionary.
-        # This bug has been fixed in the database. For backwards compatibility reason we here make sure that the
-        # version field is present in the attributes dictionary served out via the API.
-        record["attributes"]["version"] = version
-        record["provides"] = [resources.Id.set_version_in_id(id, version) for id in record["provides"]]
-        del record["status"]
-
-    @classmethod
-    async def get_last_non_deploying_state_for_dependencies(
-        cls, environment: uuid.UUID, resource_version_id: "resources.Id", connection: Optional[Connection] = None
-    ) -> dict[ResourceVersionIdStr, ResourceState]:
-        """
-        Return the last state of each dependency of the given resource that was not 'deploying'.
-        """
-        if not resource_version_id.is_resource_version_id_obj():
-            raise Exception("Argument resource_version_id is not a resource_version_id")
-        version = resource_version_id.version
-        query = """
-            SELECT r1.resource_id, r1.last_non_deploying_status
-            FROM resource_persistent_state AS r1
-            WHERE r1.environment=$1
-                  AND (
-                      SELECT (r2.attributes->'requires')::jsonb
-                      FROM resource AS r2
-                      WHERE r2.environment=$1 AND r2.model=$2 AND r2.resource_id=$3
-                  ) ? r1.resource_id
-        """
-        values = [
-            cls._get_value(environment),
-            cls._get_value(version),
-            resource_version_id.resource_str(),
-        ]
-        result = await cls._fetch_query(query, *values, connection=connection)
-        return {r["resource_id"] + ",v=" + str(version): const.ResourceState(r["last_non_deploying_status"]) for r in result}
+    resource_set: uuid.UUID
 
     def make_hash(self) -> None:
         self.attribute_hash = util.make_attribute_hash(self.resource_id, self.attributes)
@@ -4739,6 +5499,7 @@ class Resource(BaseDocument):
         """
         if not resource_version_ids:
             return []
+
         query_lock: str = lock.value if lock is not None else ""
 
         def convert_or_ignore(rvid: ResourceVersionIdStr) -> resources.Id | None:
@@ -4754,13 +5515,18 @@ class Resource(BaseDocument):
         if not effective_parsed_rv:
             return []
 
-        query = (
-            f"SELECT r.* FROM {cls.table_name()} r"
-            f" INNER JOIN unnest($2::resource_id_version_pair[]) requested(resource_id, model)"
-            f" ON r.resource_id = requested.resource_id AND r.model = requested.model"
-            f" WHERE environment=$1"
-            f" {query_lock}"
-        )
+        query = f"""
+            SELECT r.*
+                FROM resource_set_configuration_model AS rscm
+                INNER JOIN {cls.table_name()} AS r
+                    ON rscm.environment=r.environment
+                    AND rscm.resource_set=r.resource_set
+                INNER JOIN unnest($2::resource_id_version_pair[]) AS requested(resource_id, model)
+                    ON r.resource_id=requested.resource_id
+                    AND rscm.model=requested.model
+                WHERE rscm.environment=$1
+            {query_lock}
+        """
         out = await cls.select_query(
             query,
             [cls._get_value(environment), [(id.resource_str(), id.get_version()) for id in effective_parsed_rv]],
@@ -4769,58 +5535,21 @@ class Resource(BaseDocument):
         return out
 
     @classmethod
-    async def get_status_for(
-        cls,
-        env: uuid.UUID,
-        model_version: int,
-        rids: list[ResourceIdStr],
-    ) -> dict[ResourceIdStr, ResourceState]:
-        if not rids:
-            return {}
-        query = """
-            SELECT r.resource_id, r.status
-            FROM resource r
-            WHERE r.environment=$1
-                AND r.model=$2
-                AND r.resource_id = ANY($3);
-            """
-        out = await cls.select_query(query, [env, model_version, rids], no_obj=True)
-        return {ResourceIdStr(r["resource_id"]): ResourceState[r["status"]] for r in out}
-
-    @classmethod
-    async def get_resource_states_latest_version(
+    async def get_latest_resource_states(
         cls, env: uuid.UUID, connection: Optional[asyncpg.connection.Connection] = None
     ) -> tuple[Optional[int], abc.Mapping[ResourceIdStr, ResourceState]]:
-        query = """
-            WITH latest_released_version AS (
-                SELECT max(version) AS version
-                FROM configurationmodel
-                WHERE environment=$1 AND released
-            )
+        """
+        Fetches the states of the resources in the latest scheduled version.
+        """
+        query = f"""
             SELECT
-                r.model,
-                r.resource_id,
-                (
-                    CASE
-                        -- The resource_persistent_state.last_non_deploying_status column is only populated for
-                        -- actual deployment operations to prevent locking issues. This case-statement calculates
-                        -- the correct state from the combination of the resource table and the
-                        -- resource_persistent_state table.
-                        WHEN r.status::text IN('deploying', 'undefined', 'skipped_for_undefined')
-                            -- The deploying, undefined and skipped_for_undefined states are not tracked in the
-                            -- resource_persistent_state table.
-                            THEN r.status::text
-                        WHEN rps.last_deployed_attribute_hash != r.attribute_hash
-                            -- The hash changed since the last deploy -> new desired state
-                            THEN r.status::text
-                            -- No override required, use last known state from actual deployment
-                            ELSE rps.last_non_deploying_status::text
-                    END
-                ) AS status
-            FROM resource AS r
-                 INNER JOIN resource_persistent_state AS rps ON r.environment=rps.environment AND r.resource_id=rps.resource_id
-                 INNER JOIN configurationmodel AS c ON c.environment=r.environment AND c.version=r.model
-            WHERE r.environment=$1 AND r.model = (SELECT version FROM latest_released_version)
+                s.last_processed_model_version AS model,
+                rps.resource_id,
+                {const.SQL_RESOURCE_STATUS_SELECTOR} AS status
+            FROM {ResourcePersistentState.table_name()} AS rps
+            INNER JOIN {Scheduler.table_name()} AS s
+                ON rps.environment=s.environment
+            WHERE rps.environment=$1 AND rps.orphaned_after IS NULL
         """
         results = await cls.select_query(query, [env], no_obj=True, connection=connection)
         if not results:
@@ -4829,56 +5558,22 @@ class Resource(BaseDocument):
 
     @stable_api
     @classmethod
-    async def get_current_resource_state(cls, env: uuid.UUID, rid: ResourceIdStr) -> Optional[ResourceState]:
+    async def get_current_resource_state(cls, env: uuid.UUID, rid: ResourceIdStr) -> Optional[const.ResourceState]:
         """
-        Return the state of the given resource in the latest version of the configuration model
-        or None if the resource is not present in the latest version.
+        Return the current state of the given resource
+        or None if the resource is not present in the latest version (marked as an orphan).
         """
-        query = """
-            WITH latest_released_version AS (
-                SELECT max(version) AS version
-                FROM configurationmodel
-                WHERE environment=$1 AND released
-            )
-            SELECT (
-                CASE
-                    -- The resource_persistent_state.last_non_deploying_status column is only populated for
-                    -- actual deployment operations to prevent locking issues. This case-statement calculates
-                    -- the correct state from the combination of the resource table and the
-                    -- resource_persistent_state table.
-                    WHEN r.status::text IN('deploying', 'undefined', 'skipped_for_undefined')
-                        -- The deploying, undefined and skipped_for_undefined states are not tracked in the
-                        -- resource_persistent_state table.
-                        THEN r.status::text
-                    WHEN rps.last_deployed_attribute_hash != r.attribute_hash
-                        -- The hash changed since the last deploy -> new desired state
-                        THEN r.status::text
-                        -- No override required, use last known state from actual deployment
-                        ELSE rps.last_non_deploying_status::text
-                END
-            ) AS status
-            FROM resource AS r
-                 INNER JOIN resource_persistent_state AS rps ON r.environment=rps.environment AND r.resource_id=rps.resource_id
-                 INNER JOIN configurationmodel AS c ON c.environment=r.environment AND c.version=r.model
-            WHERE r.environment=$1 AND r.model = (SELECT version FROM latest_released_version) AND r.resource_id=$2
+        query = f"""
+            SELECT
+            {const.SQL_RESOURCE_STATUS_SELECTOR} AS status
+            FROM resource_persistent_state AS rps
+            WHERE rps.environment=$1 AND rps.resource_id=$2 AND rps.orphaned_after IS NULL
             """
         results = await cls.select_query(query, [env, rid], no_obj=True)
         if not results:
             return None
         assert len(results) == 1
         return const.ResourceState(results[0]["status"])
-
-    @classmethod
-    async def set_deployed_multi(
-        cls,
-        environment: uuid.UUID,
-        resource_ids: Sequence[ResourceIdStr],
-        version: int,
-        connection: Optional[asyncpg.connection.Connection] = None,
-    ) -> None:
-        query = "UPDATE resource SET status='deployed' WHERE environment=$1 AND model=$2 AND resource_id =ANY($3) "
-        async with cls.get_connection(connection) as connection:
-            await connection.execute(query, environment, version, resource_ids)
 
     @classmethod
     async def reset_resource_state(
@@ -4890,80 +5585,33 @@ class Resource(BaseDocument):
         """
         Update resources on the latest released version of the model stuck in "deploying" state.
         The status will be reset to the latest non deploying status.
+        The is_deploying flag will also be set to "False" on the ResourcePersistentState table.
 
         :param environment: The environment impacted by this
         :param connection: The connection to use
         """
 
-        query = f"""
-            UPDATE {Resource.table_name()} r
-            SET status=ps.last_non_deploying_status::TEXT::resourcestate
-            FROM {ResourcePersistentState.table_name()} ps
-            WHERE r.resource_id=ps.resource_id
-                AND r.environment=ps.environment
-                AND r.status='deploying'
-                AND r.environment=$1
-                AND r.model=(
-                    SELECT version
-                    FROM {ConfigurationModel.table_name()}
-                    WHERE environment=$1
-                        AND released=true
-                    ORDER BY version DESC
-                    LIMIT 1
-                )
+        update_rps_query = f"""
+            UPDATE {ResourcePersistentState.table_name()} rps
+            SET is_deploying=FALSE
+            WHERE environment=$1 AND is_deploying=TRUE
         """
         values = [cls._get_value(environment)]
         async with cls.get_connection(connection) as connection:
-            await connection.execute(query, *values)
+            await connection.execute(update_rps_query, *values)
 
     @classmethod
-    async def get_resource_ids_with_status(
-        cls,
-        environment: uuid.UUID,
-        resource_version_ids: list[ResourceIdStr],
-        version: int,
-        statuses: Sequence[const.ResourceState],
-        lock: Optional[RowLockMode] = None,
-        connection: Optional[asyncpg.connection.Connection] = None,
-    ) -> list[ResourceIdStr]:
-        query = (
-            "SELECT resource_id as resource_id FROM resource WHERE "
-            "environment=$1 AND model=$2 AND status = ANY($3) and resource_id =ANY($4) "
-        )
-        if lock:
-            query += lock.value
-        async with cls.get_connection(connection) as connection:
-            return [
-                ResourceIdStr(cast(str, r["resource_id"]))
-                for r in await connection.fetch(query, environment, version, statuses, resource_version_ids)
-            ]
-
-    @classmethod
-    async def get_undeployable(cls, environment: uuid.UUID, version: int) -> list["Resource"]:
-        """
-        Returns a list of resources with an undeployable state
-        """
-        (filter_statement, values) = cls._get_composed_filter(environment=environment, model=version)
-        undeployable_states = ", ".join(["$" + str(i + 3) for i in range(len(const.UNDEPLOYABLE_STATES))])
-        values = values + [cls._get_value(s) for s in const.UNDEPLOYABLE_STATES]
-        query = (
-            "SELECT * FROM " + cls.table_name() + " WHERE " + filter_statement + " AND status IN (" + undeployable_states + ")"
-        )
-        resources = await cls.select_query(query, values)
-        return resources
-
-    @classmethod
-    async def get_resources_in_latest_version(
+    async def get_resources_in_latest_version_as_dto(
         cls,
         environment: uuid.UUID,
         resource_type: Optional[ResourceType] = None,
         attributes: dict[PrimitiveTypes, PrimitiveTypes] = {},
         *,
         connection: Optional[asyncpg.connection.Connection] = None,
-    ) -> list["Resource"]:
+    ) -> list[m.Resource]:
         """
-        Returns the resources in the latest version of the configuration model of the given environment, that satisfy the
-        given constraints.
+        Returns the resources (in dto format) in the latest version of the configuration model of the given environment,
+        that satisfy the given constraints.
 
         :param environment: The resources should belong to this environment.
         :param resource_type: The environment should have this resource_type.
@@ -4971,86 +5619,31 @@ class Resource(BaseDocument):
         """
         values = [cls._get_value(environment)]
         query = f"""
-            SELECT *
-            FROM {Resource.table_name()} AS r1
-            WHERE r1.environment=$1 AND r1.model=(SELECT MAX(cm.version)
-                                                  FROM {ConfigurationModel.table_name()} AS cm
-                                                  WHERE cm.environment=$1)
-        """
+            SELECT r.*, rs.name AS resource_set_name
+            FROM {Resource.table_name()} AS r
+            INNER JOIN {ResourceSet.table_name()} AS rs
+                ON r.environment=rs.environment
+                AND r.resource_set=rs.id
+            INNER JOIN resource_set_configuration_model AS rscm
+                ON rs.environment=rscm.environment
+                AND rs.id=rscm.resource_set
+            WHERE rscm.environment=$1 AND rscm.model=(SELECT MAX(cm.version)
+                                              FROM {ConfigurationModel.table_name()} AS cm
+                                              WHERE cm.environment=$1)
+            """
         if resource_type:
-            query += " AND r1.resource_type=$2"
+            query += " AND r.resource_type=$2"
             values.append(cls._get_value(resource_type))
 
         result = []
         async with cls.get_connection(connection) as con:
             async with con.transaction():
                 async for record in con.cursor(query, *values):
-                    resource = cls(from_postgres=True, **record)
+                    resource = m.Resource.from_postgres_record(record)
                     # The constraints on the attributes field are checked in memory.
                     # This prevents injection attacks.
                     if util.is_sub_dict(attributes, resource.attributes):
                         result.append(resource)
-        return result
-
-    @classmethod
-    async def get_resource_type_count_for_latest_version(cls, environment: uuid.UUID) -> dict[str, int]:
-        """
-        Returns the count for each resource_type over all resources in the model's latest version
-        """
-        query_latest_model = f"""
-            SELECT max(version)
-            FROM {ConfigurationModel.table_name()}
-            WHERE environment=$1
-        """
-        query = f"""
-            SELECT resource_type, count(*) as count
-            FROM {Resource.table_name()}
-            WHERE environment=$1 AND model=({query_latest_model})
-            GROUP BY resource_type;
-        """
-        values = [cls._get_value(environment)]
-        result: dict[str, int] = {}
-        async with cls.get_connection() as con:
-            async with con.transaction():
-                async for record in con.cursor(query, *values):
-                    assert isinstance(record["count"], int)
-                    result[str(record["resource_type"])] = record["count"]
-        return result
-
-    @classmethod
-    async def get_resources_report(cls, environment: uuid.UUID) -> list[JsonType]:
-        """
-        This method generates a report of all resources in the given environment,
-        with their latest version and when they are last deployed.
-        """
-        query = f"""
-        WITH latest_version_of_each_resource AS (
-            SELECT environment, max(model) AS model, resource_id
-            FROM {Resource.table_name()}
-            WHERE environment=$1
-            GROUP BY (environment, resource_id)
-        )
-        SELECT lver.resource_id, lver.model AS latest_version, rps.last_deployed_version AS deployed_version, rps.last_deploy
-        FROM latest_version_of_each_resource AS lver LEFT JOIN {ResourcePersistentState.table_name()} AS rps
-            ON lver.environment=rps.environment AND lver.resource_id=rps.resource_id
-        """
-        values = [cls._get_value(environment)]
-        result = []
-        async with cls.get_connection() as con:
-            async with con.transaction():
-                async for record in con.cursor(query, *values):
-                    resource_id = record["resource_id"]
-                    parsed_id = resources.Id.parse_id(resource_id)
-                    result.append(
-                        {
-                            "resource_id": resource_id,
-                            "resource_type": parsed_id.entity_type,
-                            "agent": parsed_id.agent_name,
-                            "latest_version": record["latest_version"],
-                            "deployed_version": record["deployed_version"] if "deployed_version" in record else None,
-                            "last_deploy": record["last_deploy"] if "last_deploy" in record else None,
-                        }
-                    )
         return result
 
     @classmethod
@@ -5063,144 +5656,345 @@ class Resource(BaseDocument):
         *,
         connection: Optional[asyncpg.connection.Connection] = None,
     ) -> list["Resource"]:
+        values = [environment, version]
         if agent:
-            (filter_statement, values) = cls._get_composed_filter(environment=environment, model=version, agent=agent)
-        else:
-            (filter_statement, values) = cls._get_composed_filter(environment=environment, model=version)
-
-        query = f"SELECT * FROM {Resource.table_name()} WHERE {filter_statement}"
+            values.append(agent)
+        query = f"""
+            SELECT r.*
+                FROM resource_set_configuration_model AS rscm
+                INNER JOIN {Resource.table_name()} AS r
+                    ON rscm.environment=r.environment
+                    AND rscm.resource_set=r.resource_set
+                WHERE rscm.environment=$1 AND rscm.model=$2
+                {'AND r.agent=$3' if agent else ''}
+        """
         resources_list: Union[list[Resource], list[dict[str, object]]] = []
         async with cls.get_connection(connection) as con:
             async with con.transaction():
                 async for record in con.cursor(query, *values):
                     if no_obj:
                         record = dict(record)
-                        record["attributes"] = json.loads(record["attributes"])
-                        cls.__mangle_dict(record)
                         resources_list.append(record)
                     else:
                         resources_list.append(cls(from_postgres=True, **record))
         return resources_list
 
     @classmethod
-    async def get_resources_for_version_raw(
+    async def get_resources_for_version_as_dto(
         cls,
         environment: uuid.UUID,
         version: int,
-        projection: Optional[Collection[typing.LiteralString]],
         *,
-        connection: Optional[Connection] = None,
-    ) -> list[dict[str, object]]:
-        if not projection:
-            projection = "*"
-        else:
-            projection = ",".join(projection)
-        (filter_statement, values) = cls._get_composed_filter(environment=environment, model=version)
-        query = "SELECT " + projection + " FROM " + cls.table_name() + " WHERE " + filter_statement
-        resource_records = await cls._fetch_query(query, *values, connection=connection)
-        resources = [dict(record) for record in resource_records]
-        for res in resources:
-            if "attributes" in res:
-                res["attributes"] = json.loads(res["attributes"])
-        return resources
+        connection: Optional[asyncpg.connection.Connection] = None,
+    ) -> list[m.Resource]:
+        values = [environment, version]
+        query = f"""
+            SELECT r.*, rs.name AS resource_set_name
+                FROM resource_set_configuration_model AS rscm
+                INNER JOIN {ResourceSet.table_name()} AS rs
+                    ON rscm.environment=rs.environment
+                    AND rscm.resource_set=rs.id
+                INNER JOIN {Resource.table_name()} AS r
+                    ON rs.environment=r.environment
+                    AND rs.id=r.resource_set
+                WHERE rscm.environment=$1 AND rscm.model=$2
+        """
+        resources_list: list[m.Resource] = []
+        async with cls.get_connection(connection) as con:
+            async with con.transaction():
+                async for record in con.cursor(query, *values):
+                    resources_list.append(m.Resource.from_postgres_record(record))
+        return resources_list
 
     @classmethod
-    async def get_resources_since_version_raw(
+    async def get_resources_for_version_raw(
+        cls,
+        environment: uuid.UUID,
+        *,
+        version: Optional[int] = None,
+        projection: Collection[typing.LiteralString],
+        projection_persistent: Collection[typing.LiteralString] = (),
+        project_attributes: Collection[typing.LiteralString] = (),
+        connection: Optional[Connection] = None,
+    ) -> Optional[tuple[int, inmanta.types.ResourceSets[dict[str, object]]]]:
+        """
+        Returns resources grouped by resource set for the given version (released or not). If no version is specified, returns
+        the resources for the latest released version.
+
+        :param version: The version for which to return the resources. If not specified, returns resources for the latest
+            released version.
+        :param projection: The resource columns to include in the returned resource dictionaries.
+            Must not overlap with other projection parameters.
+        :param projection_persistent: The resource_persistent_state columns to include in the returned resource dictionaries.
+            Must not overlap with other projection parameters.
+        :param project_attributes: The resource attributes to include as top-level keys in the returned resource dictionaries.
+            Must not overlap with other projection parameters.
+
+        :returns: Tuple of the requested model version and the resources it contains, grouped by resource set. Returns None iff
+            the requested model version does not exist (anymore). If the model exists but contains no resources, the resource
+            sets collection will simply be empty.
+        """
+        version_query: typing.LiteralString = (
+            "SELECT $2::int AS version"
+            if version is not None
+            else f"""\
+                SELECT MAX(version) AS version
+                FROM {ConfigurationModel.table_name()}
+                WHERE
+                    environment = $1
+                    AND released = true
+            """
+        )
+        r_projection_selector: Sequence[typing.LiteralString] = [f"r.{col}" for col in projection]
+        rps_projection_selector: Sequence[typing.LiteralString] = [f"rps.{col}" for col in projection_persistent]
+        attributes_projection_selector: Sequence[typing.LiteralString] = [
+            f"r.attributes->'{v}' AS {v}" for v in project_attributes
+        ]
+
+        projection_keys: typing.Sequence[typing.LiteralString] = list(
+            itertools.chain(projection, projection_persistent, project_attributes)
+        )
+        if len(projection_keys) != len(set(projection_keys)):
+            raise ValueError("Projection keys must not overlap")
+        projection_selectors: typing.LiteralString = ", ".join(
+            itertools.chain(r_projection_selector, rps_projection_selector, attributes_projection_selector)
+        )
+
+        rps_join: typing.LiteralString
+        if rps_projection_selector:
+            rps_join = f"""\
+                LEFT JOIN {ResourcePersistentState.table_name()} AS rps
+                    ON rps.environment = r.environment
+                    AND rps.resource_id = r.resource_id
+            """
+        else:
+            rps_join = ""
+
+        # We query the database for all resources in the latest version.
+        # Structure of the result table:
+        #   returns 0 rows iff the requested version (version number / latest released) does not exist
+        #   columns:
+        #       - version NOT NULL
+        #       - resource_set_name -> NULL is name of the shared set
+        #       - resource_set_id -> NULL iff LEFT JOIN didn't match any resource sets => model exists but is empty
+        #       - <projection_fields> -> NULL iff LEFT join didn't match any resources => empty resource set
+        query: typing.LiteralString = f"""
+            WITH version AS (
+                {version_query}
+            )
+            SELECT
+                cm.version,
+                rs.name AS resource_set_name,
+                rscm.resource_set,
+                {projection_selectors}
+            FROM version AS version
+            INNER JOIN {ConfigurationModel.table_name()} AS cm
+                ON cm.environment = $1
+                AND cm.version = version.version
+            LEFT JOIN resource_set_configuration_model AS rscm
+                ON rscm.environment = $1
+                AND rscm.model = cm.version
+            LEFT JOIN {ResourceSet.table_name()} AS rs
+                ON rs.environment = rscm.environment
+                AND rs.id = rscm.resource_set
+            LEFT JOIN {cls.table_name()} AS r
+                ON r.environment = rs.environment
+                AND r.resource_set = rs.id
+            {rps_join}
+            ORDER BY rs.name, r.resource_id
+        """
+        with pyformance.timer("sql.get_resources_for_version_raw").time():
+            resource_records = await cls._fetch_query(
+                query,
+                cls._get_value(environment),
+                *([version] if version is not None else []),
+                connection=connection,
+            )
+
+        records: Iterator[asyncpg.Record]
+        spy: Sequence[asyncpg.Record]
+        spy, records = more_itertools.spy(resource_records)
+        if not spy:
+            # requested version does not exist
+            return None
+        db_version: int = spy[0]["version"]
+        if spy[0]["resource_set"] is None:
+            # LEFT JOIN produced no resource sets => empty model
+            return (db_version, {})
+
+        sets: inmanta.types.ResourceSets[dict[str, object]] = {
+            resource_set_name: [{k: record[k] for k in projection_keys} for record in records]
+            for resource_set_name, records in itertools.groupby(records, key=lambda r: r["resource_set_name"])
+        }
+        return (db_version, sets)
+
+    @classmethod
+    async def get_partial_resources_since_version_raw(
         cls,
         environment: uuid.UUID,
         *,
         since: int,
-        projection: Optional[Collection[typing.LiteralString]],
+        projection: Collection[typing.LiteralString],
         connection: Optional[Connection] = None,
-    ) -> list[tuple[int, list[dict[str, object]]]]:
+    ) -> list[tuple[int, inmanta.types.ResourceSets[dict[str, object]]]]:
         """
         Returns all released model versions with associated resources since (excluding) the given model version.
-        Returns resources as raw dicts with the requested fields
+        Returned versions are returned as partial versions. In other words, only resource sets that changed since the previous
+        version are included. Resource sets that were deleted are represented as empty sets.
+
+        Note that a partial model version on this layer does not map one on one with how it was exported. Notably, if a partial
+        model version contains the shared set, it will contain all of its resources, rather than only those that were present in
+        the associated export.
+
+        :param since: The boundary version (excluding). This version should exist and be released.
+        :param projection: The resource columns to include in the returned resource dictionaries.
+            Must not overlap with other projection parameters.
+
+        :returns: A list of model versions and resources, grouped by resource set.
+        :raises PartialBaseMissing: The `since` version does not exist or has not been released.
         """
-        resource_columns: typing.LiteralString = ", ".join(f"r.{c}" for c in projection) if projection is not None else "r.*"
-        query: typing.LiteralString = f"""
-            SELECT m.version, {resource_columns}
-            FROM {ConfigurationModel.table_name()} as m
-            LEFT JOIN {cls.table_name()} as r
-                ON m.environment = r.environment AND m.version = r.model
-            WHERE m.environment = $1 AND m.version > $2 AND m.released=true
-            ORDER BY m.version ASC
-        """
-        resource_records = await cls._fetch_query(
-            query,
-            cls._get_value(environment),
-            cls._get_value(since),
-            connection=connection,
+        projection_selectors: typing.LiteralString = ", ".join([f"r.{col}" for col in projection])
+
+        # We query the database for all resources in all released versions since the requested one. For each version, we
+        # request the diff with the previous version.
+        # Structure of the result table:
+        #   returns at least 1 row (all LEFT JOINs)
+        #   columns: "RETURN" marker between column specifications implies that all following fields will be NULL depending on
+        #       the previous result, regardless of the "NULL IFF" semantics in the fields' own description.
+        #
+        #       - exists NOT NULL -> false iff the `since` model doesn't exist at all.
+        #       RETURN if not exists
+        #       - version -> NULL iff no newer released versions were found
+        #       RETURN if version is NULL
+        #       - empty_model NOT NULL -> true iff the model has no resource sets
+        #       RETURN if empty_model
+        #       - resource_set_name -> NULL is name of the shared set
+        #       - resource_set_id: resource set id in the new version iff it differs from the previous version
+        #           -> NULL iff resource set with this name was deleted in this version
+        #       - <projection_fields> -> NULL iff LEFT join didn't match any resources => empty resource set
+        query: typing.LiteralString = f"""\
+        WITH
+        -- `since` model iff it exists and has been released
+        reference_model AS (
+            SELECT EXISTS(
+                SELECT *
+                FROM {ConfigurationModel.table_name()} AS cm
+                WHERE cm.environment = $1
+                    AND cm.version = $2::int
+                    AND cm.released
+            ) AS exists
+        -- all released models starting from `since`
+        ), models AS (
+            SELECT *
+            FROM {ConfigurationModel.table_name()} AS cm
+            WHERE cm.environment = $1
+                AND cm.version > $2::int - 1
+                AND cm.released
+        -- resource_set_configuration_model for relevant versions with resource_set.name joined in
+        ), rs_with_name AS (
+            SELECT
+                rscm.*,
+                rs.name
+            FROM models AS cm
+            INNER JOIN resource_set_configuration_model AS rscm
+                ON rscm.environment = cm.environment
+                AND rscm.model = cm.version
+            INNER JOIN {ResourceSet.table_name()} AS rs
+                ON rs.environment = rscm.environment
+                AND rs.id = rscm.resource_set
+        -- pairwise (two-by-two) model versions to build the diff incrementally
+        ), model_pairs AS (
+            SELECT *
+            FROM (
+                SELECT
+                    first_value(version) OVER pairs AS old,
+                    last_value(version) OVER pairs AS new
+                FROM models AS cm
+                WINDOW pairs AS (ORDER BY cm.version ROWS 1 PRECEDING)
+                ORDER BY cm.version
+            )
+            -- drop first row where there is no PRECEDING for the window function
+            WHERE old != new
         )
-        result: list[tuple[int, list[dict[str, object]]]] = []
-        for version, raw_resources in itertools.groupby(resource_records, key=lambda r: r["version"]):
-            parsed_resources: list[dict[str, object]] = []
-            for raw_resource in raw_resources:
-                if raw_resource["resource_id"] is None:
-                    # left join produced no resources
+        SELECT
+            reference_model.exists,
+            model_pairs.new AS version,
+            -- each row of the diff will always have at least one of the resource set ids set.
+            -- => if both are NULL, there were no records at all on the rhs of the LEFT JOIN
+            (diff.old_resource_set IS NULL AND diff.resource_set IS NULL) AS empty_model,
+            diff.name AS resource_set_name,
+            diff.resource_set,
+            {projection_selectors}
+        FROM reference_model
+        LEFT JOIN model_pairs ON true
+        -- Calculate the diff by joining pairwise with both versions' resource sets.
+        -- Returns only differing sets:
+        --  - name -> NULL is name of shared set
+        --  - old_resource_set -> NULL if no set with this name existed in old version
+        --  - new_resource_set -> NULL if set with this name was deleted in new version
+        LEFT JOIN LATERAL (
+            -- DISTINCT because join results in two null rows for shared set. ORDER BY below ensures we keep the latest one
+            SELECT DISTINCT ON (rs_new.name, rs_old.name)
+                -- if the set exists in only one of the models, report that one
+                COALESCE(rs_new.name, rs_old.name) AS name,
+                -- we're only interested in the latest id, or the absence of it
+                rs_old.resource_set AS old_resource_set,
+                rs_new.resource_set
+            FROM (SELECT * FROM rs_with_name WHERE model = model_pairs.old) AS rs_old
+            FULL JOIN (SELECT * FROM rs_with_name WHERE model = model_pairs.new) AS rs_new
+                ON rs_old.name = rs_new.name
+            -- filter out all sets that remained unchanged
+            WHERE rs_new.resource_set IS DISTINCT FROM rs_old.resource_set
+            -- make sure SELECT DISTINCT matches the new id for the shared set, if it exists
+            ORDER BY rs_new.name, rs_old.name, rs_new.resource_set NULLS LAST
+        ) AS diff
+        ON true
+        -- fetch all resources for the relevant sets
+        LEFT JOIN {cls.table_name()} as r
+            ON r.environment = $1
+            AND r.resource_set = diff.resource_set
+        ORDER BY model_pairs.new, diff.name, r.resource_id
+        """
+        with pyformance.timer("sql.get_partial_resources_since_version_raw").time():
+            resource_records = await cls._fetch_query(
+                query,
+                cls._get_value(environment),
+                cls._get_value(since),
+                connection=connection,
+            )
+
+        assert resource_records
+        if not resource_records[0]["exists"]:
+            raise PartialBaseMissing()
+        if len(resource_records) == 1 and resource_records[0]["version"] is None:
+            # LEFT JOIN with model_pairs resulted in None row => no new versions
+            return []
+
+        type Model = tuple[int, inmanta.types.ResourceSets[dict[str, object]]]
+        result: list[Model] = []
+        version: int
+        records: Iterator[asyncpg.Record]
+        for version, records in itertools.groupby(resource_records, key=lambda r: r["version"]):
+            spy: Sequence[asyncpg.Record]
+            spy, records = more_itertools.spy(records)
+            assert spy  # groupby can not produce empty groups
+            if spy[0]["empty_model"]:
+                result.append((version, {}))
+                continue
+            resource_set_name: Optional[str]
+            model_sets: inmanta.types.ResourceSets[dict[str, object]] = {}
+            for resource_set_name, records in itertools.groupby(records, key=lambda r: r["resource_set_name"]):
+                model_sets[resource_set_name] = []  # add even if there are no resources, to indicate an empty / deleted set
+                spy, records = more_itertools.spy(records)
+                assert spy  # groupby can not produce empty groups
+                if spy[0]["resource_id"] is None:
+                    # left join with resource did not match => empty or deleted resource set
                     continue
-                resource: dict[str, object] = dict(raw_resource)
-                if "attributes" in resource:
-                    resource["attributes"] = json.loads(resource["attributes"])
-                if projection is not None:
-                    assert set(projection) <= resource.keys()
-                parsed_resources.append(resource)
-            result.append((version, parsed_resources))
+                record: asyncpg.Record
+                for record in records:
+                    model_sets[resource_set_name].append({k: record[k] for k in projection})
+            result.append((version, model_sets))
         return result
-
-    @classmethod
-    async def get_resources_for_version_raw_with_persistent_state(
-        cls,
-        environment: uuid.UUID,
-        version: int,
-        *,
-        projection: Optional[Collection[typing.LiteralString]],
-        projection_persistent: Optional[Collection[typing.LiteralString]],
-        project_attributes: Optional[Collection[typing.LiteralString]] = None,
-        connection: Optional[Connection] = None,
-    ) -> list[dict[str, object]]:
-        """This method performs none of the mangling required to produce valid resources!
-
-        project_attributes performs a projection on the json attributes of the resources table. If the attribute does not exist,
-        it is left out of the result dict.
-
-        all projections must be disjoint, as they become named fields in the output record
-        """
-
-        def collect_projection(projection: Optional[Collection[str]], prefix: str) -> str:
-            if not projection:
-                return f"{prefix}.*"
-            else:
-                return ",".join(f"{prefix}.{field}" for field in projection)
-
-        if project_attributes:
-            json_projection = "," + ",".join(f"r.attributes->'{v}' as {v}" for v in project_attributes)
-        else:
-            json_projection = ""
-
-        query = f"""
-        SELECT {collect_projection(projection, 'r')}, {collect_projection(projection_persistent, 'ps')} {json_projection}
-        FROM {cls.table_name()} r JOIN resource_persistent_state ps
-                                    ON r.environment=ps.environment AND r.resource_id = ps.resource_id
-        WHERE r.environment=$1 AND r.model = $2;
-        """
-        resource_records = await cls._fetch_query(query, environment, version, connection=connection)
-        resources = [dict(record) for record in resource_records]
-        for res in resources:
-            if project_attributes:
-                for k in project_attributes:
-                    if res[k]:
-                        res[k] = json.loads(res[k])
-        return resources
-
-    @classmethod
-    async def get_latest_version(cls, environment: uuid.UUID, resource_id: ResourceIdStr) -> Optional["Resource"]:
-        resources = await cls.get_list(
-            order_by_column="model", order="DESC", limit=1, environment=environment, resource_id=resource_id
-        )
-        if len(resources) > 0:
-            return resources[0]
-        return None
 
     @staticmethod
     def get_details_from_resource_id(resource_id: ResourceIdStr) -> m.ResourceIdDetails:
@@ -5213,6 +6007,29 @@ class Resource(BaseDocument):
         )
 
     @classmethod
+    async def get_resource_for_version(
+        cls,
+        environment: uuid.UUID,
+        resource_id: ResourceIdStr,
+        version: int,
+        connection: Optional[asyncpg.connection.Connection] = None,
+    ) -> Optional["Resource"]:
+        """
+        Get a resource with this id for this version
+        """
+        query = f"""
+                SELECT r.*
+                FROM {Resource.table_name()} AS r
+                INNER JOIN resource_set_configuration_model AS rscm
+                    ON r.environment=rscm.environment AND r.resource_set=rscm.resource_set
+                WHERE r.environment=$1 AND r.resource_id=$2 AND rscm.model=$3
+                """
+        records = await cls.select_query(query, [environment, resource_id, version], connection=connection)
+        if not records:
+            return None
+        return records[0]
+
+    @classmethod
     async def get(
         cls,
         environment: uuid.UUID,
@@ -5223,153 +6040,103 @@ class Resource(BaseDocument):
         Get a resource with the given resource version id
         """
         parsed_id = resources.Id.parse_id(resource_version_id)
-        value = await cls.get_one(
-            environment=environment, resource_id=parsed_id.resource_str(), model=parsed_id.version, connection=connection
-        )
-        return value
+        return await cls.get_resource_for_version(environment, parsed_id.resource_str(), parsed_id.version, connection)
 
     @classmethod
-    def new(cls, environment: uuid.UUID, resource_version_id: ResourceVersionIdStr, **kwargs: object) -> "Resource":
-        vid = resources.Id.parse_id(resource_version_id)
+    def new(
+        cls, environment: uuid.UUID, resource_version_id: ResourceVersionIdStr, resource_set: ResourceSet, **kwargs: object
+    ) -> "Resource":
+        rid = resources.Id.parse_id(resource_version_id)
 
         attr = dict(
             environment=environment,
-            model=vid.version,
-            resource_id=vid.resource_str(),
-            resource_type=vid.entity_type,
-            agent=vid.agent_name,
-            resource_id_value=vid.attribute_value,
+            resource_id=rid.resource_str(),
+            resource_type=rid.entity_type,
+            agent=rid.agent_name,
+            resource_id_value=rid.attribute_value,
+            resource_set=resource_set.id,
         )
 
         attr.update(kwargs)
 
         return cls(**attr)
 
-    def copy_for_partial_compile(self, new_version: int) -> "Resource":
-        """
-        Create a new resource dao instance from this dao instance. Only creates the object without inserting it.
-        The new instance will have the given version.
-        """
-        new_resource_state = ResourceState.undefined if self.status is ResourceState.undefined else ResourceState.available
-        return Resource(
-            environment=self.environment,
-            model=new_version,
-            resource_id=self.resource_id,
-            resource_type=self.resource_type,
-            resource_id_value=self.resource_id_value,
-            agent=self.agent,
-            attributes=self.attributes.copy(),
-            attribute_hash=self.attribute_hash,
-            status=new_resource_state,
-            resource_set=self.resource_set,
-            provides=self.provides,
-        )
-
     @classmethod
     async def get_released_resource_details(
         cls, env: uuid.UUID, resource_id: ResourceIdStr
     ) -> Optional[m.ReleasedResourceDetails]:
-        def status_sub_query(resource_table_name: str) -> str:
-            return f"""
-            (CASE
-               -- The resource_persistent_state.last_non_deploying_status column is only populated for
-               -- actual deployment operations to prevent locking issues. This case-statement calculates
-               -- the correct state from the combination of the resource table and the
-               -- resource_persistent_state table.
-               WHEN (SELECT {resource_table_name}.model < MAX(configurationmodel.version)
-                       FROM configurationmodel
-                       WHERE configurationmodel.released=TRUE
-                       AND environment = $1
-                 )
-                 -- Resource is no longer present in latest released configurationmodel
-                 THEN 'orphaned'
-               WHEN {resource_table_name}.status::text IN('deploying', 'undefined', 'skipped_for_undefined')
-                 -- The deploying, undefined and skipped_for_undefined states are not tracked in the
-                 -- resource_persistent_state table.
-                 THEN {resource_table_name}.status::text
-               WHEN ps.last_deployed_attribute_hash != {resource_table_name}.attribute_hash
-                 -- The hash changed since the last deploy -> new desired state
-                 THEN {resource_table_name}.status::text
-                 -- No override required, use last known state from actual deployment
-                 ELSE ps.last_non_deploying_status::text
-             END
-            ) as status
-            """
 
         query = f"""
-        SELECT DISTINCT ON (resource_id) first.resource_id, cm.date as first_generated_time,
-        first.model as first_model, latest.model AS latest_model, latest.resource_id as latest_resource_id,
-        latest.resource_type, latest.agent, latest.resource_id_value, ps.last_deploy as latest_deploy, latest.attributes,
-        {status_sub_query('latest')}
-        FROM resource first
-        INNER JOIN
-            /* 'latest' is the latest released version of the resource */
-            (SELECT distinct on (resource_id) resource_id, attribute_hash, model, attributes,
-                resource_type, agent, resource_id_value,  resource.status as status
-                FROM resource
-                JOIN configurationmodel cm ON resource.model = cm.version AND resource.environment = cm.environment
-                WHERE resource.environment = $1 AND resource_id = $2 AND cm.released = TRUE
-                ORDER BY resource_id, model desc
-            ) as latest
-        /* The 'first' values correspond to the first time the attribute hash was the same as in
-            the 'latest' released version */
-        ON first.resource_id = latest.resource_id AND first.attribute_hash = latest.attribute_hash
-        INNER JOIN configurationmodel cm ON first.model = cm.version AND first.environment = cm.environment
-        INNER JOIN resource_persistent_state ps on ps.resource_id = first.resource_id AND first.environment = ps.environment
-        WHERE first.environment = $1 AND first.resource_id = $2 AND cm.released = TRUE
-        ORDER BY first.resource_id, first.model asc;
+        SELECT DISTINCT ON (resource_id)
+            r.resource_id,
+            rscm.model AS latest_model,
+            r.resource_id as latest_resource_id,
+            r.resource_type,
+            r.agent,
+            r.resource_id_value,
+            rps.created as first_generated_time,
+            rps.last_handler_run_at as latest_deploy,
+            r.attributes,
+            {const.SQL_RESOURCE_STATUS_SELECTOR} AS status
+        FROM resource AS r
+        INNER JOIN resource_set_configuration_model AS rscm
+            ON r.environment=rscm.environment AND r.resource_set=rscm.resource_set
+        INNER JOIN configurationmodel AS cm
+            ON rscm.model=cm.version AND rscm.environment=cm.environment
+        INNER JOIN resource_persistent_state AS rps
+            ON rps.resource_id=r.resource_id AND r.environment=rps.environment
+        WHERE r.environment=$1 AND r.resource_id=$2 AND cm.released
+        ORDER BY r.resource_id, rscm.model desc;
         """
         values = [cls._get_value(env), cls._get_value(resource_id)]
-        result = await cls.select_query(query, values, no_obj=True)
+
+        with pyformance.timer("sql.get_released_resource_details.get_first_and_latest").time():
+            result = await cls.select_query(query, values, no_obj=True)
 
         if not result:
             return None
         record = result[0]
         parsed_id = resources.Id.parse_id(record["latest_resource_id"])
-        attributes = json.loads(record["attributes"])
-        # Due to a bug, the version field has always been present in the attributes dictionary.
-        # This bug has been fixed in the database. For backwards compatibility reason we here make sure that the
-        # version field is present in the attributes dictionary served out via the API.
-        if "version" not in attributes:
-            attributes["version"] = record["latest_model"]
+        attributes = record["attributes"]
         requires = [resources.Id.parse_id(req).resource_str() for req in attributes["requires"]]
 
         # fetch the status of each of the requires. This is not calculated in the database because the lack of joinable
         # fields requires to calculate the status for each resource record, before it is filtered
         status_query = f"""
-        SELECT DISTINCT ON (resource.resource_id) resource.resource_id, {status_sub_query('resource')}
-        FROM resource
-        INNER JOIN configurationmodel cm ON resource.model = cm.version AND resource.environment = cm.environment
-        INNER JOIN resource_persistent_state ps
-              ON ps.resource_id = resource.resource_id AND resource.environment = ps.environment
-        WHERE resource.environment = $1 AND cm.released = TRUE AND resource.resource_id = ANY($2)
-        ORDER BY resource.resource_id, model DESC;
+        SELECT rps.resource_id,
+        {const.SQL_RESOURCE_STATUS_SELECTOR} AS status
+        FROM resource_persistent_state AS rps
+        WHERE rps.environment=$1 AND rps.resource_id = ANY($2)
         """
-        status_result = await cls.select_query(status_query, [cls._get_value(env), cls._get_value(requires)], no_obj=True)
+
+        with pyformance.timer("sql.get_released_resource_details.get_status_of_each_requires").time():
+            status_result = await cls.select_query(status_query, [cls._get_value(env), cls._get_value(requires)], no_obj=True)
 
         return m.ReleasedResourceDetails(
-            resource_id=record["latest_resource_id"],
-            resource_type=record["resource_type"],
-            agent=record["agent"],
-            id_attribute=parsed_id.attribute,
-            id_attribute_value=record["resource_id_value"],
-            last_deploy=record["latest_deploy"],
-            first_generated_time=record["first_generated_time"],
-            first_generated_version=record["first_model"],
-            attributes=attributes,
-            status=record["status"],
-            requires_status={record["resource_id"]: record["status"] for record in status_result},
+            resource_id=cast(ResourceIdStr, record["latest_resource_id"]),
+            resource_type=cast(ResourceType, record["resource_type"]),
+            agent=cast(str, record["agent"]),
+            id_attribute=cast(str, parsed_id.attribute),
+            id_attribute_value=cast(str, record["resource_id_value"]),
+            last_deploy=cast(datetime.datetime, record["latest_deploy"]),
+            first_generated_time=cast(datetime.datetime, record["first_generated_time"]),
+            attributes=cast(JsonType, attributes),
+            status=cast(ReleasedResourceState, record["status"]),
+            requires_status={
+                cast(ResourceIdStr, record["resource_id"]): cast(ReleasedResourceState, record["status"])
+                for record in status_result
+            },
         )
 
     @classmethod
     async def get_versioned_resource_details(
         cls, environment: uuid.UUID, version: int, resource_id: ResourceIdStr
     ) -> Optional[m.VersionedResourceDetails]:
-        resource = await cls.get_one(environment=environment, model=version, resource_id=resource_id)
+        resource = await cls.get_resource_for_version(environment, resource_id, version)
         if not resource:
             return None
         parsed_id = resources.Id.parse_id(resource.resource_id)
-        parsed_id.set_version(resource.model)
+        parsed_id.set_version(version)
         return m.VersionedResourceDetails(
             resource_id=resource.resource_id,
             resource_version_id=parsed_id.resource_version_str(),
@@ -5377,29 +6144,99 @@ class Resource(BaseDocument):
             agent=resource.agent,
             id_attribute=parsed_id.attribute,
             id_attribute_value=resource.resource_id_value,
-            version=resource.model,
+            version=version,
             attributes=resource.attributes,
         )
 
     @classmethod
+    async def get_composed_resource_summary(cls, environment: str) -> m.ComposedResourceSummary:
+        """
+        Returns a summary containing the composed (scheduler) status of every resource
+        in the latest processed model version of an environment.
+
+        :param environment: The environment we want the summary for.
+        """
+        query = """
+        -- Group information from the rps table
+        WITH grouped_metrics AS (
+            SELECT
+                is_deploying::text AS is_deploying,
+                blocked::text AS blocked,
+                last_handler_run::text AS last_handler_run,
+                CASE
+                    WHEN is_undefined
+                        THEN 'undefined'
+                    WHEN
+                        last_handler_run='NEW'
+                        OR current_intent_attribute_hash <> last_deployed_attribute_hash
+                        OR last_deployed_attribute_hash IS NULL
+                        THEN 'has_update'
+                    WHEN last_handler_run_compliant
+                        THEN 'compliant'
+                    ELSE
+                        'non_compliant'
+                END AS compliance,
+                COUNT(*) AS row_count
+            FROM resource_persistent_state
+            WHERE environment=$1 AND orphaned_after IS NULL
+            GROUP BY is_deploying, blocked, last_handler_run, compliance
+        ),
+        total AS (
+            SELECT SUM(row_count) AS total_count
+            FROM grouped_metrics
+        )
+
+        -- Query to calculate total_count
+        SELECT
+            metric,
+            value,
+            count,
+            total_count
+        FROM (
+            -- Calculate each value
+            SELECT
+                'is_deploying' AS metric,
+                is_deploying AS value,
+                SUM(row_count) AS count
+            FROM grouped_metrics
+            GROUP BY is_deploying
+
+            UNION ALL
+
+            SELECT 'blocked' AS metric,
+                    blocked AS value,
+                    SUM(row_count) AS count
+            FROM grouped_metrics
+            GROUP BY blocked
+
+            UNION ALL
+
+            SELECT 'last_handler_run' AS metric,
+                    last_handler_run AS value,
+                    SUM(row_count) AS count
+            FROM grouped_metrics
+            GROUP BY last_handler_run
+
+            UNION ALL
+
+            SELECT 'compliance' AS metric,
+                    compliance AS value,
+                    SUM(row_count) AS count
+            FROM grouped_metrics
+            GROUP BY compliance
+        ) CROSS JOIN total;
+        """
+
+        raw_results = await cls._fetch_query(query, cls._get_value(environment))
+        return m.ComposedResourceSummary.create_from_db_result(raw_results)
+
+    @classmethod
     async def get_resource_deploy_summary(cls, environment: uuid.UUID) -> m.ResourceDeploySummary:
         inner_query = f"""
-        SELECT r.resource_id as resource_id,
-        (
-            CASE WHEN r.status IN ('deploying', 'undefined', 'skipped_for_undefined')
-                     THEN r.status::text
-                 WHEN rps.last_deployed_attribute_hash != r.attribute_hash
-                     -- The hash changed since the last deploy -> new desired state
-                     THEN r.status::text
-                 ELSE
-                     rps.last_non_deploying_status::text
-            END
-        ) as status
-        FROM {cls.table_name()} as r
-            JOIN resource_persistent_state rps ON r.resource_id = rps.resource_id and r.environment = rps.environment
-                WHERE r.environment=$1 AND r.model=(SELECT MAX(cm.version)
-                                                    FROM public.configurationmodel AS cm
-                                                    WHERE cm.environment=$1 AND cm.released=TRUE)
+        SELECT rps.resource_id as resource_id,
+            {const.SQL_RESOURCE_STATUS_SELECTOR} AS status
+        FROM resource_persistent_state as rps
+        WHERE rps.environment=$1 AND rps.orphaned_after IS NULL
         """
 
         query = f"""
@@ -5415,68 +6252,7 @@ class Resource(BaseDocument):
         return m.ResourceDeploySummary.create_from_db_result(results)
 
     @classmethod
-    async def copy_resources_from_unchanged_resource_set(
-        cls,
-        environment: uuid.UUID,
-        source_version: int,
-        destination_version: int,
-        updated_resource_sets: abc.Set[str],
-        deleted_resource_sets: abc.Set[str],
-        *,
-        connection: Optional[asyncpg.connection.Connection] = None,
-    ) -> dict[ResourceIdStr, str]:
-        """
-        Copy the resources that belong to an unchanged resource set of a partial compile,
-        from source_version to destination_version. This method doesn't copy shared resources.
-        """
-        query = f"""
-            INSERT INTO {cls.table_name()}(
-                environment,
-                model,
-                resource_id,
-                resource_type,
-                resource_id_value,
-                agent,
-                status,
-                attributes,
-                attribute_hash,
-                resource_set,
-                provides
-            )(
-                SELECT
-                    r.environment,
-                    $3,
-                    r.resource_id,
-                    r.resource_type,
-                    r.resource_id_value,
-                    r.agent,
-                    (
-                        CASE WHEN r.status='undefined'::resourcestate
-                        THEN 'undefined'::resourcestate
-                        ELSE 'available'::resourcestate
-                        END
-                    ) AS status,
-                    r.attributes AS attributes,
-                    r.attribute_hash,
-                    r.resource_set,
-                    r.provides
-                FROM {cls.table_name()} AS r
-                WHERE r.environment=$1 AND r.model=$2 AND r.resource_set IS NOT NULL AND NOT r.resource_set=ANY($4)
-            )
-            RETURNING resource_id, resource_set
-        """
-        async with cls.get_connection(connection) as con:
-            result = await con.fetch(
-                query,
-                environment,
-                source_version,
-                destination_version,
-                updated_resource_sets | deleted_resource_sets,
-            )
-            return {str(record["resource_id"]): str(record["resource_set"]) for record in result}
-
-    @classmethod
-    async def get_resources_in_resource_sets(
+    async def get_resources_in_resource_sets_as_dto(
         cls,
         environment: uuid.UUID,
         version: int,
@@ -5484,24 +6260,32 @@ class Resource(BaseDocument):
         include_shared_resources: bool = False,
         *,
         connection: Optional[asyncpg.connection.Connection] = None,
-    ) -> abc.Mapping[ResourceIdStr, "Resource"]:
+    ) -> abc.Mapping[ResourceIdStr, m.Resource]:
         """
-        Returns the resource in the given environment and version that belong to any of the given resource sets.
+        Returns the resources (in dto format) in the given environment and version
+        that belong to any of the given resource sets.
         This method also returns the resources in the share resource set iff the include_shared_resources boolean
         is set to True.
         """
         if include_shared_resources:
-            resource_set_filter_statement = "(r.resource_set IS NULL OR r.resource_set=ANY($3))"
+            resource_set_filter_statement = "(rs.name IS NULL OR rs.name=ANY($3))"
         else:
-            resource_set_filter_statement = "r.resource_set=ANY($3)"
+            resource_set_filter_statement = "rs.name=ANY($3)"
         query = f"""
-            SELECT *
-            FROM {cls.table_name()} AS r
-            WHERE r.environment=$1 AND r.model=$2 AND {resource_set_filter_statement}
+            SELECT r.*, rs.name AS resource_set_name
+                FROM resource_set_configuration_model AS rscm
+                INNER JOIN {ResourceSet.table_name()} AS rs
+                    ON rs.environment=rscm.environment
+                    AND rs.id=rscm.resource_set
+                INNER JOIN {cls.table_name()} AS r
+                    ON r.environment=rs.environment
+                    AND r.resource_set=rs.id
+                WHERE rscm.environment=$1 AND rscm.model=$2
+                    AND {resource_set_filter_statement}
         """
         async with cls.get_connection(connection) as con:
             result = await con.fetch(query, environment, version, resource_sets)
-            return {record["resource_id"]: cls(from_postgres=True, **record) for record in result}
+            return {record["resource_id"]: m.Resource.from_postgres_record(record) for record in result}
 
     async def insert(self, connection: Optional[asyncpg.connection.Connection] = None) -> None:
         self.make_hash()
@@ -5531,70 +6315,6 @@ class Resource(BaseDocument):
             return []
         return list(self.attributes["requires"])
 
-    def to_dict(self) -> dict[str, object]:
-        self.make_hash()
-        dct = super().to_dict()
-        self.__mangle_dict(dct)
-        return dct
-
-    def to_dto(self) -> m.Resource:
-        attributes = self.attributes.copy()
-
-        if "requires" in self.attributes:
-            version = self.model
-            attributes["requires"] = [resources.Id.set_version_in_id(id, version) for id in self.attributes["requires"]]
-
-        # Due to a bug, the version field has always been present in the attributes dictionary.
-        # This bug has been fixed in the database. For backwards compatibility reason we here make sure that the
-        # version field is present in the attributes dictionary served out via the API.
-        attributes["version"] = self.model
-
-        return m.Resource(
-            environment=self.environment,
-            model=self.model,
-            resource_id=self.resource_id,
-            resource_type=self.resource_type,
-            resource_version_id=resources.Id.set_version_in_id(self.resource_id, self.model),
-            agent=self.agent,
-            attributes=attributes,
-            status=self.status,
-            resource_id_value=self.resource_id_value,
-            resource_set=self.resource_set,
-        )
-
-    async def update_persistent_state(
-        self,
-        last_deploy: datetime.datetime | None = None,
-        last_deployed_version: int | None = None,
-        last_non_deploying_status: Optional[const.NonDeployingResourceState] = None,
-        last_success: Optional[datetime.datetime] = None,
-        last_produced_events: Optional[datetime.datetime] = None,
-        last_deployed_attribute_hash: Optional[str] = None,
-        connection: Optional[asyncpg.connection.Connection] = None,
-        # TODO[#8541]: accept state.ResourceState and write blocked status as well
-        last_deploy_result: Optional[state.DeployResult] = None,
-    ) -> None:
-        """Update the data in the resource_persistent_state table"""
-        args = ArgumentCollector(2)
-
-        invalues = {
-            "last_deploy": last_deploy,
-            "last_non_deploying_status": last_non_deploying_status,
-            "last_success": last_success,
-            "last_produced_events": last_produced_events,
-            "last_deployed_attribute_hash": last_deployed_attribute_hash,
-            "last_deployed_version": last_deployed_version,
-        }
-        query_parts = [f"{k}={args(v)}" for k, v in invalues.items() if v is not None]
-        if last_deploy_result:
-            query_parts.append(f"last_deploy_result={args(last_deploy_result.name)}")
-        if not query_parts:
-            return
-        query = f"UPDATE public.resource_persistent_state SET {','.join(query_parts)} WHERE environment=$1 and resource_id=$2"
-
-        result = await self._execute_query(query, self.environment, self.resource_id, *args.args, connection=connection)
-        assert result == "UPDATE 1"
-
 
 @stable_api
 class ConfigurationModel(BaseDocument):
@@ -5610,29 +6330,25 @@ class ConfigurationModel(BaseDocument):
     :param result: The result of the deployment. Success or error.
     :param version_info: Version metadata
     :param total: The total number of resources
-    :param is_suitable_for_partial_compiles: This boolean indicates whether the model can later on be updated using a
-                                             partial compile. In other words, the value is True iff no cross resource set
-                                             dependencies exist between the resources.
+    :param pip_config: The pip configuration for this version
+    :param project_constraints: The project constraints for this version
     """
 
     __primary_key__ = ("version", "environment")
 
     version: int
     environment: uuid.UUID
-    date: Optional[datetime.datetime] = None
+    date: datetime.datetime | None = None
     partial_base: Optional[int] = None
 
-    pip_config: Optional[PipConfig] = None
+    pip_config: PipConfig | None = None
 
     released: bool = False
-    version_info: Optional[dict[str, object]] = None
-    is_suitable_for_partial_compiles: bool
+    version_info: dict[str, object] | None = None
 
     total: int = 0
 
-    # cached state for release
-    undeployable: list[ResourceIdStr] = []
-    skipped_for_undeployable: list[ResourceIdStr] = []
+    project_constraints: str | None = None
 
     def __init__(self, **kwargs: object) -> None:
         super().__init__(**kwargs)
@@ -5647,65 +6363,22 @@ class ConfigurationModel(BaseDocument):
         env_id: uuid.UUID,
         version: int,
         total: int,
-        version_info: Optional[JsonType],
-        undeployable: abc.Sequence[ResourceIdStr],
-        skipped_for_undeployable: abc.Sequence[ResourceIdStr],
+        version_info: JsonType | None,
         partial_base: int,
-        pip_config: Optional[PipConfig],
-        updated_resource_sets: abc.Set[str],
-        deleted_resource_sets: abc.Set[str],
-        connection: Optional[Connection] = None,
+        pip_config: PipConfig | None,
+        connection: Connection | None = None,
+        project_constraints: str | None = None,
     ) -> "ConfigurationModel":
         """
-        Create and insert a new configurationmodel that is the result of a partial compile. The new ConfigurationModel will
-        contain all the undeployables and skipped_for_undeployables present in the partial_base version that are not part of
-        the partial compile, i.e. not present in rids_in_partial_compile.
+        Create and insert a new configurationmodel that is the result of a partial compile on the partial_base version.
         """
         query = f"""
             WITH base_version_exists AS (
                 SELECT EXISTS(
                     SELECT 1
                     FROM {cls.table_name()} AS c1
-                    WHERE c1.environment=$1 AND c1.version=$8
+                    WHERE c1.environment=$1 AND c1.version=$6
                 ) AS base_version_found
-            ),
-            rids_undeployable_base_version AS (
-                SELECT t.rid
-                FROM (
-                    SELECT DISTINCT unnest(c2.undeployable) AS rid
-                    FROM {cls.table_name()} AS c2
-                    WHERE c2.environment=$1 AND c2.version=$8
-                ) AS t(rid)
-                WHERE (
-                    EXISTS (
-                        SELECT 1
-                        FROM {Resource.table_name()} AS r
-                        WHERE r.environment=$1
-                            AND r.model=$8
-                            AND r.resource_id=t.rid
-                            -- Keep only resources that belong to the shared resource set or a resource set that was not updated
-                            AND (r.resource_set IS NULL OR NOT r.resource_set=ANY($9))
-                    )
-                )
-            ),
-            rids_skipped_for_undeployable_base_version AS (
-                SELECT t.rid
-                FROM(
-                    SELECT DISTINCT unnest(c3.skipped_for_undeployable) AS rid
-                    FROM {cls.table_name()} AS c3
-                    WHERE c3.environment=$1 AND c3.version=$8
-                ) AS t(rid)
-                WHERE (
-                    EXISTS (
-                        SELECT 1
-                        FROM {Resource.table_name()} AS r
-                        WHERE r.environment=$1
-                            AND r.model=$8
-                            AND r.resource_id=t.rid
-                            -- Keep resources that belong to the shared resource set or a resource set that was not updated
-                            AND (r.resource_set IS NULL OR NOT r.resource_set=ANY($9))
-                    )
-                )
             )
             INSERT INTO {cls.table_name()}(
                 environment,
@@ -5713,49 +6386,18 @@ class ConfigurationModel(BaseDocument):
                 date,
                 total,
                 version_info,
-                undeployable,
-                skipped_for_undeployable,
                 partial_base,
-                is_suitable_for_partial_compiles,
-                pip_config
+                pip_config,
+                project_constraints
             ) VALUES(
                 $1,
                 $2,
                 $3,
                 $4,
                 $5,
-                (
-                    SELECT coalesce(array_agg(rid), '{{}}')
-                    FROM (
-                        -- Undeployables in previous version of the model that are not part of the partial compile.
-                        (
-                            SELECT rid FROM rids_undeployable_base_version AS undepl
-                        )
-                        UNION
-                        -- Undeployables part of the partial compile.
-                        (
-                            SELECT DISTINCT rid FROM unnest($6::varchar[]) AS undeploy_filtered_new(rid)
-                        )
-                    ) AS all_undeployable
-                ),
-                (
-                    SELECT coalesce(array_agg(rid), '{{}}')
-                    FROM (
-                        -- skipped_for_undeployables in previous version of the model that are not part of the partial
-                        -- compile.
-                        (
-                            SELECT skipped.rid FROM rids_skipped_for_undeployable_base_version AS skipped
-                        )
-                        UNION
-                        -- Skipped_for_undeployables part of the partial compile.
-                        (
-                            SELECT DISTINCT rid FROM unnest($7::varchar[]) AS skipped_filtered_new(rid)
-                        )
-                    ) AS all_skipped
-                ),
-                $8,
-                True,
-                $10::jsonb
+                $6,
+                $7::jsonb,
+                $8
             )
             RETURNING
                 (SELECT base_version_found FROM base_version_exists LIMIT 1) AS base_version_found,
@@ -5764,27 +6406,23 @@ class ConfigurationModel(BaseDocument):
                 date,
                 total,
                 version_info,
-                undeployable,
-                skipped_for_undeployable,
                 partial_base,
                 released,
-                is_suitable_for_partial_compiles,
                 pip_config
         """
         async with cls.get_connection(connection) as con:
-            result = await con.fetchrow(
-                query,
-                env_id,
-                version,
-                datetime.datetime.now().astimezone(),
-                total,
-                cls._get_value(version_info),
-                undeployable,
-                skipped_for_undeployable,
-                partial_base,
-                updated_resource_sets | deleted_resource_sets,
-                cls._get_value(pip_config),
-            )
+            with pyformance.timer("sql.configuration_model.create_for_partial_compile").time():
+                result = await con.fetchrow(
+                    query,
+                    env_id,
+                    version,
+                    datetime.datetime.now().astimezone(),
+                    total,
+                    cls._get_value(version_info),
+                    partial_base,
+                    cls._get_value(pip_config),
+                    project_constraints,
+                )
             # Make mypy happy
             assert result is not None
             if not result["base_version_found"]:
@@ -5820,7 +6458,7 @@ class ConfigurationModel(BaseDocument):
         if offset is not None:
             offset = int(offset)
 
-        (filterstr, values) = cls._get_composed_filter(col_name_prefix="c", offset=1, **query)
+        filterstr, values = cls._get_composed_filter(col_name_prefix="c", offset=1, **query)
         values = values
         where_statement = f"WHERE {filterstr} " if filterstr else ""
         order_by_statement = f"ORDER BY {order_by_column} {order} " if order_by_column else ""
@@ -5935,12 +6573,18 @@ class ConfigurationModel(BaseDocument):
         """
         Returns a list of all agents that have resources defined in this configuration model
         """
-        (filter_statement, values) = cls._get_composed_filter(environment=environment, model=version)
-        query = "SELECT DISTINCT agent FROM " + Resource.table_name() + " WHERE " + filter_statement
+        query = f"""
+            SELECT DISTINCT agent
+            FROM {Resource.table_name()} AS r
+            INNER JOIN resource_set_configuration_model AS rscm
+                ON r.environment=rscm.environment
+                AND r.resource_set=rscm.resource_set
+            WHERE r.environment=$1 AND rscm.model=$2
+            """
         result = []
         async with cls.get_connection(connection) as con:
             async with con.transaction():
-                async for record in con.cursor(query, *values):
+                async for record in con.cursor(query, environment, version):
                     result.append(record["agent"])
         return result
 
@@ -5964,8 +6608,21 @@ class ConfigurationModel(BaseDocument):
         async with self.get_connection(connection=connection) as con:
             # Delete of compile record triggers cascading delete report table
             await Compile.delete_all(environment=self.environment, version=self.version, connection=con)
-            await Code.delete_all(environment=self.environment, version=self.version, connection=con)
-            await DryRun.delete_all(environment=self.environment, model=self.version, connection=con)
+            await DryRun.delete_dryruns(environment=self.environment, model=self.version, connection=con)
+
+            # When deleting a model version, removing its rows from ConfigurationModelModules means it no longer uses
+            # these specific modules versions. These modules versions might still be used by other cm versions, which
+            # means we can only remove entries from InmantaModule (and by extension from ModuleFiles) when there is no
+            # model version using them anymore.
+            await AgentModules.delete_version(environment=self.environment, model_version=self.version, connection=con)
+            await ConfigurationModelModules.delete_version(
+                environment=self.environment, model_version=self.version, connection=con
+            )
+            # As per the docstring, don't rely on PostgreSQL cascading delete. Instead, we first delete
+            # entries that reference InmantaModules first, and only then the InmantaModules themselves.
+            await ModuleFiles.delete_unused(environment=self.environment, connection=con)
+            await InmantaModule.delete_unused(environment=self.environment, connection=con)
+
             await UnknownParameter.delete_all(environment=self.environment, version=self.version, connection=con)
             await self._execute_query(
                 "DELETE FROM public.resourceaction_resource WHERE environment=$1 AND resource_version=$2",
@@ -5974,7 +6631,7 @@ class ConfigurationModel(BaseDocument):
                 connection=con,
             )
             await ResourceAction.delete_all(environment=self.environment, version=self.version, connection=con)
-            await Resource.delete_all(environment=self.environment, model=self.version, connection=con)
+            await ResourceSet.clear_resource_sets_in_version(environment=self.environment, version=self.version, connection=con)
             await self.delete(connection=con)
 
             # Delete facts when the resources in this version are the only
@@ -5987,227 +6644,14 @@ class ConfigurationModel(BaseDocument):
                     NOT EXISTS(
                         SELECT 1
                         FROM {Resource.table_name()} r
-                        WHERE p.resource_id=r.resource_id
+                        WHERE p.environment=r.environment
+                        AND p.resource_id=r.resource_id
                     )
                 )
                 """,
                 self.environment,
                 connection=con,
             )
-
-    def get_undeployable(self) -> list[ResourceIdStr]:
-        """
-        Returns a list of resource ids (NOT resource version ids) of resources with an undeployable state
-        """
-        return self.undeployable
-
-    def get_skipped_for_undeployable(self) -> list[ResourceIdStr]:
-        """
-        Returns a list of resource ids (NOT resource version ids)
-        of resources which should get a skipped_for_undeployable state
-        """
-        return self.skipped_for_undeployable
-
-    @classmethod
-    async def get_last_deployed_and_neg_increment(
-        cls, environment: uuid.UUID, version: int, *, connection: Optional[Connection] = None
-    ) -> tuple[set[ResourceIdStr], dict[ResourceIdStr, datetime.datetime]]:
-        outset, negative, last_deployed = await cls.get_increment_and_last_deployed(environment, version, connection=connection)
-        return negative, last_deployed
-
-    @classmethod
-    async def get_increment(
-        cls, environment: uuid.UUID, version: int, *, connection: Optional[Connection] = None
-    ) -> tuple[set[ResourceIdStr], set[ResourceIdStr]]:
-        outset, negative, last_deployed = await cls.get_increment_and_last_deployed(environment, version, connection=connection)
-        return outset, negative
-
-    @classmethod
-    async def get_increment_and_last_deployed(
-        cls, environment: uuid.UUID, version: int, *, connection: Optional[Connection] = None
-    ) -> tuple[set[ResourceIdStr], set[ResourceIdStr], dict[ResourceIdStr, datetime.datetime]]:
-        """
-        Find resources incremented by this version compared to deployment state transitions per resource
-
-        available -> next version
-        not present -> increment
-        skipped -> increment
-        unavailable -> increment
-        error -> increment
-        Deployed and same hash -> not increment
-        deployed and different hash -> increment
-
-        We return a lot of data to not have to repeat the main query for different datapaths as a triple consisting of:
-        - outset: resources that require a deploy (e.g. different hash / responding to an event...)
-        - negative: resources that do not require a deploy
-        - last_deployed: mapping of rid -> last_deploy
-        """
-        # Depends on deploying
-        projection_a_resource: list[typing.LiteralString] = [
-            "resource_id",
-            "attribute_hash",
-            "status",
-        ]
-        projection_a_state: list[typing.LiteralString] = [
-            "last_success",
-            "last_produced_events",
-            "last_deployed_attribute_hash",
-            "last_non_deploying_status",
-            "last_deploy",
-        ]
-        projection_a_attributes: list[typing.LiteralString] = ["requires", const.RESOURCE_ATTRIBUTE_SEND_EVENTS]
-        projection: list[typing.LiteralString] = ["resource_id", "status", "attribute_hash"]
-
-        # get resources for agent
-        resources = await Resource.get_resources_for_version_raw_with_persistent_state(
-            environment,
-            version,
-            projection=projection_a_resource,
-            projection_persistent=projection_a_state,
-            project_attributes=projection_a_attributes,
-            connection=connection,
-        )
-
-        # to increment
-        increment: list[abc.Mapping[str, object]] = []
-        not_increment: list[abc.Mapping[str, object]] = []
-        # todo in this version
-        work: list[abc.Mapping[str, object]] = [r for r in resources if r["status"] not in UNDEPLOYABLE_NAMES]
-
-        # start with outstanding events
-        id_to_resource = {r["resource_id"]: r for r in resources}
-        id_to_resources_all = id_to_resource
-        next: list[abc.Mapping[str, object]] = []
-        for resource in work:
-            in_increment = False
-            status = resource["last_non_deploying_status"]
-            if status in [const.ResourceState.failed.name, ResourceState.skipped.name]:
-                # Shortcut on easy includes
-                increment.append(resource)
-                continue
-            # Now outstanding events
-            last_success = resource["last_success"] or DATETIME_MIN_UTC
-            for req in resource["requires"]:
-                req_res = id_to_resource[req]
-                assert req_res is not None  # todo
-                last_produced_events = req_res["last_produced_events"]
-                if (
-                    last_produced_events is not None
-                    and last_produced_events > last_success
-                    and req_res[const.RESOURCE_ATTRIBUTE_SEND_EVENTS]
-                ):
-                    in_increment = True
-                    break
-
-            if in_increment:
-                increment.append(resource)
-            else:
-                next.append(resource)
-        work = next
-
-        # get versions
-        query = f"SELECT version FROM {cls.table_name()} WHERE environment=$1 AND released=true ORDER BY version DESC"
-        values = [cls._get_value(environment)]
-        version_records = await cls._fetch_query(query, *values, connection=connection)
-
-        versions = [record["version"] for record in version_records]
-
-        for version in versions:
-            # todo in next version
-            next = []
-
-            vresources = await Resource.get_resources_for_version_raw(environment, version, projection, connection=connection)
-            id_to_resource = {r["resource_id"]: r for r in vresources}
-
-            for res in work:
-                # not present -> increment
-                if res["resource_id"] not in id_to_resource:
-                    increment.append(res)
-                    continue
-
-                ores = id_to_resource[res["resource_id"]]
-
-                status = ores["status"]
-                # available -> next version
-                if status == ResourceState.available.name:
-                    next.append(res)
-
-                # deploying
-                # same hash -> next version
-                # different hash -> increment
-                elif status == ResourceState.deploying.name:
-                    if res["attribute_hash"] == ores["attribute_hash"]:
-                        next.append(res)
-                    else:
-                        increment.append(res)
-
-                # -> increment
-                elif status in [
-                    ResourceState.failed.name,
-                    ResourceState.cancelled.name,
-                    ResourceState.skipped_for_undefined.name,
-                    ResourceState.undefined.name,
-                    ResourceState.skipped.name,
-                    ResourceState.unavailable.name,
-                ]:
-                    increment.append(res)
-
-                elif status == ResourceState.deployed.name:
-                    if res["attribute_hash"] == ores["attribute_hash"]:
-                        #  Deployed and same hash -> not increment
-                        not_increment.append(res)
-                    else:
-                        # Deployed and different hash -> increment
-                        increment.append(res)
-                else:
-                    LOGGER.warning("Resource in unexpected state: %s, %s", ores["status"], ores["resource_version_id"])
-                    increment.append(res)
-
-            work = next
-            if not work:
-                break
-        if work:
-            increment.extend(work)
-
-        negative: set[ResourceIdStr] = {res["resource_id"] for res in not_increment}
-
-        # patch up the graph
-        # 1-include stuff for send-events.
-        # 2-adapt requires/provides to get closured set
-
-        outset: set[ResourceIdStr] = {res["resource_id"] for res in increment}
-        original_provides: dict[str, list[ResourceIdStr]] = defaultdict(list)
-        send_events: set[ResourceIdStr] = set()
-
-        # build lookup tables
-        for res in resources:
-            for req in res["requires"]:
-                original_provides[req].append(res["resource_id"])
-            if res[const.RESOURCE_ATTRIBUTE_SEND_EVENTS]:
-                send_events.add(res["resource_id"])
-
-        # recursively include stuff potentially receiving events from nodes in the increment
-        increment_work: list[ResourceIdStr] = list(outset)
-        done: set[ResourceIdStr] = set()
-        while increment_work:
-            current: ResourceIdStr = increment_work.pop()
-            if current not in send_events:
-                # not sending events, so no receivers
-                continue
-
-            if current in done:
-                continue
-            done.add(current)
-
-            provides = original_provides[current]
-            increment_work.extend(provides)
-            outset.update(provides)
-            negative.difference_update(provides)
-
-        last_deployed: dict[ResourceIdStr, datetime.datetime] = {
-            rid: r["last_deploy"] for rid, r in id_to_resources_all.items()
-        }
-        return outset, negative, last_deployed
 
     async def recalculate_total(self, connection: Optional[asyncpg.connection.Connection] = None) -> None:
         """
@@ -6218,8 +6662,11 @@ class ConfigurationModel(BaseDocument):
             UPDATE {self.table_name()} AS c_outer
             SET total=(
                 SELECT COUNT(*)
-                FROM {self.table_name()} AS c INNER JOIN {Resource.table_name()} AS r
-                     ON c.environment = r.environment AND c.version=r.model
+                FROM {self.table_name()} AS c
+                INNER JOIN resource_set_configuration_model AS rscm
+                    ON c.environment=rscm.environment AND c.version=rscm.model
+                INNER JOIN {Resource.table_name()} AS r
+                    ON rscm.environment=r.environment AND rscm.resource_set=r.resource_set
                 WHERE c.environment=$1 AND c.version=$2
             )
             WHERE c_outer.environment=$1 AND c_outer.version=$2
@@ -6231,74 +6678,32 @@ class ConfigurationModel(BaseDocument):
         self.total = new_total
 
 
-class Code(BaseDocument):
+@dataclasses.dataclass(frozen=True)
+class DryRunResult:
     """
-    A code deployment
+    The result of one resource in a dry run.
 
-    :param environment: The environment this code belongs to
-    :param version: The version of configuration model it belongs to
-    :param resource: The resource type this code belongs to
-    :param sources: The source code of plugins (phasing out)  form:
-        {code_hash:(file_name, provider.__module__, source_code, [req])}
-    :param requires: Python requires for the source code above
-    :param source_refs: file hashes refering to files in the file store
-        {code_hash:(file_name, provider.__module__, [req])}
+    :param resource_id: The id of the resource, without version.
+    :param changes: The changes the handler reported: the current and desired value of each changed attribute.
+    :param diff_status: Why the resource was not dry-run, or None when its handler ran.
     """
 
-    __primary_key__ = ("environment", "resource", "version")
-
-    environment: uuid.UUID
-    resource: str
-    version: int
-    source_refs: Optional[dict[str, tuple[str, str, list[str]]]] = None
-
-    @classmethod
-    async def get_version(cls, environment: uuid.UUID, version: int, resource: str) -> Optional["Code"]:
-        codes = await cls.get_list(environment=environment, version=version, resource=resource)
-        if len(codes) == 0:
-            return None
-
-        return codes[0]
-
-    @classmethod
-    async def get_versions(cls, environment: uuid.UUID, version: int) -> list["Code"]:
-        codes = await cls.get_list(environment=environment, version=version)
-        return codes
-
-    @classmethod
-    async def copy_versions(
-        cls,
-        environment: uuid.UUID,
-        old_version: int,
-        new_version: int,
-        *,
-        connection: Optional[asyncpg.connection.Connection] = None,
-    ) -> None:
-        """
-        Copy all code for one model version to another.
-        """
-        query: str = f"""
-            INSERT INTO {cls.table_name()} (environment, resource, version, source_refs)
-            SELECT environment, resource, $1, source_refs
-            FROM {cls.table_name()}
-            WHERE environment=$2 AND version=$3
-        """
-        await cls._execute_query(
-            query, cls._get_value(new_version), cls._get_value(environment), cls._get_value(old_version), connection=connection
-        )
+    resource_id: ResourceIdStr
+    changes: abc.Mapping[str, abc.Mapping[str, object]]
+    diff_status: Optional[m.ResourceDiffStatus] = None
 
 
 class DryRun(BaseDocument):
     """
-    A dryrun of a model version
+    A dryrun of a model version. The result of each resource is stored in its own row of the dryrun_resource table.
 
     :param id: The id of this dryrun
     :param environment: The environment this code belongs to
     :param model: The configuration model
     :param date: The date the run was requested
-    :param resource_total: The number of resources that do a dryrun for
-    :param resource_todo: The number of resources left to do
-    :param resources: Changes for each of the resources in the version
+    :param total: The number of resources that do a dryrun for
+    :param resource_filter: The resource filter the dryrun was triggered with. None when it was triggered without one.
+    :param context: The context the caller attached to the dryrun. None when it was triggered without one.
     """
 
     __primary_key__ = ("id",)
@@ -6308,39 +6713,108 @@ class DryRun(BaseDocument):
     model: int
     date: datetime.datetime
     total: int = 0
-    todo: int = 0
-    resources: dict[str, object] = {}
+    resource_filter: Optional[dict[str, object]] = None
+    context: Optional[dict[str, object]] = None
 
     @classmethod
-    async def update_resource(cls, dryrun_id: uuid.UUID, resource_id: ResourceVersionIdStr, dryrun_data: JsonType) -> None:
+    async def add_results(
+        cls,
+        dryrun_id: uuid.UUID,
+        results: abc.Sequence[DryRunResult],
+        connection: Optional[asyncpg.connection.Connection] = None,
+    ) -> None:
         """
-        Register a resource update with a specific query that sets the dryrun_data and decrements the todo counter, only
-        if the resource has not been saved yet.
+        Store the results of the given resources. A resource that already has a result keeps it. Results for a dry run
+        that was deleted in the meantime are dropped, without aborting the transaction of the given connection.
         """
-        jsonb_key = uuid.uuid5(dryrun_id, resource_id)
-        query = (
-            "UPDATE "
-            + cls.table_name()
-            + " SET todo = todo - 1, resources=jsonb_set(resources, $1::text[], $2) "
-            + "WHERE id=$3 and NOT resources ? $4"
+        query = """
+            INSERT INTO public.dryrun_resource (dryrun_id, resource_id, changes, diff_status)
+            SELECT $1, r.resource_id, r.changes, r.diff_status
+            FROM unnest($2::varchar[], $3::jsonb[], $4::varchar[]) AS r(resource_id, changes, diff_status)
+            ON CONFLICT (dryrun_id, resource_id) DO NOTHING
+        """
+        async with cls.get_connection(connection) as con:
+            try:
+                # A savepoint when the connection is already in a transaction, so the failed insert doesn't abort it
+                async with con.transaction():
+                    await con.execute(
+                        query,
+                        dryrun_id,
+                        [result.resource_id for result in results],
+                        [json_encode(result.changes) for result in results],
+                        [result.diff_status.value if result.diff_status is not None else None for result in results],
+                    )
+            except asyncpg.ForeignKeyViolationError:
+                LOGGER.debug("Dropping the results of dryrun %s, because it was deleted", dryrun_id)
+
+    @classmethod
+    async def get_results(
+        cls, dryrun_id: uuid.UUID, connection: Optional[asyncpg.connection.Connection] = None
+    ) -> list[DryRunResult]:
+        """
+        Return the results stored so far for the given dry run, ordered by resource id.
+        """
+        records = await cls._fetch_query(
+            """
+            SELECT resource_id, changes, diff_status
+            FROM public.dryrun_resource
+            WHERE dryrun_id=$1
+            ORDER BY resource_id
+            """,
+            dryrun_id,
+            connection=connection,
         )
-        values = [
-            cls._get_value([jsonb_key]),
-            cls._get_value(dryrun_data),
-            cls._get_value(dryrun_id),
-            cls._get_value(jsonb_key),
+        return [
+            DryRunResult(
+                resource_id=ResourceIdStr(cast(str, record["resource_id"])),
+                changes=cast(abc.Mapping[str, abc.Mapping[str, object]], record["changes"]),
+                diff_status=m.ResourceDiffStatus(record["diff_status"]) if record["diff_status"] is not None else None,
+            )
+            for record in records
         ]
-        await cls._execute_query(query, *values)
 
     @classmethod
-    async def create(cls, environment: uuid.UUID, model: int, total: int, todo: int) -> "DryRun":
+    async def delete_dryruns(
+        cls,
+        environment: uuid.UUID,
+        model: Optional[int] = None,
+        connection: Optional[asyncpg.connection.Connection] = None,
+    ) -> None:
+        """
+        Delete the dry runs of the given environment, or only those of the given model version, and their results. The
+        results are deleted explicitly, like the other environment cleanup. The FK cascade only covers other deletes.
+        """
+        model_filter = "AND model=$2" if model is not None else ""
+        values: list[object] = [environment] if model is None else [environment, model]
+        async with cls.get_connection(connection) as con:
+            await cls._execute_query(
+                f"""
+                DELETE FROM public.dryrun_resource
+                WHERE dryrun_id IN (SELECT id FROM {cls.table_name()} WHERE environment=$1 {model_filter})
+                """,
+                *values,
+                connection=con,
+            )
+            await cls._execute_query(
+                f"DELETE FROM {cls.table_name()} WHERE environment=$1 {model_filter}", *values, connection=con
+            )
+
+    @classmethod
+    async def create(
+        cls,
+        environment: uuid.UUID,
+        model: int,
+        total: int,
+        resource_filter: Optional[abc.Mapping[str, object]] = None,
+        context: Optional[abc.Mapping[str, object]] = None,
+    ) -> "DryRun":
         obj = cls(
             environment=environment,
             model=model,
             date=datetime.datetime.now().astimezone(),
-            resources={},
             total=total,
-            todo=todo,
+            resource_filter=dict(resource_filter) if resource_filter is not None else None,
+            context=dict(context) if context is not None else None,
         )
         await obj.insert()
         return obj
@@ -6348,48 +6822,58 @@ class DryRun(BaseDocument):
     @classmethod
     async def list_dryruns(
         cls,
-        order_by_column: Optional[str] = None,
-        order: str = "ASC",
-        **query: object,
+        environment: Optional[uuid.UUID] = None,
+        model: Optional[int] = None,
+        dryrun_id: Optional[uuid.UUID] = None,
+        *,
+        order_by_id: bool = False,
+        connection: Optional[asyncpg.connection.Connection] = None,
     ) -> list[m.DryRun]:
-        records = await cls.get_list_with_columns(
-            order_by_column=order_by_column,
-            order=order,
-            columns=["id", "environment", "model", "date", "total", "todo"],
-            limit=None,
-            offset=None,
-            no_obj=None,
-            connection=None,
-            lock=None,
-            **query,
+        """
+        Return the dry runs that match all given filters, newest first, or ordered by id when order_by_id is set. The todo
+        count of each dry run is its total minus the number of results stored for it.
+        """
+        filters: list[str] = []
+        values: list[object] = []
+        for column, value in (("environment", environment), ("model", model), ("id", dryrun_id)):
+            if value is not None:
+                values.append(value)
+                filters.append(f"d.{column}=${len(values)}")
+        where_clause = f"WHERE {' AND '.join(filters)}" if filters else ""
+        records = await cls._fetch_query(
+            f"""
+            SELECT
+                d.id,
+                d.environment,
+                d.model,
+                d.date,
+                d.total,
+                d.resource_filter,
+                d.context,
+                d.total - (SELECT count(*) FROM public.dryrun_resource AS r WHERE r.dryrun_id=d.id) AS todo
+            FROM {cls.table_name()} AS d
+            {where_clause}
+            ORDER BY {"d.id" if order_by_id else "d.date DESC"}
+            """,
+            *values,
+            connection=connection,
         )
-        return [
-            m.DryRun(
-                id=record.id,
-                environment=record.environment,
-                model=record.model,
-                date=record.date,
-                total=record.total,
-                todo=record.todo,
-            )
-            for record in records
-        ]
+        return [m.DryRun.model_validate(dict(record)) for record in records]
 
-    def to_dict(self) -> JsonType:
-        dict_result = BaseDocument.to_dict(self)
-        resources = {r["id"]: r for r in dict_result["resources"].values()}
-        dict_result["resources"] = resources
-        return dict_result
-
-    def to_dto(self) -> m.DryRun:
-        return m.DryRun(
-            id=self.id,
-            environment=self.environment,
-            model=self.model,
-            date=self.date,
-            total=self.total,
-            todo=self.todo,
-        )
+    @classmethod
+    async def get_dryrun(
+        cls,
+        environment: uuid.UUID,
+        dryrun_id: uuid.UUID,
+        model: Optional[int] = None,
+        connection: Optional[asyncpg.connection.Connection] = None,
+    ) -> Optional[m.DryRun]:
+        """
+        Return the given dry run of the given environment, or None if it doesn't exist. When model is set, the dry run
+        must also belong to that model version.
+        """
+        dryruns = await cls.list_dryruns(environment=environment, model=model, dryrun_id=dryrun_id, connection=connection)
+        return dryruns[0] if dryruns else None
 
 
 class Notification(BaseDocument):
@@ -6407,6 +6891,7 @@ class Notification(BaseDocument):
                 For example a compile related problem should have the uri: `/api/v2/compilereport/<compile_id>`
     :param read: Whether the notification was read or not
     :param cleared: Whether the notification was cleared or not
+    :param compile_id: The id of the compile related to this notification, if any
     """
 
     __primary_key__ = ("id", "environment")
@@ -6418,6 +6903,7 @@ class Notification(BaseDocument):
     message: str
     severity: const.NotificationSeverity = const.NotificationSeverity.message
     uri: Optional[str] = None
+    compile_id: Optional[uuid.UUID] = None
     read: bool = False
     cleared: bool = False
 
@@ -6427,7 +6913,11 @@ class Notification(BaseDocument):
         LOGGER.info("Cleaning up notifications")
         query = f"""
                    WITH non_halted_envs AS (
-                       SELECT id, (COALESCE((settings->>'notification_retention')::int, $1)) AS retention_days
+                       SELECT
+                           id,
+                           (
+                               COALESCE((settings->'settings'->'notification_retention'->>'value')::int, $1)
+                           ) AS retention_days
                        FROM {Environment.table_name()}
                        WHERE NOT halted
                    )
@@ -6449,6 +6939,7 @@ class Notification(BaseDocument):
             cleared=self.cleared,
             uri=self.uri,
             environment=self.environment,
+            compile_id=self.compile_id,
         )
 
 
@@ -6459,8 +6950,8 @@ class EnvironmentMetricsGauge(BaseDocument):
     :param environment: the environment to which this metric is related
     :param metric_name: The name of the metric
     :param timestamp: The timestamps at which a new record is created
-    :category: The name of the group/category this metric represents (e.g. red if grouped by color).
-               __None__ iff metrics of this type are not divided in groups.
+    :param category: The name of the group/category this metric represents (e.g. red if grouped by color).
+                     __None__ iff metrics of this type are not divided in groups.
     :param count: the counter for the metric for the given timestamp
     """
 
@@ -6479,8 +6970,8 @@ class EnvironmentMetricsTimer(BaseDocument):
 
     :param environment: the environment to which this metric is related
     :param metric_name: The name of the metric
-    :category: The name of the group/category this metric represents (e.g. red if grouped by color).
-               __None__ iff metrics of this type are not divided in groups.
+    :param category: The name of the group/category this metric represents (e.g. red if grouped by color).
+                     __None__ iff metrics of this type are not divided in groups.
     :param timestamp: The timestamps at which a new record is created
     :param count: the number of occurrences of the monitored event in the interval [previous.timestamp, self.timestamp[
     :param value: the sum of the values of the metric for each occurrence in the interval [previous.timestamp, self.timestamp[
@@ -6505,6 +6996,7 @@ class User(BaseDocument):
     username: str
     password_hash: str
     auth_method: AuthMethod
+    is_admin: bool = False
 
     @classmethod
     def table_name(cls) -> str:
@@ -6514,7 +7006,153 @@ class User(BaseDocument):
         return "inmanta_user"
 
     def to_dao(self) -> m.User:
-        return m.User(username=self.username, auth_method=self.auth_method)
+        return m.User(username=self.username, auth_method=self.auth_method, is_admin=self.is_admin)
+
+    @classmethod
+    async def set_is_admin(cls, username: str, is_admin: bool) -> None:
+        query = f"UPDATE {cls.table_name()} SET is_admin=$1 WHERE username=$2 RETURNING 1"
+        result = await cls._fetch_query(query, is_admin, username)
+        if not result:
+            # No user exists with the given username
+            raise KeyError()
+
+    @classmethod
+    async def list_users_with_roles(cls) -> list[m.UserWithRoles]:
+        query = f"""
+            SELECT
+                u.username,
+                u.auth_method,
+                u.is_admin,
+                role_a.environment AS role_environment,
+                r.name AS role_name
+            FROM {cls.table_name()} AS u
+                LEFT JOIN role_assignment AS role_a ON role_a.user_id=u.id
+                LEFT JOIN {Role.table_name()} AS r ON r.id=role_a.role_id
+            ORDER BY u.username ASC, role_a.environment ASC, r.name ASC
+        """
+        async with cls.get_connection() as con:
+            records = await con.fetch(query)
+        result = {}
+        for username, group_elem_iterator in itertools.groupby(records, lambda r: r["username"]):
+            records_for_group = list(group_elem_iterator)
+            roles: dict[uuid.UUID, list[str]] = {}
+            for record in records_for_group:
+                if record["role_environment"] is not None and record["role_name"] is not None:
+                    if record["role_environment"] in roles:
+                        roles[record["role_environment"]].append(record["role_name"])
+                    else:
+                        roles[record["role_environment"]] = [record["role_name"]]
+            result[username] = m.UserWithRoles(
+                username=records_for_group[0]["username"],
+                auth_method=records_for_group[0]["auth_method"],
+                is_admin=records_for_group[0]["is_admin"],
+                roles=roles,
+            )
+        return list(result.values())
+
+
+class RoleStillAssignedException(Exception):
+    """
+    The role is still assigned to a user.
+    """
+
+
+class CannotAssignRoleException(Exception):
+    """
+    Role cannot be assigned to user.
+    """
+
+
+class Role(BaseDocument):
+
+    __primary_key__ = ("id", "name")
+
+    id: uuid.UUID
+    name: str
+
+    @classmethod
+    async def assign_role_to_user(cls, username: str, environment: uuid.UUID, role: str) -> None:
+        """
+        Assign the given role to the given user.
+        """
+        assign_role_query = f"""
+            INSERT INTO public.role_assignment(user_id, environment, role_id)
+            VALUES(
+                (SELECT id FROM {User.table_name()} WHERE username=$1),
+                $2,
+                (SELECT id FROM {cls.table_name()} WHERE name=$3)
+            )
+        """
+        try:
+            await cls._execute_query(assign_role_query, username, environment, role)
+        except (asyncpg.NotNullViolationError, asyncpg.ForeignKeyViolationError):
+            raise CannotAssignRoleException()
+
+    @classmethod
+    async def unassign_role_from_user(cls, username: str, environment: uuid.UUID, role: str) -> None:
+        """
+        Unassign the given role from the given user.
+        """
+        unassign_role_query = f"""
+            DELETE FROM public.role_assignment
+            WHERE user_id=(SELECT id FROM {User.table_name()} WHERE username=$1)
+                  AND environment=$2
+                  AND role_id=(SELECT id FROM {cls.table_name()} WHERE name=$3)
+            RETURNING *
+        """
+        result = await cls._fetchrow(unassign_role_query, username, environment, role)
+        if result is None:
+            raise KeyError()
+
+    @classmethod
+    async def get_roles_for_user(cls, username: str) -> m.RoleAssignmentsPerEnvironment:
+        query = f"""
+            SELECT ras.environment, rol.name
+            FROM {User.table_name()} AS u
+                INNER JOIN public.role_assignment AS ras ON u.id=ras.user_id
+                INNER JOIN {cls.table_name()} AS rol ON ras.role_id=rol.id
+            WHERE u.username=$1
+            ORDER BY ras.environment, rol.name
+        """
+        assignments: dict[uuid.UUID, list[str]] = {}
+        for record in await cls._fetch_query(query, username):
+            if record["environment"] in assignments:
+                assignments[record["environment"]].append(record["name"])
+            else:
+                assignments[record["environment"]] = [record["name"]]
+        return m.RoleAssignmentsPerEnvironment(assignments=assignments)
+
+    @classmethod
+    async def ensure_roles(cls, roles: Sequence[str]) -> None:
+        """
+        Insert the given roles into the role table if they don't exist yet.
+        """
+        values_str = ",\n".join(f"(${1 + (i * 2)}, ${2 + (i * 2)})" for i in range(len(roles)))
+        query = f"""
+            INSERT INTO {cls.table_name()}(id, name)
+            VALUES {values_str}
+            ON CONFLICT DO NOTHING
+        """
+        value_pairs = [(uuid.uuid4(), role) for role in roles]
+        values = list(itertools.chain.from_iterable(value_pairs))
+        await cls._execute_query(query, *values)
+
+    @classmethod
+    async def delete_role(cls, name: str) -> None:
+        query = f"""
+           DELETE FROM {cls.table_name()} AS rol
+           WHERE name=$1
+           returning *
+        """
+        try:
+            result = await cls._fetchrow(query, name)
+        except (asyncpg.ForeignKeyViolationError, asyncpg.RestrictViolationError):
+            # Role is still assigned to a certain user
+            raise RoleStillAssignedException()
+        else:
+            if result is None:
+                # Role doesn't exist
+                raise KeyError()
 
 
 class DiscoveredResource(BaseDocument):
@@ -6523,21 +7161,117 @@ class DiscoveredResource(BaseDocument):
     :param discovered_resource_id: The id of the resource
     :param discovery_resource_id: The id of the discovery resource responsible for discovering this resource
     :param values: The values associated with the discovered_resource
+    :param discovered_at: When this resource was discovered
     """
 
     environment: uuid.UUID
     discovered_at: datetime.datetime
+
     discovered_resource_id: ResourceIdStr
-    discovery_resource_id: Optional[ResourceIdStr]
+    agent: str
+    resource_type: ResourceType
+    resource_id_value: str
+
+    discovery_resource_id: ResourceIdStr
     values: dict[str, object]
 
     __primary_key__ = ("environment", "discovered_resource_id")
 
-    def to_dto(self) -> m.DiscoveredResource:
-        return m.DiscoveredResource(
+    @classmethod
+    def from_dto(cls, dto: m.DiscoveredResourceInput, environment: uuid.UUID) -> "DiscoveredResource":
+        """Build a DAO from the DTO the API received."""
+        parsed_id: resources.Id = resources.Id.parse_id(dto.discovered_resource_id)
+        return cls(
+            discovered_resource_id=dto.discovered_resource_id,
+            resource_type=parsed_id.entity_type,
+            agent=parsed_id.agent_name,
+            resource_id_value=parsed_id.attribute_value,
+            values=dto.values,
+            discovered_at=datetime.datetime.now(),
+            environment=environment,
+            discovery_resource_id=dto.discovery_resource_id,
+        )
+
+    def to_dto(self) -> m.DiscoveredResourceOutput:
+        return m.DiscoveredResourceOutput(
             discovered_resource_id=self.discovered_resource_id,
+            resource_type=self.resource_type,
+            agent=self.agent,
+            resource_id_value=self.resource_id_value,
             values=self.values,
             discovery_resource_id=self.discovery_resource_id,
+        )
+
+    @classmethod
+    async def upsert_many(
+        cls,
+        discovered_resources: Sequence["DiscoveredResource"],
+        *,
+        connection: Optional[asyncpg.connection.Connection] = None,
+    ) -> None:
+        """
+        Store the given discovered resources. A discovered resource that is already stored is overwritten.
+        """
+        if not discovered_resources:
+            return
+        query = f"""
+            INSERT INTO {cls.table_name()} (
+                environment,
+                discovered_at,
+                discovered_resource_id,
+                agent,
+                resource_type,
+                resource_id_value,
+                discovery_resource_id,
+                values
+            )
+            SELECT
+                r.environment,
+                r.discovered_at,
+                r.discovered_resource_id,
+                r.agent,
+                r.resource_type,
+                r.resource_id_value,
+                r.discovery_resource_id,
+                r.values
+            FROM unnest(
+                $1::uuid[],
+                $2::timestamptz[],
+                $3::varchar[],
+                $4::varchar[],
+                $5::varchar[],
+                $6::varchar[],
+                $7::varchar[],
+                $8::jsonb[]
+            ) AS r(
+                environment,
+                discovered_at,
+                discovered_resource_id,
+                agent,
+                resource_type,
+                resource_id_value,
+                discovery_resource_id,
+                values
+            )
+            ON CONFLICT (environment, discovered_resource_id) DO UPDATE SET
+                discovered_at = EXCLUDED.discovered_at,
+                agent = EXCLUDED.agent,
+                resource_type = EXCLUDED.resource_type,
+                resource_id_value = EXCLUDED.resource_id_value,
+                discovery_resource_id = EXCLUDED.discovery_resource_id,
+                values = EXCLUDED.values
+        """
+        await cls._execute_query(
+            query,
+            [r.environment for r in discovered_resources],
+            [r.discovered_at for r in discovered_resources],
+            [r.discovered_resource_id for r in discovered_resources],
+            [r.agent for r in discovered_resources],
+            [r.resource_type for r in discovered_resources],
+            [r.resource_id_value for r in discovered_resources],
+            [r.discovery_resource_id for r in discovered_resources],
+            [json_encode(r.values) for r in discovered_resources],
+            connection=connection,
         )
 
 
@@ -6613,14 +7347,13 @@ _classes = [
     Project,
     Environment,
     UnknownParameter,
-    AgentProcess,
-    AgentInstance,
+    SchedulerSession,
     Agent,
     Resource,
     ResourceAction,
     ResourcePersistentState,
+    ResourceSet,
     ConfigurationModel,
-    Code,
     Parameter,
     DryRun,
     Compile,
@@ -6632,33 +7365,27 @@ _classes = [
     DiscoveredResource,
     File,
     Scheduler,
+    Role,
 ]
 
-
-def set_connection_pool(pool: asyncpg.pool.Pool) -> None:
-    LOGGER.debug("Connecting data classes")
-    for cls in _classes:
-        cls.set_connection_pool(pool)
-
-
-async def disconnect() -> None:
-    LOGGER.debug("Disconnecting data classes")
-    # Enable `return_exceptions` to make sure we wait until all close_connection_pool() calls are finished
-    # or until the gather itself is cancelled.
-    result = await asyncio.gather(*[cls.close_connection_pool() for cls in _classes], return_exceptions=True)
-    exceptions = [r for r in result if r is not None and isinstance(r, Exception)]
-    if exceptions:
-        raise exceptions[0]
-
-
 PACKAGE_WITH_UPDATE_FILES = inmanta.db.versions
+
 
 # Name of core schema in the DB schema verions
 # prevent import loop
 CORE_SCHEMA_NAME = schema.CORE_SCHEMA_NAME
 
 
-async def connect(
+def set_connection_pool(pool: asyncpg.pool.Pool) -> None:
+    BaseDocument.set_connection_pool(pool)
+
+
+def get_connection_pool() -> asyncpg.pool.Pool:
+    assert BaseDocument._connection_pool is not None
+    return BaseDocument._connection_pool
+
+
+async def connect_pool(
     host: str,
     port: int,
     database: str,
@@ -6669,6 +7396,7 @@ async def connect(
     connection_pool_max_size: int = 10,
     connection_timeout: float = 60,
 ) -> asyncpg.pool.Pool:
+
     pool = await asyncpg.create_pool(
         host=host,
         port=port,
@@ -6678,6 +7406,7 @@ async def connect(
         min_size=connection_pool_min_size,
         max_size=connection_pool_max_size,
         timeout=connection_timeout,
+        init=asyncpg_on_connect,
     )
     try:
         set_connection_pool(pool)
@@ -6688,6 +7417,184 @@ async def connect(
             await pool.expire_connections()
         return pool
     except Exception as e:
-        await pool.close()
-        await disconnect()
+        await disconnect_pool()
         raise e
+
+
+async def disconnect_pool() -> None:
+    LOGGER.debug("Disconnecting connection pool")
+
+    if BaseDocument._connection_pool is None:
+        return
+    try:
+        await asyncio.wait_for(BaseDocument._connection_pool.close(), config.db_connection_timeout.get())
+    except asyncio.TimeoutError:
+        BaseDocument._connection_pool.terminate()
+        LOGGER.exception("A timeout occurred while closing the connection pool to the database")
+        raise
+    finally:
+        BaseDocument.remove_connection_pool()
+
+
+class ExternalInitAsyncPG(PGDialect_asyncpg):
+    """
+    Define our own postgres dialect to use in engine initialization. The parent dialect
+    reconfigures json serialization/deserialization each time a connection is
+    checked out from the pool.
+
+    Overwriting the on_connect method here removes this redundant behaviour. The
+    configuration for json serialization is set once when the asyncpg pool is
+    created
+    """
+
+    def on_connect(self) -> None:
+        return None
+
+
+registry.impls["postgresql.asyncpgnoi"] = lambda: ExternalInitAsyncPG
+
+
+async def asyncpg_on_connect(connection: asyncpg.Connection) -> None:
+    """
+    Helper method to configure json serialization/deserialization when
+    initializing the database connection pool.
+    """
+
+    def _json_decoder(bin_value: bytes) -> object:
+        return json.loads(bin_value.decode())
+
+    await connection.set_type_codec(
+        "json",
+        encoder=str.encode,
+        decoder=_json_decoder,
+        schema="pg_catalog",
+        format="binary",
+    )
+
+    def _jsonb_encoder(str_value: str) -> bytes:
+        # \x01 is the prefix for jsonb used by PostgreSQL.
+        # asyncpg requires it when format='binary'
+        return b"\x01" + str_value.encode()
+
+    def _jsonb_decoder(bin_value: bytes) -> object:
+        # the byte is the \x01 prefix for jsonb used by PostgreSQL.
+        # asyncpg returns it when format='binary'
+        return json.loads(bin_value[1:].decode())
+
+    await connection.set_type_codec(
+        "jsonb",
+        encoder=_jsonb_encoder,
+        decoder=_jsonb_decoder,
+        schema="pg_catalog",
+        format="binary",
+    )
+
+
+async def start_engine(
+    *,
+    database_username: str,
+    database_password: str,
+    database_host: str,
+    database_port: int,
+    database_name: str,
+    create_db_schema: bool = False,
+    connection_pool_min_size: int = 10,
+    connection_pool_max_size: int = 10,
+    connection_timeout: float = 60.0,
+) -> asyncpg.pool.Pool:
+    """
+    Start the SQL Alchemy engine for this process.
+
+    We don't delegate pool creation to SQL alchemy (yet?) because at this stage
+    we are still using the low level asyncpg connection object to interact with
+    the DB in most of the code base.
+
+    We create our own asyncpg pool and configure the SQL alchemy engine to use it.
+
+    To this end, we pass the following arguments to `create_async_engine`:
+
+        * async_creator: tell SQL alchemy how it can acquire new DB connections
+            i.e. using pool.acquire()
+
+        * poolclass: use a subclass of NullPool to disable SQL alchemy pool management.
+            The _do_return_conn method will make sure the connection is returned back
+            into the pool.
+    """
+
+    pool = await connect_pool(
+        host=database_host,
+        port=database_port,
+        database=database_name,
+        username=database_username,
+        password=database_password,
+        create_db_schema=create_db_schema,
+        connection_pool_min_size=connection_pool_min_size,
+        connection_pool_max_size=connection_pool_max_size,
+        connection_timeout=connection_timeout,
+    )
+
+    url_object = URL.create(
+        drivername="postgresql+asyncpgnoi",
+        username=database_username,
+        password=database_password,
+        host=database_host,
+        port=database_port,
+        database=database_name,
+    )
+
+    async def bridge_creator() -> asyncpg.connection.Connection:
+        return await pool.acquire()
+
+    class NullerPool(NullPool):
+        def _do_return_conn(self, record: ConnectionPoolEntry) -> None:
+            assert record.dbapi_connection is not None
+            assert isinstance(record.dbapi_connection, AdaptedConnection)
+            record.dbapi_connection.run_async(pool.release)
+
+    global ENGINE
+    global SESSION_FACTORY
+
+    if ENGINE is not None:
+        raise Exception("Engine already running: cannot call start_engine twice.")
+
+    LOGGER.debug("Creating engine...")
+    try:
+        ENGINE = create_async_engine(url=url_object, pool_pre_ping=True, poolclass=NullerPool, async_creator=bridge_creator)
+        SESSION_FACTORY = async_sessionmaker(ENGINE)
+    except Exception as e:
+        await stop_engine()
+        raise e
+
+    return pool
+
+
+async def stop_engine() -> None:
+    """
+    Stop the sql alchemy engine and the associated asyncpg connection pool.
+    """
+
+    global ENGINE
+    global SESSION_FACTORY
+    if ENGINE is not None:
+        await ENGINE.dispose(close=True)
+    ENGINE = None
+    SESSION_FACTORY = None
+
+    await disconnect_pool()
+
+
+def get_engine() -> AsyncEngine:
+    assert ENGINE is not None, "SQL Alchemy engine was not initialized"
+    return ENGINE
+
+
+def get_session_factory() -> async_sessionmaker[AsyncSession]:
+    assert SESSION_FACTORY is not None, "SQL Alchemy engine and session factory were not initialized"
+    return SESSION_FACTORY
+
+
+@asynccontextmanager
+async def get_session() -> AsyncIterator[AsyncSession]:
+    assert SESSION_FACTORY is not None, "SQL Alchemy engine and session factory were not initialized"
+    async with SESSION_FACTORY() as session:
+        yield session

@@ -32,6 +32,7 @@ Entry points
 
 import argparse
 import asyncio
+import atexit
 import contextlib
 import dataclasses
 import enum
@@ -64,12 +65,8 @@ from inmanta.config import Config, Option
 from inmanta.const import ALL_LOG_CONTEXT_VARS, EXIT_START_FAILED, LOG_CONTEXT_VAR_ENVIRONMENT
 from inmanta.export import cfg_env
 from inmanta.logging import InmantaLoggerConfig, _is_on_tty
-from inmanta.server import config as opt
-from inmanta.server.bootloader import InmantaBootloader
-from inmanta.server.services.databaseservice import initialize_database_connection_pool
-from inmanta.server.services.metricservice import MetricsService
-from inmanta.signals import safe_shutdown, setup_signal_handlers
-from inmanta.util import get_compiler_version
+from inmanta.protocol import common
+from inmanta.signals import ProcessShutdown, safe_shutdown, setup_signal_handlers
 from inmanta.warnings import WarningsManager
 
 LOGGER = logging.getLogger("inmanta")
@@ -83,6 +80,15 @@ def server_parser_config(parser: argparse.ArgumentParser, parent_parsers: abc.Se
         help="Maximum time in seconds the server will wait for the database to be up before starting. "
         "A value of 0 means the server will not wait. If set to a negative value, the server will wait indefinitely.",
     )
+    parser.add_argument(
+        "--compatibility-file",
+        type=str,
+        dest="compatibility_file",
+        help="Path to the compatibility.json file. During startup, the server will perform a version compatibility check "
+        "for the PostgreSQL version being used. The constraints defined in the `python_package_constraints` field will be "
+        "enforced both during project install and during agent install. For more information about this file, please refer to "
+        "the compatibility page in the Inmanta documentation.",
+    )
 
 
 @command("server", help_msg="Start the inmanta server", parser_config=server_parser_config, component="server")
@@ -95,6 +101,13 @@ def start_server(options: argparse.Namespace) -> None:
 
     if options.db_wait_time is not None:
         Config.set("database", "wait_time", str(options.db_wait_time))
+
+    if options.compatibility_file is not None:
+        Config.set("server", "compatibility_file", str(options.compatibility_file))
+
+    # The server packages are imported here rather than at module scope: this module is the entry point for every
+    # subcommand, including compile, and importing them reaches the database access layer.
+    from inmanta.server.bootloader import InmantaBootloader
 
     tracing.configure_logfire("server")
     util.ensure_event_loop()
@@ -122,6 +135,9 @@ def start_server(options: argparse.Namespace) -> None:
 
     ioloop.start()
     LOGGER.info("Server shutdown complete")
+    shutdown_request = ProcessShutdown.get_shutdown_request()
+    if shutdown_request is not None:
+        shutdown_request.raise_cli_exception()
     if not ibl.started:
         exit(EXIT_START_FAILED)
 
@@ -141,12 +157,19 @@ def start_scheduler(options: argparse.Namespace) -> None:
     if max_clients:
         AsyncHTTPClient.configure(None, max_clients=max_clients)
 
+    # The server packages are imported here rather than at module scope: this module is the entry point for every
+    # subcommand, including compile, and importing them reaches the database access layer.
+    from inmanta.server import config as opt
+    from inmanta.server.services.databaseservice import initialize_database_connection_pool
+    from inmanta.server.services.metricservice import MetricsService
+
     tracing.configure_logfire("scheduler")
 
     util.ensure_event_loop()
     a = agent_new.Agent()
 
     async def start() -> None:
+
         await initialize_database_connection_pool(
             database_host=opt.db_host.get(),
             database_port=opt.db_port.get(),
@@ -313,10 +336,7 @@ def compile_project(options: argparse.Namespace) -> None:
     if options.dataflow_graphic is True:
         Config.set("compiler", "dataflow_graphic_enable", "true")
 
-    strict_deps_check = moduletool.get_strict_deps_check(
-        no_strict_deps_check=options.no_strict_deps_check, strict_deps_check=options.strict_deps_check
-    )
-    module.Project.get(options.main_file, strict_deps_check=strict_deps_check)
+    module.Project.get(options.main_file)
 
     with tracing.span("compile"):
         summary_reporter = CompileSummaryReporter()
@@ -396,7 +416,6 @@ def export_parser_config(parser: argparse.ArgumentParser, parent_parsers: abc.Se
         action="store_true",
         default=False,
     )
-    parser.add_argument("-m", dest="model", help="Also export the complete model", action="store_true", default=False)
     parser.add_argument("--server_address", dest="server", help="The address of the server to submit the model to")
     parser.add_argument("--server_port", dest="port", help="The port of the server to submit the model to")
     parser.add_argument("--token", dest="token", help="The token to auth to the server")
@@ -417,13 +436,6 @@ def export_parser_config(parser: argparse.ArgumentParser, parent_parsers: abc.Se
         help="JSON metadata why this compile happened. If a non-json string is "
         "passed it is used as the 'message' attribute in the metadata.",
         default=None,
-    )
-    parser.add_argument(
-        "--model-export",
-        dest="model_export",
-        help="Export the configuration model to the server as metadata.",
-        action="store_true",
-        default=False,
     )
     parser.add_argument(
         "--export-plugin",
@@ -456,10 +468,21 @@ def export_parser_config(parser: argparse.ArgumentParser, parent_parsers: abc.Se
         "--partial",
         dest="partial_compile",
         help=(
-            "Execute a partial export. Does not upload new Python code to the server: it is assumed to be unchanged since the"
-            " last full export. Multiple partial exports for disjunct resource sets may be performed concurrently but not"
-            " concurrent with a full export. When used in combination with the ``--json`` option, 0 is used as a placeholder "
-            "for the model version."
+            "Execute a partial export. All code used in this partial version will be checked against the code used in the"
+            " base version to make sure it remained unchanged. Multiple partial exports for disjunct resource sets may be"
+            " performed concurrently but not concurrent with a full export. When used in combination with the"
+            " ``--json`` option, 0 is used as a placeholder for the model version."
+        ),
+        action="store_true",
+        default=False,
+    )
+    parser.add_argument(
+        "--allow-handler-code-update",
+        dest="allow_handler_code_update",
+        help=(
+            "[Expert] Allow handler code update during partial compile. This is otherwise only allowed for full compiles. "
+            "Use with extreme caution, and only when confident that all code is compatible with previous versions. "
+            "This option will be ignored if it is not set along with the --partial option."
         ),
         action="store_true",
         default=False,
@@ -475,7 +498,7 @@ def export_parser_config(parser: argparse.ArgumentParser, parent_parsers: abc.Se
     parser.add_argument(
         "--soft-delete",
         dest="soft_delete",
-        help="This flag prevents the deletion of resource sets (marked for deletion via the ``--delete-resource-set`` cli"
+        help="This flag prevents the deletion of resource sets (marked for deletion via the ``--delete-resource-set`` cli "
         "option or the INMANTA_REMOVED_SET_ID env variable) that contain resources that are currently being exported.",
         action="store_true",
         default=False,
@@ -553,12 +576,13 @@ def export(options: argparse.Namespace) -> None:
     if "type" not in metadata:
         metadata["type"] = "manual"
 
-    strict_deps_check = moduletool.get_strict_deps_check(
-        no_strict_deps_check=options.no_strict_deps_check, strict_deps_check=options.strict_deps_check
-    )
-    module.Project.get(options.main_file, strict_deps_check=strict_deps_check)
+    module.Project.get(options.main_file)
 
     from inmanta.export import Exporter  # noqa: H307
+
+    # Restoring the default GC thresholds after the export triggers a collection over the whole model right before the
+    # process exits, so keep the relaxed ones for the rest of the process.
+    compiler.set_relaxed_gc_thresholds()
 
     with tracing.span("compiler"):
         summary_reporter = CompileSummaryReporter()
@@ -569,7 +593,7 @@ def export(options: argparse.Namespace) -> None:
         t1 = time.time()
         with summary_reporter.compiler_exception.capture():
             try:
-                (types, scopes) = do_compile()
+                types, scopes = do_compile()
             except Exception:
                 types, scopes = (None, None)
                 raise
@@ -583,10 +607,10 @@ def export(options: argparse.Namespace) -> None:
                 types,
                 scopes,
                 metadata=metadata,
-                model_export=options.model_export,
                 export_plugin=options.export_plugin,
                 partial_compile=options.partial_compile,
                 resource_sets_to_remove=list(resource_sets_to_remove),
+                allow_handler_code_update=options.allow_handler_code_update,
             )
 
         if not summary_reporter.is_failure() and options.deploy:
@@ -800,9 +824,30 @@ class CompileSummaryReporter:
     def print_summary_and_exit(self, show_stack_traces: bool) -> None:
         """
         Print the compile summary and exit with a 0 status code in case of success or 1 in case of failure.
+
+        Exits with os._exit() to skip Python's interpreter shutdown. The compiler leaves behind a large
+        cyclic object graph (Namespace trees, Entity hierarchies, Instance/ResultVariable webs) and the
+        garbage collector spends seconds tearing it down on shutdown, which is pointless work for a
+        process that is terminating anyway.
+
+        os._exit() skips the cleanup a normal exit performs, so the parts of it that must still happen
+        are done explicitly first:
+
+        - atexit hooks are run via atexit._run_exitfuncs(): the stdlib (logging), the telemetry stack
+          (opentelemetry registers the tracer provider shutdown there and logfire its open-span cleanup)
+          and modules' plugin code (e.g. remote session cleanup) register work there that must not be
+          lost. Hooks run LIFO exactly as on a normal exit, an exception in a hook is printed and
+          ignored, and the hook list is cleared afterwards so hooks cannot run a second time.
+        - the stdout/stderr buffers are flushed
+
+        What remains skipped, by design: __del__ finalizers (the object teardown this method avoids) and
+        joining non-daemon threads.
         """
         self.print_summary(show_stack_traces)
-        exit(1 if self.is_failure() else 0)
+        atexit._run_exitfuncs()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1 if self.is_failure() else 0)
 
 
 def cmd_parser() -> argparse.ArgumentParser:
@@ -953,6 +998,8 @@ def default_logging_config(options: argparse.Namespace) -> None:
 
         if options.config_for_component == "server":
             # Upgrade with extensions
+            from inmanta.server.bootloader import InmantaBootloader
+
             ibl = InmantaBootloader()
             ibl.start_loggers_for_extensions(component_config)
 
@@ -977,9 +1024,27 @@ def default_logging_config(options: argparse.Namespace) -> None:
             del os.environ[const.ENVIRON_FORCE_TTY]
 
 
+def policy_engine_config_parser(parser: ArgumentParser, parent_parsers: abc.Sequence[ArgumentParser]) -> None:
+    subparser = parser.add_subparsers(title="subcommand", dest="cmd")
+    subparser.add_parser(
+        "print-endpoint-data",
+        help="Print the authorization-related metadata about the endpoints that is made available"
+        " in the access policy using the 'data' variable.",
+        parents=parent_parsers,
+    )
+
+
+@command("policy-engine", help_msg="Policy-engine related operations", parser_config=policy_engine_config_parser)
+def policy_engine(options: argparse.Namespace) -> None:
+    open_policy_agent_data = common.MethodProperties.get_open_policy_agent_data()
+    print(json.dumps(open_policy_agent_data, indent=4, sort_keys=True))
+
+
 def print_versions_installed_components_and_exit() -> None:
     # coroutine to make sure event loop is running for server slices
     async def print_status() -> None:
+        from inmanta.server.bootloader import InmantaBootloader
+
         bootloader = InmantaBootloader()
         app_context = bootloader.load_slices()
         product_metadata = app_context.get_product_metadata()
@@ -989,7 +1054,6 @@ def print_versions_installed_components_and_exit() -> None:
             print(f"{product_metadata.product} ({product_metadata.edition}): {product_metadata.version}")
         else:
             print(f"{product_metadata.product} ({product_metadata.edition}): version unknown")
-        print(f"Compiler version: {get_compiler_version()}")
         if extension_statuses:
             print("Extensions:")
             for ext_status in extension_statuses:

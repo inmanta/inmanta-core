@@ -16,6 +16,10 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import asyncio
+import atexit
+import functools
+import json
 import logging
 import os
 import re
@@ -33,6 +37,8 @@ import pytest
 import inmanta.util
 from inmanta import const
 from inmanta.app import CompileSummaryReporter
+from inmanta.server.services.databaseservice import SingletonLock
+from utils import retry_limited
 
 LOGGER = logging.getLogger(__name__)
 
@@ -81,6 +87,7 @@ def get_command(
             f.write(f"password={dbpass}\n")
         f.write("[server]\n")
         f.write(f"enabled_extensions={', '.join(server_extensions)}\n")
+        f.write(f"bind-port={inmanta.util.get_free_tcp_port()}\n")
 
     args = [sys.executable, "-m", "inmanta.app"]
     if stdout_log_level:
@@ -103,7 +110,10 @@ def get_command(
 def do_run(args: list[str], env: typing.Optional[dict[str, str]] = None, cwd: typing.Optional[str] = None) -> subprocess.Popen:
     if env is None:
         env = {}
-    LOGGER.info("Running %s with env %s and cwd %s", args, env, cwd)
+    env_display = "parent process env vars"
+    if env:
+        env_display += " and the following extra env vars %s" % env
+    LOGGER.info("Running %s with %s and cwd %s.", args, env_display, cwd)
     baseenv = os.environ.copy()
     baseenv.update(env)
     process = subprocess.Popen(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=baseenv)
@@ -142,7 +152,10 @@ def do_kill(process: subprocess.Popen, killtime: int = 3, termtime: int = 2) -> 
 
 
 def run_without_tty(
-    args: list[str], env: typing.Optional[dict[str, str]] = None, killtime: int = 15, termtime: int = 10
+    args: list[str],
+    env: typing.Optional[dict[str, str]] = None,
+    killtime: int = 15,
+    termtime: int = 10,
 ) -> tuple[str, str, int]:
     """Run the given command without a tty"""
     process = do_run(args, env)
@@ -202,11 +215,11 @@ def test_no_log_file_set(tmpdir, log_level, timed, with_tty, regexes_required_li
     if is_colorama_package_available() and with_tty:
         pytest.skip("Colorama is present")
 
-    (args, log_dir) = get_command(tmpdir, stdout_log_level=log_level, timed=timed, command="--version")
+    args, log_dir = get_command(tmpdir, stdout_log_level=log_level, timed=timed, command="--version")
     if with_tty:
-        (stdout, _, _) = run_with_tty(args)
+        stdout, _, _ = run_with_tty(args)
     else:
-        (stdout, _, _) = run_without_tty(args)
+        stdout, _, _ = run_without_tty(args)
     log_file = "server.log"
     assert log_file not in os.listdir(log_dir)
     assert len(stdout) != 0
@@ -231,11 +244,11 @@ def test_log_file_set(tmpdir, log_level, with_tty, regexes_required_lines, regex
         pytest.skip("Colorama is present")
 
     log_file = "server.log"
-    (args, log_dir) = get_command(tmpdir, log_file=log_file, log_level_log_file=log_level, command="--version")
+    args, log_dir = get_command(tmpdir, log_file=log_file, log_level_log_file=log_level, command="--version")
     if with_tty:
-        (stdout, _, _) = run_with_tty(args)
+        stdout, _, _ = run_with_tty(args)
     else:
-        (stdout, _, _) = run_without_tty(args)
+        stdout, _, _ = run_without_tty(args)
     assert log_file in os.listdir(log_dir)
     log_file = os.path.join(log_dir, log_file)
     with open(log_file) as f:
@@ -244,6 +257,38 @@ def test_log_file_set(tmpdir, log_level, with_tty, regexes_required_lines, regex
     check_logs(log_lines, regexes_required_lines, regexes_forbidden_lines, timed=False)
     # Check if the message appears in the logs, it is not a full line match so timing is not relevant
     check_logs(stdout, [], regexes_required_lines, timed=False)
+
+
+@pytest.mark.parametrize_any(
+    "with_tty, regexes_required_lines",
+    [
+        (False, [r"Inmanta Service Orchestrator", r"Extensions:", r"\s*\* core:"]),
+        (True, [r"Inmanta Service Orchestrator", r"Extensions:", r"\s*\* core:"]),
+    ],
+)
+@pytest.mark.timeout(60)
+def test_version_command(tmpdir, with_tty: bool, regexes_required_lines: list[str]):
+    """
+    Basic smoke test to check that no warnings show up when running 'inmanta --version'
+    """
+    if is_colorama_package_available() and with_tty:
+        pytest.skip("Colorama is present")
+
+    args, log_dir = get_command(tmpdir, command="--version")
+    if with_tty:
+        stdout, stderr, return_code = run_with_tty(args)
+    else:
+        stdout, stderr, return_code = run_without_tty(args)
+
+    if return_code != 0 or stderr:
+        e = Exception("An unexpected error occurred or warnings were logged while running 'inmanta --version'")
+        if stderr:
+            e.add_note("\n".join(stderr))
+        if stdout:
+            e.add_note("\n".join(stdout))
+        raise e
+    # Check if the message appears in the logs, it is not a full line match so timing is not relevant
+    check_logs(stdout, regexes_required_lines, regexes_forbidden_lines=[], timed=False)
 
 
 @pytest.mark.parametrize_any(
@@ -259,7 +304,7 @@ def test_log_stdout_log_level(log_level, regexes_required_lines, regexes_forbidd
     """Check if the inmanta command prints out the correct logs depending on the amount of provided -v flags on the CLI"""
     args = [sys.executable, "-m", "inmanta.app", "-" + "v" * log_level, "--version"]
     logging.getLogger(__name__).info("Starting inmanta: %s", args)
-    (stdout, err, _) = run_without_tty(args)
+    stdout, err, _ = run_without_tty(args)
     check_logs(stdout, regexes_required_lines, regexes_forbidden_lines, timed=False)
 
 
@@ -312,7 +357,7 @@ def test_check_bad_shutdown():
 
 
 def test_startup_failure(tmpdir, postgres_db, database_name):
-    (args, log_dir) = get_command(
+    args, log_dir = get_command(
         tmpdir,
         dbport=postgres_db.port,
         dbname=database_name,
@@ -324,13 +369,66 @@ def test_startup_failure(tmpdir, postgres_db, database_name):
     pp = ":".join(sys.path)
     # Add a bad module
     extrapath = os.path.join(os.path.dirname(__file__), "data", "bad_module_path")
-    (stdout, stderr, code) = run_without_tty(args, env={"PYTHONPATH": pp + ":" + extrapath}, killtime=15, termtime=10)
+    stdout, stderr, code = run_without_tty(args, env={"PYTHONPATH": pp + ":" + extrapath}, killtime=15, termtime=10)
     assert "inmanta                  ERROR   Server setup failed" in stdout
     assert (
         "                                 " + "inmanta.server.protocol.SliceStartupException: Slice badplugin.badslice "
         "failed to start because: Too bad, this plugin is broken"
     ) in stdout
     assert code == 4
+
+
+async def get_pid_holding_singleton_lock(postgresql_client) -> typing.Optional[int]:
+    """
+    Return the pid of the PostgreSQL backend that holds the Inmanta singleton lock or None when no backend holds it.
+    """
+    return await postgresql_client.fetchval(
+        """
+        SELECT pid
+        FROM pg_locks
+        WHERE locktype = 'advisory' AND granted AND (classid::bigint << 32) + objid::bigint = $1
+        """,
+        SingletonLock.LOCK_KEY,
+    )
+
+
+@pytest.mark.slowtest
+async def test_exit_code_when_singleton_lock_is_lost(tmpdir, postgres_db, database_name, postgresql_client, hard_clean_db_post):
+    """
+    A server that shuts down because it lost the database singleton lock terminates with a non-zero exit code.
+    """
+    args, log_dir = get_command(
+        tmpdir,
+        dbport=postgres_db.port,
+        dbname=database_name,
+        dbhost=postgres_db.host,
+        dbuser=postgres_db.user,
+        dbpass=postgres_db.password,
+        log_file="server.log",
+        log_level_log_file=3,
+    )
+    process = do_run(args)
+    try:
+
+        async def singleton_lock_is_held() -> bool:
+            assert process.poll() is None, "The server terminated before it acquired the singleton lock"
+            return await get_pid_holding_singleton_lock(postgresql_client) is not None
+
+        await retry_limited(singleton_lock_is_held, timeout=60)
+        pid_holding_lock = await get_pid_holding_singleton_lock(postgresql_client)
+
+        # Simulate the loss of the singleton lock, e.g. a failover of the database.
+        await postgresql_client.fetchval("SELECT pg_terminate_backend($1)", pid_holding_lock)
+
+        # The server detects the loss of the lock within SingletonLock.MONITOR_INTERVAL seconds and shuts down.
+        stdout, stderr, returncode = await asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(do_kill, process, killtime=60, termtime=55)
+        )
+    finally:
+        process.kill()
+
+    assert returncode == const.EXIT_SINGLETON_LOCK_LOST, f"{stdout}\n\n{stderr}"
+    assert any("lost the database singleton lock" in line for line in stderr), stderr
 
 
 @pytest.mark.parametrize("cache_cf_files", [True, False])
@@ -376,7 +474,38 @@ caused by:
     exec(*cl_export)
 
 
-@pytest.mark.timeout(15)
+def test_export_no_server(snippetcompiler):
+    """
+    Make sure that export to json works if no server is present.
+    """
+    snippetcompiler.setup_for_snippet("")
+    process = do_run([sys.executable, "-m", "inmanta.app", "export", "-j", "out.json"], cwd=snippetcompiler.project_dir)
+    stdout, stderr = process.communicate(timeout=30)
+    assert process.returncode == 0, f"{stdout}\n\n{stderr}"
+
+
+def test_export_keeps_relaxed_gc_thresholds_until_exit(snippetcompiler):
+    """
+    The export command keeps the relaxed GC thresholds until the process exits: restoring the defaults after the export
+    triggers a collection over the whole model right before exit.
+    """
+    snippetcompiler.setup_for_snippet("")
+    report_thresholds_at_exit = (
+        "import atexit, gc, json, runpy, sys\n"
+        "import inmanta.compiler\n"
+        "atexit.register(lambda: print(json.dumps({'actual': gc.get_threshold(), 'relaxed': ("
+        "inmanta.compiler.config.gc_gen0_threshold.get(), *inmanta.compiler.COMPILE_GC_OLD_GEN_THRESHOLDS)})))\n"
+        "sys.argv = ['inmanta', 'export', '-j', 'out.json']\n"
+        "runpy.run_module('inmanta.app', run_name='__main__')\n"
+    )
+    process = do_run([sys.executable, "-c", report_thresholds_at_exit], cwd=snippetcompiler.project_dir)
+    stdout, stderr = process.communicate(timeout=30)
+    assert process.returncode == 0, f"{stdout}\n\n{stderr}"
+    thresholds = json.loads(stdout.decode().strip().splitlines()[-1])
+    assert thresholds["actual"] == thresholds["relaxed"]
+
+
+@pytest.mark.timeout(15, func_only=True)
 @pytest.mark.parametrize_any(
     "cmd", [(["-X", "compile"]), (["compile", "-X"]), (["compile"]), (["export", "-X"]), (["-X", "export"]), (["export"])]
 )
@@ -402,14 +531,14 @@ end
 def test_warning_config_dir_option_on_server_command(tmpdir):
     non_existing_dir = os.path.join(tmpdir, "non_existing_dir")
     assert not os.path.isdir(non_existing_dir)
-    (args, _) = get_command(tmpdir, stdout_log_level=3, config_dir=non_existing_dir)
-    (stdout, _, _) = run_without_tty(args, killtime=10, termtime=5)
+    args, _ = get_command(tmpdir, stdout_log_level=3, config_dir=non_existing_dir)
+    stdout, _, _ = run_without_tty(args, killtime=10, termtime=5)
     stdout = "".join(stdout)
     assert "Starting server endpoint" in stdout
     assert f"Config directory {non_existing_dir} doesn't exist" in stdout
 
 
-@pytest.mark.timeout(20)
+@pytest.mark.timeout(20, func_only=True)
 def test_warning_min_c_option_file_doesnt_exist(snippetcompiler, tmpdir):
     non_existing_config_file = os.path.join(tmpdir, "non_existing_config_file")
     snippetcompiler.setup_for_snippet(
@@ -438,30 +567,30 @@ end
 @pytest.mark.parametrize_any(
     "with_tty, version_should_be_shown, regexes_required_lines, regexes_forbidden_lines",
     [
-        (False, True, [r"Inmanta Service Orchestrator", r"Compiler version: ", r"Extensions:", r"\s*\* core:"], []),
-        (True, True, [r"Inmanta Service Orchestrator", r"Compiler version: ", r"Extensions:", r"\s*\* core:"], []),
-        (False, False, [], [r"Inmanta Service Orchestrator", r"Compiler version: ", r"Extensions:", r"\s*\* core:"]),
-        (True, False, [], [r"Inmanta Service Orchestrator", r"Compiler version: ", r"Extensions:", r"\s*\* core:"]),
+        (False, True, [r"Inmanta Service Orchestrator", r"Extensions:", r"\s*\* core:"], []),
+        (True, True, [r"Inmanta Service Orchestrator", r"Extensions:", r"\s*\* core:"], []),
+        (False, False, [], [r"Inmanta Service Orchestrator", r"Extensions:", r"\s*\* core:"]),
+        (True, False, [], [r"Inmanta Service Orchestrator", r"Extensions:", r"\s*\* core:"]),
     ],
 )
 @pytest.mark.timeout(20)
 def test_version_argument_is_set(tmpdir, with_tty, version_should_be_shown, regexes_required_lines, regexes_forbidden_lines):
-    (args, log_dir) = get_command(tmpdir, version=version_should_be_shown)
+    args, log_dir = get_command(tmpdir, version=version_should_be_shown)
     if with_tty:
-        (stdout, _, _) = run_with_tty(args, killtime=15, termtime=10)
+        stdout, _, _ = run_with_tty(args, killtime=15, termtime=10)
     else:
-        (stdout, _, _) = run_without_tty(args, killtime=15, termtime=10)
+        stdout, _, _ = run_without_tty(args, killtime=15, termtime=10)
     assert len(stdout) != 0
     check_logs(stdout, regexes_required_lines, regexes_forbidden_lines, False)
 
 
 def test_init_project(tmpdir):
     args = [sys.executable, "-m", "inmanta.app", "project", "init", "-n", "test-project", "-o", tmpdir, "--default"]
-    (stdout, stderr, return_code) = run_without_tty(args, killtime=15, termtime=10)
+    stdout, stderr, return_code = run_without_tty(args, killtime=15, termtime=10)
     test_project_path = os.path.join(tmpdir, "test-project")
     assert return_code == 0
     assert os.path.exists(test_project_path)
-    (stdout, stderr, return_code) = run_without_tty(args, killtime=15, termtime=10)
+    stdout, stderr, return_code = run_without_tty(args, killtime=15, termtime=10)
     assert return_code != 0
     assert any("already exists" in error for error in stderr)
 
@@ -521,6 +650,33 @@ def test_compiler_summary_reporter(monkeypatch, capsys) -> None:
     assert re.match(r"\n=+ EXCEPTION TRACE =+\n(.|\n)*\n=+ EXPORT FAILURE =+\nError: This is an export failure\n", output)
 
 
+def test_print_summary_and_exit_runs_hooks_before_exit(monkeypatch) -> None:
+    """
+    print_summary_and_exit uses os._exit, which skips the normal exit cleanup. Verify it explicitly
+    runs the atexit hooks (which cover log and telemetry flushing) before exiting, and preserves the
+    exit code semantics.
+
+    atexit._run_exitfuncs is replaced here because really invoking it would run and clear the atexit
+    hooks of the test process itself.
+    """
+    calls: list[object] = []
+    monkeypatch.setattr(atexit, "_run_exitfuncs", lambda: calls.append("atexit"))
+    monkeypatch.setattr(os, "_exit", lambda code: calls.append(("exit", code)))
+
+    summary_reporter = CompileSummaryReporter()
+    with summary_reporter.compiler_exception.capture():
+        pass
+    summary_reporter.print_summary_and_exit(show_stack_traces=False)
+    assert calls == ["atexit", ("exit", 0)]
+
+    calls.clear()
+    summary_reporter = CompileSummaryReporter()
+    with summary_reporter.compiler_exception.capture():
+        raise Exception("This is a compilation failure")
+    summary_reporter.print_summary_and_exit(show_stack_traces=False)
+    assert calls == ["atexit", ("exit", 1)]
+
+
 def test_validate_logging_config(tmpdir, monkeypatch):
     """
     Test the validate-logging-config command.
@@ -541,8 +697,7 @@ def test_validate_logging_config(tmpdir, monkeypatch):
     logging_config_file = os.path.join(tmpdir, "logging_config.yml")
     # Write logging config that contains a syntax error
     with open(logging_config_file, "w") as fh:
-        fh.write(
-            """
+        fh.write("""
         formatters:
           server_log_formatter:
             format: '%(levelname)-8s %(name)-10s %(message)s'
@@ -558,8 +713,7 @@ def test_validate_logging_config(tmpdir, monkeypatch):
           level: DEBUG
         version: 1
         disable_existing_loggers: false
-        """
-        )
+        """)
     _, stderr, returncode = run_without_tty(
         args=[sys.executable, "-m", "inmanta.app", "--logging-config", logging_config_file, "validate-logging-config"],
     )
@@ -568,8 +722,7 @@ def test_validate_logging_config(tmpdir, monkeypatch):
 
     # Simple logging config that writes all logs to stdout
     with open(logging_config_file, "w") as fh:
-        fh.write(
-            """
+        fh.write("""
         formatters:
           server_log_formatter:
             format: '%(levelname)-8s %(name)-10s %(message)s'
@@ -585,8 +738,7 @@ def test_validate_logging_config(tmpdir, monkeypatch):
           level: DEBUG
         version: 1
         disable_existing_loggers: false
-        """
-        )
+        """)
     stdout, stderr, returncode = run_without_tty(
         args=[sys.executable, "-m", "inmanta.app", "--logging-config", logging_config_file, "validate-logging-config"],
     )
@@ -609,8 +761,7 @@ def test_validate_logging_config(tmpdir, monkeypatch):
     assert not os.listdir(log_dir)
     logging_config_file = os.path.join(tmpdir, "logging_config.yml.tmpl")
     with open(logging_config_file, "w") as fh:
-        fh.write(
-            f"""
+        fh.write(f"""
         formatters:
           server_log_formatter:
             format: '%(levelname)-8s %(name)-10s %(message)s'
@@ -640,8 +791,7 @@ def test_validate_logging_config(tmpdir, monkeypatch):
           level: DEBUG
         version: 1
         disable_existing_loggers: false
-        """
-        )
+        """)
     env_id = uuid.uuid4()
     stdout, stderr, returncode = run_without_tty(
         args=[
@@ -689,8 +839,7 @@ def test_validate_logging_config(tmpdir, monkeypatch):
     dot_inmanta_file = os.path.join(tmpdir, ".inmanta")
     for component_name in ["server", "scheduler", "compiler"]:
         with open(logging_config_file, "w") as fh:
-            fh.write(
-                f"""
+            fh.write(f"""
                     formatters:
                       server_log_formatter:
                         format: '{component_name} -- %(message)s'
@@ -706,15 +855,12 @@ def test_validate_logging_config(tmpdir, monkeypatch):
                       level: DEBUG
                     version: 1
                     disable_existing_loggers: false
-                """
-            )
+                """)
         with open(dot_inmanta_file, "w") as fh:
-            fh.write(
-                f"""
+            fh.write(f"""
                     [logging]
                     {component_name} = {logging_config_file}
-                """
-            )
+                """)
         stdout, stderr, returncode = run_without_tty(
             args=[sys.executable, "-m", "inmanta.app", "validate-logging-config", component_name],
         )
@@ -726,3 +872,17 @@ def test_validate_logging_config(tmpdir, monkeypatch):
         )
         assert any(f"{component_name} -- Log line from Inmanta server at level INFO" in line for line in stdout)
         assert returncode == 0
+
+
+def test_print_endpoint_data() -> None:
+    """
+    Test the `inmanta policy-engine print-endpoint-data` command.
+    """
+    args = [sys.executable, "-m", "inmanta.app", "policy-engine", "print-endpoint-data"]
+    stdout, err, return_code = run_with_tty(args)
+    assert return_code == 0
+    assert not err, err
+    stdout_str = "\n".join(stdout)
+    parsed_stdout = json.loads(stdout_str)
+    assert isinstance(parsed_stdout, dict), parsed_stdout
+    assert len(parsed_stdout["endpoints"]) > 0

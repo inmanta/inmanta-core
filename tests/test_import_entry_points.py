@@ -102,6 +102,9 @@ def test_import_protocol(import_entry_point) -> None:
     assert import_entry_point("inmanta.protocol.auth") == 0
     assert import_entry_point("inmanta.protocol.common") == 0
     assert import_entry_point("inmanta.protocol.exceptions") == 0
+    # for mypy plugin
+    assert import_entry_point("inmanta.protocol.methods") == 0
+    assert import_entry_point("inmanta.protocol.methods_v2") == 0
 
 
 def test_import_const(import_entry_point) -> None:
@@ -124,7 +127,7 @@ def test_import_compiler(import_entry_point: Callable[[str], Optional[int]]) -> 
     assert import_entry_point("inmanta.compiler") == 0
 
 
-@pytest.mark.slow
+@pytest.mark.slowtest
 def test_import_server(import_entry_point: Callable[[str], Optional[int]]) -> None:
     assert import_entry_point("inmanta.server.extensions") == 0
     assert import_entry_point("inmanta.server.bootloader") == 0
@@ -134,7 +137,7 @@ def test_import_validation_type(import_entry_point: Callable[[str], Optional[int
     assert import_entry_point("inmanta.validation_type") == 0
 
 
-@pytest.mark.slow
+@pytest.mark.slowtest
 def test_import_server_services(import_entry_point: Callable[[str], Optional[int]]) -> None:
     assert import_entry_point("inmanta.server.compilerservice") == 0
     assert import_entry_point("inmanta.server.services.databaseservice") == 0
@@ -145,12 +148,17 @@ def test_import_server_services(import_entry_point: Callable[[str], Optional[int
     assert import_entry_point("inmanta.server.services.resourceservice") == 0
 
 
-@pytest.mark.slow
+@pytest.mark.slowtest
 def test_import_scheduler(import_entry_point: Callable[[str], Optional[int]]) -> None:
     assert import_entry_point("inmanta.deploy.scheduler") == 0
     assert import_entry_point("inmanta.deploy.state") == 0
 
 
-@pytest.mark.slow
-def test_import_aget(import_entry_point: Callable[[str], Optional[int]]) -> None:
+@pytest.mark.slowtest
+def test_import_agent(import_entry_point: Callable[[str], Optional[int]]) -> None:
     assert import_entry_point("inmanta.agent.agent") == 0
+
+
+@pytest.mark.slowtest
+def test_import_references(import_entry_point: Callable[[str], Optional[int]]) -> None:
+    assert import_entry_point("inmanta.references") == 0
