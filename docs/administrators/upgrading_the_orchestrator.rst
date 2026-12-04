@@ -201,3 +201,30 @@ Procedure
 
         Make sure the compilation has finished and was successful.
 
+
+
+Upgrading the operating system of the database server
+#####################################################
+
+PostgreSQL sorts text with the sort rules of the database's collation. These rules come from a library of the operating
+system of the database server, such as glibc. An upgrade of the operating system, or a newer image of the ``postgres``
+container on the same data volume, can change them. An index on a text column that was built with the old rules may then
+fail to find some of its rows.
+
+The orchestrator stores text in columns with the ``C`` collation, which compares bytewise and doesn't depend on these
+rules. When it starts, it checks whether the rules changed since the database recorded them:
+
+* When no index depends on them, the orchestrator records the new version of the rules and starts. If the database user
+  of the orchestrator doesn't own the database, it logs a warning with the command to record the new version instead.
+* When an index depends on them, the orchestrator refuses to start, and names these indexes. Rebuild them, then record
+  the new version, and start the orchestrator:
+
+  .. code-block:: bash
+
+      podman exec -it inmanta-db psql -U <db_user> -W -h localhost -c "REINDEX INDEX <index>;" <db_name>
+      podman exec -it inmanta-db psql -U <db_user> -W -h localhost -c "ALTER DATABASE <db_name> REFRESH COLLATION VERSION;" <db_name>
+
+  Use ``REINDEX DATABASE <db_name>;`` to rebuild all indexes at once.
+
+Restoring a dump of the database, as in the migration procedure above, builds all the indexes anew, so it doesn't need
+these steps.
