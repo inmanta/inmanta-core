@@ -362,6 +362,15 @@ class ColumnType:
         table_prefix_value = self.table_prefix_dot if table_prefix is None else table_prefix + "."
         return table_prefix_value + column_name
 
+    def get_value_reference(self, reference: str) -> str:
+        """
+        Return the sql expression for a query parameter that is compared with this column. It applies the same
+        transformation to the parameter as get_accessor applies to the column.
+
+        :param reference: the reference to the query parameter, e.g. '$1'
+        """
+        return reference
+
     def coalesce_to_min(self, value_reference: str) -> str:
         """If the order by column is nullable, coalesce the parameter value to the minimum value of the specific type
         This is required for the comparisons used for paging, because comparing a value to
@@ -413,8 +422,52 @@ class ForcedStringColumn(ColumnType):
         return super().get_accessor(column_name, table_prefix) + "::" + self.forced_type
 
 
-StringColumn = ColumnType(base_type=str, nullable=False)
-OptionalStringColumn = ColumnType(base_type=str, nullable=True)
+class LowercaseStringColumn(ColumnType):
+    """A string column that is compared on its lowercase form."""
+
+    def __init__(self, nullable: bool, table_prefix: Optional[str] = None) -> None:
+        super().__init__(base_type=str, nullable=nullable, table_prefix=table_prefix)
+
+    def get_accessor(self, column_name: str, table_prefix: Optional[str] = None) -> str:
+        return f"lower({super().get_accessor(column_name, table_prefix)})"
+
+    def get_value_reference(self, reference: str) -> str:
+        return f"lower({reference})"
+
+    def with_prefix(self, table_prefix: Optional[str]) -> "ColumnType":
+        return LowercaseStringColumn(self.nullable, table_prefix)
+
+
+class NaturalStringColumn(ColumnType):
+    """
+    A string column that sorts case-insensitively: it orders on the lowercase form of the value first and on the value
+    itself second. Values that differ only in case get a fixed order, which is the same on every database.
+    """
+
+    def __init__(self, nullable: bool, table_prefix: Optional[str] = None) -> None:
+        super().__init__(base_type=str, nullable=nullable, table_prefix=table_prefix)
+
+    def _parts(self) -> tuple[ColumnType, ColumnType]:
+        return (
+            LowercaseStringColumn(self.nullable, self.table_prefix),
+            ColumnType(base_type=str, nullable=self.nullable, table_prefix=self.table_prefix),
+        )
+
+    def as_basic_filter_elements(self, name: str, value: object) -> Sequence[tuple[str, ColumnType, object]]:
+        return [(name, part, part.get_value(value)) for part in self._parts()]
+
+    def as_basic_order_elements(self, name: str, order: PagingOrder) -> Sequence[tuple[str, ColumnType, PagingOrder]]:
+        return [(name, part, order) for part in self._parts()]
+
+    def with_prefix(self, table_prefix: Optional[str]) -> "ColumnType":
+        return NaturalStringColumn(self.nullable, table_prefix)
+
+
+# A string column that users sort on
+StringColumn = NaturalStringColumn(nullable=False)
+OptionalStringColumn = NaturalStringColumn(nullable=True)
+# A string column that only makes the order unique, after the column the user sorts on
+TiebreakStringColumn = ColumnType(base_type=str, nullable=False)
 
 DateTimeColumn = ColumnType(base_type=datetime.datetime, nullable=False)
 OptionalDateTimeColumn = ColumnType(base_type=datetime.datetime, nullable=True)
@@ -559,18 +612,49 @@ class SingleDatabaseOrder(DatabaseOrderV2, ABC):
 
         :return: The filter (as a string) and all associated query parameter values
         """
-        relation = ">" if start else "<"
-
         if column_value is None:
             return [], []
 
-        coll_type = self.get_order_by_column_type()
-        col_name = self.order_by_column
-        value = coll_type.get_value(column_value)
+        filter_elements = self.get_order_by_column_type().as_basic_filter_elements(self.order_by_column, column_value)
+        return self._compose_filter(offset, filter_elements, start)
+
+    def _compose_filter(
+        self, offset: int, filter_elements: Sequence[tuple[str, ColumnType, object]], start: bool
+    ) -> tuple[list[str], list[object]]:
+        """
+        Produce a filter that selects all records after (start) or before the given values, in the order of the elements.
+
+        :param offset: the next free number to use for query parameters
+        :param filter_elements: (column name, column type, value) items, as returned by as_basic_filter_elements
+        :param start: is this the start filter? if so, retain all values `> (values)`, otherwise `< (values)`.
+
+        :return: The filter (as a string) and all associated query parameter values
+        """
+        relation = ">" if start else "<"
+
+        if len(filter_elements) == 0:
+            return [], []
 
         ac = ArgumentCollector(offset=offset - 1)
-        filter = f"{coll_type.get_accessor(col_name)} {relation} {ac(value)}"
-        return [filter], ac.args
+        if len(filter_elements) == 1:
+            col_name, coll_type, value = filter_elements[0]
+            filter = f"{coll_type.get_accessor(col_name)} {relation} {coll_type.get_value_reference(ac(value))}"
+            return [filter], ac.args
+        else:
+            # composed filter:
+            # 1. comparison of two tuples (c_a, c_b) < (c_a, c_b)
+            # 2. nulls must be removed to get proper comparison
+            names_tuple = ", ".join(
+                [coll_type.coalesce_to_min(coll_type.get_accessor(col_name)) for col_name, coll_type, value in filter_elements]
+            )
+            values_references_tuple = ", ".join(
+                [
+                    coll_type.coalesce_to_min(coll_type.get_value_reference(ac(value)))
+                    for col_name, coll_type, value in filter_elements
+                ]
+            )
+            filter = f"({names_tuple}) {relation} ({values_references_tuple})"
+            return [filter], ac.args
 
     def get_order_elements(self, invert: bool) -> Sequence[tuple[ColumnNameStr, ColumnType, PagingOrder]]:
         """
@@ -578,7 +662,10 @@ class SingleDatabaseOrder(DatabaseOrderV2, ABC):
         """
         order = self.get_order(invert)
         return [
-            (self.order_by_column, self.get_order_by_column_type(), order),
+            (ColumnNameStr(name), column_type, column_order)
+            for name, column_type, column_order in self.get_order_by_column_type().as_basic_order_elements(
+                self.order_by_column, order
+            )
         ]
 
     def get_order_by_statement(self, invert: bool = False, table: Optional[str] = None) -> str:
@@ -668,28 +755,7 @@ class AbstractDatabaseOrderV2(SingleDatabaseOrder, ABC):
             if id_name != self.order_by_column:
                 filter_elements.extend(id_type.as_basic_filter_elements(id_name, id_value))
 
-        relation = ">" if start else "<"
-
-        if len(filter_elements) == 0:
-            return [], []
-
-        ac = ArgumentCollector(offset=offset - 1)
-        if len(filter_elements) == 1:
-            col_name, coll_type, value = filter_elements[0]
-            filter = f"{coll_type.get_accessor(col_name)} {relation} {ac(value)}"
-            return [filter], ac.args
-        else:
-            # composed filter:
-            # 1. comparison of two tuples (c_a, c_b) < (c_a, c_b)
-            # 2. nulls must be removed to get proper comparison
-            names_tuple = ", ".join(
-                [coll_type.coalesce_to_min(coll_type.get_accessor(col_name)) for col_name, coll_type, value in filter_elements]
-            )
-            values_references_tuple = ", ".join(
-                [coll_type.coalesce_to_min(ac(value)) for col_name, coll_type, value in filter_elements]
-            )
-            filter = f"({names_tuple}) {relation} ({values_references_tuple})"
-            return [filter], ac.args
+        return self._compose_filter(offset, filter_elements, start)
 
     def get_order_elements(self, invert: bool) -> list[tuple[ColumnNameStr, ColumnType, PagingOrder]]:
         """
@@ -734,7 +800,7 @@ class VersionedResourceOrder(AbstractDatabaseOrderV2):
     @property
     def id_column(self) -> tuple[ColumnNameStr, ColumnType]:
         """Name of the id column of this database order"""
-        return ColumnNameStr("resource_id"), StringColumn
+        return ColumnNameStr("resource_id"), TiebreakStringColumn
 
 
 class ResourceStatusOrder(VersionedResourceOrder):
@@ -762,7 +828,7 @@ class ResourceHistoryOrder(AbstractDatabaseOrderV2):
     @property
     def id_column(self) -> tuple[ColumnNameStr, ColumnType]:
         """Name and type of the id column of this database order"""
-        return (ColumnNameStr("attribute_hash"), StringColumn)
+        return (ColumnNameStr("attribute_hash"), TiebreakStringColumn)
 
 
 class ResourceLogOrder(SingleDatabaseOrder):
@@ -805,7 +871,7 @@ class AgentOrder(AbstractDatabaseOrderV2):
     @property
     def id_column(self) -> tuple[ColumnNameStr, ColumnType]:
         """Name and type of the id column of this database order"""
-        return (ColumnNameStr("name"), TablePrefixWrapper("a", StringColumn))
+        return (ColumnNameStr("name"), TablePrefixWrapper("a", TiebreakStringColumn))
 
 
 class DesiredStateVersionOrder(SingleDatabaseOrder):
@@ -1713,6 +1779,17 @@ class BaseDocument(metaclass=DocumentMeta):
         return ColumnNameStr(order_by_column), PagingOrder[order]
 
     @classmethod
+    def _get_order_by_statement(cls, order_by_column: str, order: str) -> str:
+        """
+        Return the ORDER BY clause for a validated column and order. A text column sorts case-insensitively, like
+        NaturalStringColumn: on its lowercase form first, then on the value itself.
+        """
+        field = cls.get_field_metadata().get(order_by_column)
+        if field is not None and field.field_type is str and not field.is_many:
+            return f" ORDER BY lower({order_by_column}) {order}, {order_by_column} {order}"
+        return f" ORDER BY {order_by_column} {order}"
+
+    @classmethod
     async def get_list(
         cls: type[TBaseDocument],
         *,
@@ -1775,7 +1852,7 @@ class BaseDocument(metaclass=DocumentMeta):
         if filter_statement:
             sql_query += " WHERE " + filter_statement
         if order_by_column is not None:
-            sql_query += f" ORDER BY {order_by_column} {order}"
+            sql_query += cls._get_order_by_statement(order_by_column, order)
         if limit is not None and limit > 0:
             sql_query += " LIMIT $" + str(len(values) + 1)
             values.append(int(limit))
@@ -3163,7 +3240,7 @@ class Parameter(BaseDocument):
             query += " AND metadata @> $" + str(query_param_index) + "::jsonb"
             dict_value = {key: value}
             values.append(cls._get_value(dict_value))
-        query += " ORDER BY name"
+        query += " ORDER BY lower(name), name"
         result = await cls.select_query(query, values)
         return result
 
@@ -6752,14 +6829,14 @@ class DryRun(BaseDocument):
         cls, dryrun_id: uuid.UUID, connection: Optional[asyncpg.connection.Connection] = None
     ) -> list[DryRunResult]:
         """
-        Return the results stored so far for the given dry run, ordered by resource id.
+        Return the results stored so far for the given dry run, ordered case-insensitively by resource id.
         """
         records = await cls._fetch_query(
             """
             SELECT resource_id, changes, diff_status
             FROM public.dryrun_resource
             WHERE dryrun_id=$1
-            ORDER BY resource_id
+            ORDER BY lower(resource_id), resource_id
             """,
             dryrun_id,
             connection=connection,
@@ -7028,7 +7105,7 @@ class User(BaseDocument):
             FROM {cls.table_name()} AS u
                 LEFT JOIN role_assignment AS role_a ON role_a.user_id=u.id
                 LEFT JOIN {Role.table_name()} AS r ON r.id=role_a.role_id
-            ORDER BY u.username ASC, role_a.environment ASC, r.name ASC
+            ORDER BY lower(u.username) ASC, u.username ASC, role_a.environment ASC, lower(r.name) ASC, r.name ASC
         """
         async with cls.get_connection() as con:
             records = await con.fetch(query)
@@ -7112,7 +7189,7 @@ class Role(BaseDocument):
                 INNER JOIN public.role_assignment AS ras ON u.id=ras.user_id
                 INNER JOIN {cls.table_name()} AS rol ON ras.role_id=rol.id
             WHERE u.username=$1
-            ORDER BY ras.environment, rol.name
+            ORDER BY ras.environment, lower(rol.name), rol.name
         """
         assignments: dict[uuid.UUID, list[str]] = {}
         for record in await cls._fetch_query(query, username):
