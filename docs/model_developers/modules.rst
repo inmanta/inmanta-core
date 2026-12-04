@@ -147,9 +147,8 @@ Extending Inmanta
 #################
 Inmanta offers module developers an orchestration platform with many extension possibilities. When
 modelling with existing modules is not sufficient, a module developer can use the Python SDK of
-Inmanta to extend the platform. Python code that extends Inmanta is stored in the plugins directory
-of a module. All python modules in the plugins subdirectory will be loaded by the compiler when at
-least a ``__init__.py`` file exists, exactly like any other python package.
+Inmanta to extend the platform. Python code that extends Inmanta is stored in the ``inmanta_plugins/<module_name>`` directory
+of a module. The compiler loads all Python modules in this directory, exactly like any other Python package.
 
 The Inmanta Python SDK offers several extension mechanism:
 

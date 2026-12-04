@@ -9,7 +9,7 @@ A project is the basic unit of orchestration. It contains:
   install and which versions to use. Dependencies with extras can be defined in this file using the
   ``dependency[extra-a,extra-b]`` syntax. It has two main use cases:
 
-    * It contains the listing of all modules that should be installed as a V2 module.
+    * It contains the listing of all modules that should be installed.
     * It contains version constraints to help pip resolve version conflicts on python packages.
 
 .. code-block:: sh
