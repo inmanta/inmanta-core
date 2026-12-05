@@ -25,7 +25,7 @@ from inmanta import references
 from inmanta.agent.handler import CRUDHandlerGeneric as CRUDHandler
 from inmanta.agent.handler import HandlerContext, LoggerABC, ResourcePurged
 from inmanta.const import ResourceState
-from inmanta.data.model import AttributeStateChange
+from inmanta.dto.diff import AttributeStateChange
 from inmanta.references import Reference
 from inmanta.resources import Id, PurgeableResource, resource
 from utils import log_contains, no_error_in_logs

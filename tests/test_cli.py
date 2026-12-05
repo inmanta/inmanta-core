@@ -25,6 +25,7 @@ import pytest
 from inmanta import const, data
 from inmanta.agent import executor
 from inmanta.deploy import persistence, state
+from inmanta.dto.log import LogLine
 from inmanta.resources import Id
 from inmanta.util import make_attribute_hash
 from utils import get_resource
@@ -390,8 +391,8 @@ async def test_list_actionlog(server, environment, client, cli, null_agent, clie
             action_id=action_id,
             resource_state=const.HandlerResourceState.failed,
             messages=[
-                data.LogLine.log(level=const.LogLevel.INFO, msg="Deploying", timestamp=now),
-                data.LogLine.log(level=const.LogLevel.ERROR, msg="Deployment failed", timestamp=now),
+                LogLine.log(level=const.LogLevel.INFO, msg="Deploying", timestamp=now),
+                LogLine.log(level=const.LogLevel.ERROR, msg="Deployment failed", timestamp=now),
             ],
             changes={},
             change=const.Change.nochange,
@@ -417,8 +418,8 @@ async def test_list_actionlog(server, environment, client, cli, null_agent, clie
             action_id=action_id,
             resource_state=const.HandlerResourceState.deployed,
             messages=[
-                data.LogLine.log(level=const.LogLevel.INFO, msg="Deploying", timestamp=now),
-                data.LogLine.log(level=const.LogLevel.INFO, msg="Deployed successfully", timestamp=now),
+                LogLine.log(level=const.LogLevel.INFO, msg="Deploying", timestamp=now),
+                LogLine.log(level=const.LogLevel.INFO, msg="Deployed successfully", timestamp=now),
             ],
             changes={},
             change=const.Change.nochange,
@@ -476,8 +477,8 @@ async def test_show_messages_actionlog(server, environment, client, cli, null_ag
     assert result.code == 200
     now = datetime.datetime.now().astimezone()
     messages = [
-        data.LogLine.log(level=const.LogLevel.DEBUG, msg="Started deployment", timestamp=now, keyword=123, none=None),
-        data.LogLine.log(level=const.LogLevel.INFO, msg="Deployed successfully", timestamp=now),
+        LogLine.log(level=const.LogLevel.DEBUG, msg="Started deployment", timestamp=now, keyword=123, none=None),
+        LogLine.log(level=const.LogLevel.INFO, msg="Deployed successfully", timestamp=now),
     ]
     await update_manager.send_deploy_done(
         attribute_hash=make_attribute_hash(resource_id=res1_id.resource_str(), attributes=resource1),
