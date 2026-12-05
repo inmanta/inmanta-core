@@ -39,7 +39,7 @@ from inmanta.ast import (
     UnexpectedReference,
     WrappingRuntimeException,
 )
-from inmanta.data.model import ReleasedResourceDetails, ReleasedResourceState
+from inmanta.dto.resource import ReleasedResourceDetails, ReleasedResourceState
 from inmanta.export import ResourceDict
 from inmanta.references import Reference, ReferenceCycleException, reference
 from inmanta.util.dict_path import Mapping, MutableMapping

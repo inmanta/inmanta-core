@@ -26,7 +26,7 @@ import pytest
 
 from inmanta import const
 from inmanta.agent.handler import ResourceHandler
-from inmanta.data import model
+from inmanta.dto import resource as dto_resource
 from inmanta.protocol import Client, VersionMatch, common
 from utils import _deploy_resources, log_contains, make_random_file, retry_limited, wait_until_deployment_finishes
 
@@ -252,6 +252,6 @@ async def test_deploy_handler_method(server, client, environment, agent, clienth
     async def resource_reached_failed_status() -> bool:
         result = await client.resource_details(tid=environment, rid="test::Deploy[agent1,key=key1]")
         assert result.code == 200
-        return result.result["data"]["status"] == model.ReleasedResourceState.failed.name
+        return result.result["data"]["status"] == dto_resource.ReleasedResourceState.failed.name
 
     await retry_limited(resource_reached_failed_status, timeout=10)

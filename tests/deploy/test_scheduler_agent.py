@@ -39,11 +39,11 @@ from inmanta.agent import executor
 from inmanta.agent.agent_new import Agent
 from inmanta.agent.executor import InmantaModuleInstallSpec, ResourceDetails
 from inmanta.config import Config
-from inmanta.data.model import ResourceDiffStatus
 from inmanta.deploy import state, tasks
 from inmanta.deploy.scheduler import ModelVersion, ResourceScheduler
 from inmanta.deploy.state import Blocked, Compliance, HandlerResult
 from inmanta.deploy.work import ScheduledWork, TaskPriority
+from inmanta.dto.diff import ResourceDiffStatus
 from inmanta.protocol.common import custom_json_encoder
 from inmanta.resources import Id
 from inmanta.types import ResourceIdStr

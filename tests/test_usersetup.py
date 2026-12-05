@@ -24,8 +24,8 @@ import pytest
 from click import testing
 
 from inmanta import data
-from inmanta.data.model import AuthMethod
 from inmanta.db.util import PGRestore
+from inmanta.dto.auth import AuthMethod
 from inmanta.server.bootloader import InmantaBootloader
 from inmanta.user_setup import cmd
 

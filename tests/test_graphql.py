@@ -24,8 +24,9 @@ import inmanta.data.sqlalchemy as models
 import inmanta.graphql.schema as graphql_schema
 import strawberry
 from inmanta import const, data
-from inmanta.data import model
 from inmanta.deploy import state
+from inmanta.dto import environment as dto_environment
+from inmanta.dto.log import LogLine
 from inmanta.graphql.graphql import GraphQLSlice
 from inmanta.graphql.schema import (
     CONTRIBUTABLE_MODELS,
@@ -181,7 +182,7 @@ async def setup_database(project_default, server, client):
         if i % 2:
             resource_action.add_logs(
                 [
-                    data.LogLine.log(
+                    LogLine.log(
                         logging.INFO,
                         "Successfully stored version %(version)d",
                         version=i,
@@ -193,13 +194,13 @@ async def setup_database(project_default, server, client):
         else:
             resource_action.add_logs(
                 [
-                    data.LogLine.log(
+                    LogLine.log(
                         logging.INFO,
                         "Resource version pulled by client for agent %(agent)s",
                         agent="admin",
                         timestamp=msg_timings[msg_timings_idx],
                     ),
-                    data.LogLine.log(
+                    LogLine.log(
                         logging.DEBUG, "Setting deployed due to known good status", timestamp=msg_timings[msg_timings_idx + 1]
                     ),
                 ]
@@ -318,7 +319,7 @@ async def test_query_environment_settings(server, client, setup_database):
     result = await client.protected_environment_settings_set_batch(
         tid=env_id,
         settings=modified_settings,
-        protected_by=model.ProtectedBy.project_yml,
+        protected_by=dto_environment.ProtectedBy.project_yml,
     )
     assert result.code == 200
     query = """
@@ -349,7 +350,7 @@ async def test_query_environment_settings(server, client, setup_database):
         if setting_name in modified_settings:
             assert setting_value["value"] == modified_settings[setting_name]
             assert setting_value["protected"]
-            assert setting_value["protected_by"] == model.ProtectedBy.project_yml
+            assert setting_value["protected_by"] == dto_environment.ProtectedBy.project_yml
         else:
             assert setting_value["value"] == api_result.result["metadata"][setting_name]["default"]
             assert setting_value["protected"] is False

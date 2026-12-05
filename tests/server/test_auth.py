@@ -27,7 +27,7 @@ import pytest
 import nacl.pwhash
 import utils
 from inmanta import config, const, data
-from inmanta.data.model import AuthMethod, RoleAssignmentsPerEnvironment
+from inmanta.dto.auth import AuthMethod, RoleAssignmentsPerEnvironment
 from inmanta.protocol import common, exceptions
 from inmanta.protocol.auth import auth, decorators, policy_engine, providers
 from inmanta.protocol.decorators import handle, method, typedmethod
