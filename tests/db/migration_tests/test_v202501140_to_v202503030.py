@@ -29,7 +29,7 @@ from inmanta import const, loader
 from inmanta.agent.code_manager import CodeManager
 from inmanta.data.model import InmantaModule as InmantaModuleDTO
 from inmanta.data.model import ModuleFileMetadata
-from inmanta.data.sqlalchemy import InmantaModule
+from inmanta.db.models import InmantaModule
 
 file_name_regex = re.compile("test_v([0-9]{9})_to_v[0-9]{9}")
 part = file_name_regex.match(__name__)[1]
