@@ -65,15 +65,12 @@ from inmanta.dto import diff as dto_diff
 from inmanta.dto import discovery as dto_discovery
 from inmanta.dto import dryrun as dto_dryrun
 from inmanta.dto import environment as dto_environment
+from inmanta.dto import install as dto_install
 from inmanta.dto import notification as dto_notification
+from inmanta.dto import paging as dto_paging
 from inmanta.dto import parameter as dto_parameter
 from inmanta.dto import resource as dto_resource
-from inmanta.dto.auth import AuthMethod
-from inmanta.dto.diff import AttributeStateChange
-from inmanta.dto.install import PipConfig
 from inmanta.dto.log import LogLine as LogLine  # noqa: F401  kept importable as data.LogLine
-from inmanta.dto.paging import PagingBoundaries
-from inmanta.dto.resource import ReleasedResourceState
 from inmanta.protocol.exceptions import BadRequest, NotFound
 from inmanta.server import config
 from inmanta.stable_api import stable_api
@@ -495,7 +492,9 @@ class DatabaseOrderV2(ABC):
         """Return the order of this paging request"""
 
     @abstractmethod
-    def get_paging_boundaries(self, first: abc.Mapping[str, object], last: abc.Mapping[str, object]) -> PagingBoundaries:
+    def get_paging_boundaries(
+        self, first: abc.Mapping[str, object], last: abc.Mapping[str, object]
+    ) -> dto_paging.PagingBoundaries:
         """Return the page boundaries, given the first and last record of the page"""
 
 
@@ -604,7 +603,9 @@ class SingleDatabaseOrder(DatabaseOrderV2, ABC):
         )
         return f" ORDER BY {order_by_part}"
 
-    def get_paging_boundaries(self, first: abc.Mapping[str, object], last: abc.Mapping[str, object]) -> PagingBoundaries:
+    def get_paging_boundaries(
+        self, first: abc.Mapping[str, object], last: abc.Mapping[str, object]
+    ) -> dto_paging.PagingBoundaries:
         """Return the page boundaries, given the first and last record returned"""
         if self.get_order() == PagingOrder.ASC:
             first, last = last, first
@@ -617,7 +618,7 @@ class SingleDatabaseOrder(DatabaseOrderV2, ABC):
             assert in_value is not None
             return in_value
 
-        return PagingBoundaries(
+        return dto_paging.PagingBoundaries(
             start=assert_not_null(order_type.get_value(first[order_column_name])),
             first_id=None,
             end=assert_not_null(order_type.get_value(last[order_column_name])),
@@ -715,7 +716,9 @@ class AbstractDatabaseOrderV2(SingleDatabaseOrder, ABC):
             self.get_order_by_column_type().as_basic_order_elements(self.order_by_column, order)
         ) + id_type.as_basic_order_elements(id_name, order)
 
-    def get_paging_boundaries(self, first: abc.Mapping[str, object], last: abc.Mapping[str, object]) -> PagingBoundaries:
+    def get_paging_boundaries(
+        self, first: abc.Mapping[str, object], last: abc.Mapping[str, object]
+    ) -> dto_paging.PagingBoundaries:
         """Return the page boundaries, given the first and last record returned"""
         if self.get_order() == PagingOrder.ASC:
             first, last = last, first
@@ -725,7 +728,7 @@ class AbstractDatabaseOrderV2(SingleDatabaseOrder, ABC):
 
         id_column, id_type = self.id_column
 
-        return PagingBoundaries(
+        return dto_paging.PagingBoundaries(
             start=order_type.get_value(first[order_column_name]),
             first_id=id_type.get_value(first[id_column]),
             end=order_type.get_value(last[order_column_name]),
@@ -4867,7 +4870,7 @@ class ResourcePersistentState(BaseDocument):
                 diff[ResourceIdStr(str(record["resource_id"]))] = dto_diff.ResourceComplianceDiff(
                     report_only=cast(bool, record["report_only"]),
                     attribute_diff=(
-                        cast(dict[str, AttributeStateChange] | None, record["diff"])
+                        cast(dict[str, dto_diff.AttributeStateChange] | None, record["diff"])
                         if compliance_status is state.Compliance.NON_COMPLIANT
                         else None
                     ),
@@ -6133,9 +6136,9 @@ class Resource(BaseDocument):
             last_deploy=cast(datetime.datetime, record["latest_deploy"]),
             first_generated_time=cast(datetime.datetime, record["first_generated_time"]),
             attributes=cast(JsonType, attributes),
-            status=cast(ReleasedResourceState, record["status"]),
+            status=cast(dto_resource.ReleasedResourceState, record["status"]),
             requires_status={
-                cast(ResourceIdStr, record["resource_id"]): cast(ReleasedResourceState, record["status"])
+                cast(ResourceIdStr, record["resource_id"]): cast(dto_resource.ReleasedResourceState, record["status"])
                 for record in status_result
             },
         )
@@ -6353,7 +6356,7 @@ class ConfigurationModel(BaseDocument):
     date: datetime.datetime | None = None
     partial_base: Optional[int] = None
 
-    pip_config: PipConfig | None = None
+    pip_config: dto_install.PipConfig | None = None
 
     released: bool = False
     version_info: dict[str, object] | None = None
@@ -6377,7 +6380,7 @@ class ConfigurationModel(BaseDocument):
         total: int,
         version_info: JsonType | None,
         partial_base: int,
-        pip_config: PipConfig | None,
+        pip_config: dto_install.PipConfig | None,
         connection: Connection | None = None,
         project_constraints: str | None = None,
     ) -> "ConfigurationModel":
@@ -7007,7 +7010,7 @@ class User(BaseDocument):
     id: uuid.UUID
     username: str
     password_hash: str
-    auth_method: AuthMethod
+    auth_method: dto_auth.AuthMethod
     is_admin: bool = False
 
     @classmethod
