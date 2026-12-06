@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Mapping, Sequence, cast
 
 import docstring_parser
 
-import inmanta.data.sqlalchemy as models
+import inmanta.db.models as models
 import strawberry
 from inmanta import data
 from inmanta.data import get_session, get_session_factory
@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from inmanta.server.services.compilerservice import CompilerService
 
 """
-The strawberry models in this file are mapped from the sqlalchemy models in inmanta.data.sqlalchemy.models.
+The strawberry models in this file are mapped from the sqlalchemy models in inmanta.db.models.
 We use a `StrawberrySQLAlchemyMapper` to map a sqlalchemy model to a strawberry model via the `type` decorator.
 
 There are 4 important building blocks that we have to take into account:

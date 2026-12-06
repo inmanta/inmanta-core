@@ -20,7 +20,7 @@ import uuid
 
 import pytest
 
-import inmanta.data.sqlalchemy as models
+import inmanta.db.models as models
 import inmanta.graphql.schema as graphql_schema
 import strawberry
 from inmanta import const, data
