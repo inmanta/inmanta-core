@@ -12,6 +12,18 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+# The SQLAlchemy models: one mapped class per table of the database.
+#
+# What goes here: the tables, their columns, constraints, indexes and relationships, properties derived from the
+# columns, and the conversion of a row to its DTO.
+# What does not go here: statements that read or write rows. Those go in a repository, see inmanta.db.repository.
+# The query classmethods that some models still have predate this rule, do not add new ones.
+#
+# All models stay in this one module. The relationships refer to each other by class name, so every model has to be
+# imported before any of them can be used.
+#
+# This module must not import inmanta.data, tests/db/test_models_import.py guards that.
+
 import datetime
 import uuid
 from typing import Any, Callable, Optional, Sequence

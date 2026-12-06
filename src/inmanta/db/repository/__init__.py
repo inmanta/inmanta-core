@@ -11,3 +11,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 Contact: code@inmanta.com
 """
+
+# The repositories: the statements that read and write the tables described by inmanta.db.models.
+#
+# One module per topic. This file stays empty, so that importing one repository does not load the others.
+#
+# A repository runs its statements on a session it gets from the caller. The caller owns the transaction: a repository
+# never commits.
