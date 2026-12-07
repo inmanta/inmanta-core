@@ -20,7 +20,6 @@ import asyncio
 import contextlib
 import dataclasses
 import datetime
-import enum
 import functools
 import hashlib
 import importlib.metadata
@@ -36,7 +35,6 @@ import socket
 import threading
 import time
 import typing
-import uuid
 import warnings
 from abc import ABC, abstractmethod
 from asyncio import AbstractEventLoop, CancelledError, Event, Lock, Task, ensure_future, gather
@@ -570,58 +568,6 @@ class JSONSerializable(ABC):
         calling JSONSerializable.default eventually resolves to a trivially serializable object.
         """
         raise NotImplementedError()
-
-
-def _encode_common_types(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    Encode the types every Inmanta json encoder supports. A datetime is written as is, naive or not: the public encoders
-    below differ in how they interpret a naive datetime before they delegate to this one.
-    """
-    if isinstance(o, JSONSerializable):
-        return o.json_serialization_step()
-
-    if isinstance(o, (uuid.UUID, pydantic.AnyUrl, pydantic_core.Url)):
-        return str(o)
-
-    if isinstance(o, pydantic.SecretStr):
-        # Never serialize the secret value across a (de)serialization boundary (e.g. the policy
-        # engine input); emit the redacted form (str(SecretStr) == "**********").
-        return str(o)
-
-    if isinstance(o, datetime.datetime):
-        return o.isoformat(timespec="microseconds")
-
-    if hasattr(o, "to_dict"):
-        return o.to_dict()  # type: ignore
-
-    if isinstance(o, enum.Enum):
-        return o.name
-
-    if isinstance(o, Exception):
-        # Logs can push exceptions through RPC. Return a string representation.
-        return str(o)
-
-    if isinstance(o, pydantic.BaseModel):
-        return o.model_dump(by_alias=True)
-
-    if dataclasses.is_dataclass(o) and not isinstance(o, type):
-        return dataclasses.asdict(o)
-
-    LOGGER.error("Unable to serialize %s", o)
-    raise TypeError(repr(o) + " is not JSON serializable")
-
-
-@stable_api
-def internal_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    Json encoder for values that stay inside the orchestrator, e.g. the ones stored in the database. A naive datetime is
-    taken to be local time and written with an explicit offset.
-    """
-    if isinstance(o, datetime.datetime):
-        # Internally, all naive datetime instances are assumed local. Returns ISO timestamp with explicit timezone offset.
-        return _encode_common_types(o if o.tzinfo is not None else o.astimezone())
-
-    return _encode_common_types(o)
 
 
 _ANY_ADAPTER: pydantic.TypeAdapter[object] = pydantic.TypeAdapter(object)
