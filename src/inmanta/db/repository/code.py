@@ -14,8 +14,8 @@ Contact: code@inmanta.com
 
 import dataclasses
 import uuid
-from collections.abc import Mapping
-from typing import Optional, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Optional
 
 import asyncpg
 
