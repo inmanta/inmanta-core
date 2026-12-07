@@ -26,7 +26,8 @@ import pytest
 
 import nacl.pwhash
 from inmanta import config, const, data
-from inmanta.data.sqlalchemy import Token, TokenRepository
+from inmanta.db.models import Token
+from inmanta.db.repository.token import TokenRepository
 from inmanta.dto.auth import AuthMethod
 from inmanta.protocol import endpoints
 from inmanta.protocol.auth import auth

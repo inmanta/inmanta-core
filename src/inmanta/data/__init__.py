@@ -56,7 +56,7 @@ from crontab import CronTab
 from inmanta import const, resources, util
 from inmanta.const import AgentStatus, ResourceState
 from inmanta.data import schema
-from inmanta.data.sqlalchemy import AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles
+from inmanta.db.models import AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles
 from inmanta.deploy import state
 from inmanta.dto import agent as dto_agent
 from inmanta.dto import auth as dto_auth

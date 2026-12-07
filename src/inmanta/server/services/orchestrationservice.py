@@ -36,7 +36,7 @@ from inmanta import const, data
 from inmanta.const import ResourceState
 from inmanta.data import APILIMIT, AVAILABLE_VERSIONS_TO_KEEP, InvalidSort, ResourcePersistentState, RowLockMode
 from inmanta.data.dataview import DesiredStateVersionView
-from inmanta.data.sqlalchemy import AgentModules, ConfigurationModelModules, InmantaModule, ModulePin
+from inmanta.db.models import AgentModules, ConfigurationModelModules, InmantaModule, ModulePin
 from inmanta.dto.agent import AgentName
 from inmanta.dto.code import InmantaModule as InmantaModuleDTO
 from inmanta.dto.code import InmantaModuleName

@@ -37,7 +37,8 @@ from asyncpg import StringDataRightTruncationError
 
 from inmanta import config, const, data
 from inmanta.data import AUTOSTART_AGENT_DEPLOY_INTERVAL, AUTOSTART_AGENT_REPAIR_INTERVAL, Setting
-from inmanta.data.sqlalchemy import Token, TokenRepository
+from inmanta.db.models import Token
+from inmanta.db.repository.token import TokenRepository
 from inmanta.dto import auth as dto_auth
 from inmanta.dto.desiredstate import ModelMetadata
 from inmanta.dto.environment import (

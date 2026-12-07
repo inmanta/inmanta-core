@@ -27,7 +27,7 @@ import pytest
 
 from inmanta import const, loader
 from inmanta.agent.code_manager import CodeManager
-from inmanta.data.sqlalchemy import InmantaModule
+from inmanta.db.models import InmantaModule
 from inmanta.dto.code import InmantaModule as InmantaModuleDTO
 from inmanta.dto.code import ModuleFileMetadata
 
