@@ -38,7 +38,7 @@ from pytest import fixture
 import packaging.requirements
 import utils
 from inmanta import compiler, const, env, loader
-from inmanta.data.model import InmantaModule, ModuleFileMetadata, ModuleSourceMetadata
+from inmanta.dto.code import InmantaModule, ModuleFileMetadata, ModuleSourceMetadata
 from inmanta.env import PipConfig
 from inmanta.loader import ModuleSource, SourceNotFoundException
 from inmanta.module import ModuleV2, Project

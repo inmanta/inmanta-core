@@ -94,11 +94,13 @@ from inmanta.agent.write_barier_executor import WriteBarierExecutorManager
 from inmanta.ast import CompilerException
 from inmanta.config import log_dir
 from inmanta.const import ResourceState
-from inmanta.data.model import AuthMethod, EnvSettingType, PipConfig
 from inmanta.data.schema import SCHEMA_VERSION_TABLE
 from inmanta.db import util as db_util
 from inmanta.db.util import PGRestore
 from inmanta.deploy import scheduler
+from inmanta.dto.auth import AuthMethod
+from inmanta.dto.environment import EnvSettingType
+from inmanta.dto.install import PipConfig
 from inmanta.env import ActiveEnv, LocalPackagePath, VirtualEnv, process_env, store_venv, swap_process_env
 from inmanta.export import ResourceDict, cfg_env, unknown_parameters
 from inmanta.logging import InmantaLoggerConfig

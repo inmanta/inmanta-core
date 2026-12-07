@@ -26,7 +26,7 @@ import inmanta.ast.export as ast_export
 import inmanta.compiler as compiler
 from inmanta.ast import CompilerException, DoubleSetException, ExplicitPluginException, NotFoundException
 from inmanta.config import Config
-from inmanta.data.model import CompileData
+from inmanta.dto.compile import CompileData
 from inmanta.parser import ParserException
 
 
