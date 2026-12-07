@@ -2627,6 +2627,14 @@ async def test_put_partial_requires_cycle(server, client, environment, clienthel
             {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["a2"], "a2": ["a3"]},
             {"a2": {"a3"}},
         ),
+        # The new requires are a1 -> a2, a2 -> a3 and a3 -> s2. Resources a2, a3, s2, s3 and s4 are reachable from a2, a3
+        # or s2, and dependents a2 and a3 are among them. The requires of the downstream resources s2 and s3 are returned
+        # as well, although s2, s3 and s4 can't reach a dependent of a new requires.
+        (
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["a2"], "a2": ["a3"], "a3": ["s2"]},
+            {"a2": {"a3"}, "a3": {"s2"}, "s2": {"s3"}, "s3": {"s4"}},
+        ),
         # All requires of the rewritten resource sets already exist in the base version
         (
             {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["s1"]},
