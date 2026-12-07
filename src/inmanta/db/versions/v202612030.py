@@ -30,8 +30,10 @@ async def update(connection: Connection) -> None:
 
     Changing the collation of a column doesn't rewrite the table, it only rebuilds the indexes on that column.
 
-    The lists that users see sort text on (lower(col), col). The indexes that only served to sort the resource lists are
-    replaced by indexes in that order, and discovered resources get one for their default sort.
+    The lists that users see sort text on (lower(col), col), and resource lists break ties on the resource id in the same
+    way. The indexes that only served to sort the resource lists are replaced by indexes in that order, and discovered
+    resources get one for their default sort. The resource list indexes end on lower(resource_id): the database only
+    sorts on resource_id itself among resource ids that differ only in case, so it doesn't need to be in the index.
     """
     schema = """
         -- Some databases that installed v202403280 don't have these indexes
@@ -171,11 +173,11 @@ async def update(connection: Connection) -> None:
             ALTER COLUMN resource_id TYPE varchar COLLATE "C";
 
         CREATE INDEX resource_persistent_state_env_lower_agent_index
-            ON public.resource_persistent_state (environment, lower(agent), agent, resource_id);
+            ON public.resource_persistent_state (environment, lower(agent), agent, lower(resource_id));
         CREATE INDEX resource_persistent_state_env_lower_resource_type_index
-            ON public.resource_persistent_state (environment, lower(resource_type), resource_type, resource_id);
+            ON public.resource_persistent_state (environment, lower(resource_type), resource_type, lower(resource_id));
         CREATE INDEX resource_persistent_state_env_lower_resource_id_value_index
-            ON public.resource_persistent_state (environment, lower(resource_id_value), resource_id_value, resource_id);
+            ON public.resource_persistent_state (environment, lower(resource_id_value), resource_id_value, lower(resource_id));
         CREATE INDEX resource_persistent_state_env_lower_resource_id_index
             ON public.resource_persistent_state (environment, lower(resource_id), resource_id);
         CREATE INDEX discoveredresource_env_lower_discovered_resource_id_index
