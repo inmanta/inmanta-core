@@ -234,7 +234,7 @@ An agent installs:
 * every module whose Python code defines a resource or a handler used by the resources this agent manages;
 * every module whose Python code defines a reference;
 * every module of the model that is installed in editable mode in the compiler's virtual environment, because the
-  handler code of another module may import it;
+  handler code of another module may import it. This is typically only relevant during development;
 * the dependencies of these modules, which pip resolves.
 
 The way an agent installs a module depends on how that module is installed in the compiler's virtual environment.
@@ -258,8 +258,8 @@ A new version of any module of the model or a change to the constraints of the p
 on every agent. A change to the extras of a module yields one on the agents that install that module. Unused virtual
 environments are removed after :inmanta.config:option:`agent.executor-venv-retention-time`.
 
-A partial export keeps the modules of its base version. It fails if it uses a different version or different extras
-of a module of the base version, unless it is run with ``--allow-handler-code-update``
+A partial export keeps the modules of its base version. The export fails if it tries to push a different version or
+different extras of a module of the base version, unless it is run with ``--allow-handler-code-update``
 (See :doc:`/reference/expertfeatures`).
 
 .. _setting_up_pip_index_authentication:
