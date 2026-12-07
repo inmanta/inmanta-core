@@ -985,6 +985,53 @@ async def test_lists_sort_text_case_insensitively(init_dataclasses_and_load_sche
     assert (await data.Role.get_roles_for_user("alpha")).assignments == {env.id: expected}
 
 
+def test_text_sort_columns_sort_case_insensitively() -> None:
+    """
+    Verify that every text column the paged lists sort or break ties on sorts case-insensitively, so a new one can't
+    bring back a case-sensitive order. A text column whose values have no case may sort bytewise: those are listed here.
+    """
+    no_case = {
+        # The resource status, cast to text from an enum whose values are lowercase
+        ("ResourceStatusOrder", "status"),
+        # A hexadecimal hash
+        ("ResourceHistoryOrder", "attribute_hash"),
+    }
+
+    def subclasses(cls: type[data.DatabaseOrderV2]) -> Iterator[type[data.DatabaseOrderV2]]:
+        for subclass in cls.__subclasses__():
+            yield subclass
+            yield from subclasses(subclass)
+
+    checked: set[tuple[str, str]] = set()
+    for order_class in dict.fromkeys(subclasses(data.DatabaseOrderV2)):
+        try:
+            sort_columns = order_class.get_valid_sort_columns()
+        except NotImplementedError:
+            # A base class without sort columns of its own
+            continue
+        columns = list(sort_columns.items())
+        order = order_class(order_by_column=next(iter(sort_columns)), order=data.PagingOrder.ASC)
+        if isinstance(order, data.AbstractDatabaseOrderV2):
+            columns.append(order.id_column)
+        for name, column_type in columns:
+            if column_type.base_type is not str:
+                continue
+            checked.add((order_class.__name__, name))
+            assert (
+                isinstance(column_type, data.NaturalStringColumn) or (order_class.__name__, name) in no_case
+            ), f"{order_class.__name__} sorts text column {name} bytewise: declare it as a StringColumn"
+    assert ("ResourceStatusOrder", "resource_id") in checked
+    assert no_case <= checked
+
+
+async def test_get_list_paged_refuses_text_sort() -> None:
+    """
+    Verify that get_list_paged refuses to sort on a text column, which it can't sort case-insensitively.
+    """
+    with pytest.raises(RuntimeError, match="can't sort on text column name"):
+        await data.Project.get_list_paged(page_by_column="name", order_by_column="name")
+
+
 async def test_get_resources(init_dataclasses_and_load_schema):
     project = data.Project(name="test")
     await project.insert()
