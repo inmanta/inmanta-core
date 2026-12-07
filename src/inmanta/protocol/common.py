@@ -56,10 +56,6 @@ if TYPE_CHECKING:
     from inmanta.protocol.rest.client import RESTClient
 
 
-# Deprecated, use inmanta.util.to_json. Kept importable here because that is where they have always been part of the API.
-custom_json_encoder = util.protocol_json_encoder
-json_encode = util.json_encode
-
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
 HTML_ENCODING = "ISO-8859-1"

@@ -660,17 +660,6 @@ def protocol_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes
     return api_boundary_json_encoder(o, tz_aware)
 
 
-@stable_api
-def json_encode(value: object, tz_aware: bool = True) -> str:
-    """
-    Encode a value as json, with protocol_json_encoder for the types json itself does not support.
-
-    Deprecated: use to_json, which the API uses. This function will be removed.
-    """
-    # see json_encode in tornado.escape
-    return json.dumps(value, default=functools.partial(protocol_json_encoder, tz_aware=tz_aware)).replace("</", "<\\/")
-
-
 _ANY_ADAPTER: pydantic.TypeAdapter[object] = pydantic.TypeAdapter(object)
 
 
