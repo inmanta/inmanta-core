@@ -37,7 +37,7 @@ from pytest import fixture
 
 import packaging.requirements
 import utils
-from inmanta import compiler, const, env, loader, moduletool
+from inmanta import compiler, const, env, loader
 from inmanta.dto.code import InmantaModule, ModuleFileMetadata, ModuleSourceMetadata
 from inmanta.env import PipConfig
 from inmanta.loader import ModuleSource, SourceNotFoundException
@@ -514,7 +514,7 @@ def module_path(tmpdir):
 def test_plugin_module_finder(
     tmpdir: py.path.local,
     tmpvenv_active_inherit: env.VirtualEnv,
-    modules_dir: str,
+    modules_v2_dir: str,
     local_module_package_index: str,
     prefer_finder: bool,
     reload: bool,
@@ -532,28 +532,20 @@ def test_plugin_module_finder(
     module: str = "mymodule"
     python_module: str = f"{const.PLUGINS_PACKAGE}.{module}"
 
-    # set up libs dir for the custom module finder
+    # Set up the module path of the custom module finder. The finder looks up inmanta_plugins.<module> at
+    # <module path>/<module>/plugins/__init__.py, so that file is all it needs. Its `where` tells it apart from the copy
+    # installed in the venv.
     libs_dir: py.path.local = tmpdir.mkdir("libs")
-    module_dir: py.path.local = libs_dir.join(module)
-    utils.v1_module_from_template(
-        os.path.join(modules_dir, "minimalv1module"),
-        str(module_dir),
-        new_name=module,
-        new_content_init_py="where = 'libs'",
-    )
+    libs_dir.join(module, "plugins", "__init__.py").write("where = 'libs'", ensure=True)
 
     # install module in venv
-    venv_module_dir: py.path.local = tmpdir.join("mymodule_for_venv")
-    utils.v1_module_from_template(
-        str(module_dir),
-        str(venv_module_dir),
+    utils.module_from_template(
+        os.path.join(modules_v2_dir, "minimalv2module"),
+        str(tmpdir.join("mymodule_for_venv")),
+        new_name=module,
         new_content_init_py="where = 'venv'",
-    )
-    mod_artifact_paths = moduletool.ModuleTool().build(path=str(venv_module_dir), wheel=True)
-    env.process_env.install_for_config(
-        requirements=[],
-        paths=[env.LocalPackagePath(path=mod_artifact_paths[0])],
-        config=PipConfig(index_url=local_module_package_index),
+        install=True,
+        pip_config=PipConfig(index_url=local_module_package_index),
     )
 
     module_to_reload: Optional[ModuleType] = None
@@ -583,7 +575,7 @@ def test_plugin_module_finder(
         mod = module_to_reload
     else:
         mod = importlib.import_module(python_module)
-    assert mod.where == "libs" if prefer_finder else "venv"
+    assert mod.where == ("libs" if prefer_finder else "venv")
 
 
 def test_code_loader_prefer_finder(tmpdir: py.path.local, deactive_venv) -> None:

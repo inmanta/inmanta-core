@@ -443,7 +443,7 @@ async def test_scheduler_initialize_multiple_versions(
 
     for rid in (rid1, rid2):
         status = (await client.resource_details(tid=environment, rid=rid).value()).status
-        assert status == const.ResourceState.deployed if reset_state else const.ResourceState.available
+        assert status == (const.ResourceState.deployed if reset_state else const.ResourceState.available)
 
     # start / resume agent
     if agent is None:

@@ -158,10 +158,10 @@ async def test_delete_protected_environment(server, client):
     async def assert_env_deletion(env_id: str, deletion_succeeds: bool) -> None:
         # Execute delete operation
         result = await client.environment_delete(env_id)
-        assert result.code == 200 if deletion_succeeds else 403
+        assert result.code == (200 if deletion_succeeds else 403)
         # Assert result
         result = await client.environment_get(env_id)
-        assert result.code == 404 if deletion_succeeds else 200
+        assert result.code == (404 if deletion_succeeds else 200)
 
     # Test default setting
     env_id = await create_environment()
@@ -209,7 +209,7 @@ async def test_clear_protected_environment(server, client):
         assert len(result.result["versions"]) != 0
         # Execute clear operation
         result = await client.environment_clear(env_id)
-        assert result.code == 200 if clear_succeeds else 403
+        assert result.code == (200 if clear_succeeds else 403)
         # Assert result
         result = await client.list_versions(env_id)
         assert result.code == 200
