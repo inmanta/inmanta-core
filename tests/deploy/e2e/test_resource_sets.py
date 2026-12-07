@@ -2600,17 +2600,15 @@ async def test_put_partial_requires_cycle(server, client, environment, clienthel
 @pytest.mark.parametrize(
     "base_requires, partial_requires, expected_requires",
     [
-        # The new requires are a1 -> s1 and a2 -> a3. Dependent a2 is reachable from dependency s1, so the requires
-        # between the resources reachable from s1 or a3 are returned. The requires of the shared resources s2 and s3 are
-        # rewritten, but they are not new.
+        # The new requires are a1 -> s1 and a2 -> a3. Resources s1, a2 and a3 are reachable from s1 or a3, and dependent
+        # a2 is one of them. The requires of the shared resources s2 and s3 are rewritten, but they are not new.
         (
             {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
             {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["s1"], "a2": ["a3"]},
             {"s1": {"a2"}, "a2": {"a3"}},
         ),
-        # The new requires are a1 -> s1, a2 -> a3 and a3 -> s4. Dependent a2 is reachable from dependency s1, so all
-        # requires between the resources reachable from s1, a3 or s4 are returned, including a3 -> s4, which can't be
-        # part of a cycle because s4 doesn't reach any dependent of a new requires relationship.
+        # The new requires are a1 -> s1, a2 -> a3 and a3 -> s4. Resources s1, a2, a3 and s4 are reachable from s1, a3 or
+        # s4, and dependents a2 and a3 are among them.
         (
             {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
             {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["s1"], "a2": ["a3"], "a3": ["s4"]},
@@ -2621,6 +2619,13 @@ async def test_put_partial_requires_cycle(server, client, environment, clienthel
             {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
             {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["a2"]},
             {},
+        ),
+        # The new requires form the chain a1 -> a2 -> a3. Resources a2 and a3 are reachable from a2 or a3, and dependent
+        # a2 is one of them.
+        (
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["a2"], "a2": ["a3"]},
+            {"a2": {"a3"}},
         ),
         # All requires of the rewritten resource sets already exist in the base version
         (
@@ -2640,9 +2645,9 @@ async def test_get_requires_that_can_form_cycle(
     expected_requires: dict[str, set[str]],
 ) -> None:
     """
-    Verify that ResourceSet.get_requires_that_can_form_cycle returns the requires relationships between the resources
-    that are reachable from the dependency of a requires relationship that is new with respect to the base version,
-    and that it returns nothing when no dependent of such a requires relationship is reachable.
+    Verify that ResourceSet.get_requires_that_can_form_cycle only returns the requires relationships of the resources
+    that are reachable from the dependency of a requires relationship that is new with respect to the base version, and
+    only when the dependent of such a requires relationship is reachable as well.
 
     :param base_requires: Maps the key of a resource in the base version to the keys of the resources it requires.
     :param partial_requires: Maps the key of a resource in the partial compile of set-a and the shared resource set to

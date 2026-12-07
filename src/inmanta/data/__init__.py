@@ -5208,9 +5208,10 @@ class ResourceSet(BaseDocument):
         This method assumes that the requires relationships of the base version don't contain a cycle. This holds because a
         full compile is required after an upgrade of the server and the server checks the entire model of a full compile
         for cycles. As such, every cycle in the given version contains a requires relationship u -> v that doesn't exist in
-        the base version, and all resources of that cycle, including u, are reachable from v. When no such u is reachable
-        from any such v, the given version doesn't contain a cycle and an empty result is returned. Otherwise, the requires
-        relationships between the resources reachable from any such v are returned. They may or may not contain a cycle.
+        the base version, and all resources of that cycle, including u, are reachable from v. Only the requires
+        relationships of the resources that are reachable from such a v are returned, and only if such a u is reachable
+        from such a v. When the result is empty, the given version doesn't contain a cycle. When the result is not empty,
+        it may or may not contain a cycle.
 
         :param environment: The environment of the versions.
         :param base_version: The version of the configuration model that the given version is based on.
@@ -5224,8 +5225,9 @@ class ResourceSet(BaseDocument):
         # The recursive query only tracks resource ids and not transfers.
         # This is done to improve the performance of the query, because a resource
         # can have many incoming and outgoing requires relationships.
-        # The requires graph is only walked forwards, because walking it backwards requires a jsonb containment
-        # lookup for every reached resource, which is slow on the rows of a version that was just inserted.
+        # The query only walks the requires graph forwards, because walking backwards over the resource table requires
+        # a jsonb containment lookup for every reached resource, which is slow on the rows of a version that was just
+        # inserted.
         query = """
             WITH RECURSIVE new_requires AS (
                 SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
@@ -5277,8 +5279,6 @@ class ResourceSet(BaseDocument):
             )
             SELECT req.resource_id_dependent, req.resource_id_dependency
             FROM reqs_from_reachable_resources AS req
-            INNER JOIN reachable_from_dependencies AS dependency
-                ON dependency.resource_id=req.resource_id_dependency
             -- Without a dependent of a new requires relationship that is reachable from a dependency of a new requires
             -- relationship, the version doesn't contain a cycle.
             WHERE EXISTS (
