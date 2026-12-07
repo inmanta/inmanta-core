@@ -5209,9 +5209,10 @@ class ResourceSet(BaseDocument):
         full compile is required after an upgrade of the server and the server checks the entire model of a full compile
         for cycles. As such, every cycle in the given version contains a requires relationship u -> v that doesn't exist in
         the base version, and all resources of that cycle, including u, are reachable from v. Only the requires
-        relationships of the resources that are reachable from such a v are returned, and only if such a u is reachable
-        from such a v. When the result is empty, the given version doesn't contain a cycle. When the result is not empty,
-        it may or may not contain a cycle.
+        relationships of the resources that are reachable from the dependency of a new requires relationship are
+        returned, and only if the dependent of a new requires relationship is reachable from the dependency of a
+        (possibly different) new requires relationship. When the result is empty, the given version doesn't contain a
+        cycle. When the result is not empty, it may or may not contain a cycle.
 
         :param environment: The environment of the versions.
         :param base_version: The version of the configuration model that the given version is based on.
@@ -5226,8 +5227,9 @@ class ResourceSet(BaseDocument):
         # This is done to improve the performance of the query, because a resource
         # can have many incoming and outgoing requires relationships.
         # The query only walks the requires graph forwards, because walking backwards over the resource table requires
-        # a jsonb containment lookup for every reached resource, which is slow on the rows of a version that was just
-        # inserted.
+        # a jsonb containment lookup on the resource_attributes_index GIN index for every reached resource, which is
+        # slow on the rows of a version that was just inserted. These rows are still in the pending list of the GIN
+        # index, which is scanned sequentially for every lookup.
         query = """
             WITH RECURSIVE new_requires AS (
                 SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
