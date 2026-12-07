@@ -7,6 +7,8 @@ destination-branches: [master]
 sections:
   minor-improvement: "{{description}}"
   upgrade-note: |
+    - Lists sorted on a text field sort in the same order on every database. After the case-insensitive comparison,
+      characters sort by their character code: `agent-a` sorts before `agent1`, and `agent1` before `agent_a`.
     - The upgrade rebuilds every index on a text column of the database, which can take several minutes on a large
       database. The tables themselves are not rewritten.
     - If a unique index on a text column was already damaged by an earlier change of the collation, it may hold
