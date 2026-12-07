@@ -19,6 +19,7 @@ Contact: code@inmanta.com
 import asyncio
 import base64
 import datetime
+import enum
 import json
 import logging
 import random
@@ -38,7 +39,7 @@ from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 from tornado.httputil import url_concat
 
 import utils
-from inmanta import config, const, protocol
+from inmanta import config, const, protocol, util
 from inmanta.const import ClientType
 from inmanta.data.model import BaseModel
 from inmanta.execute.util import Unknown
@@ -55,7 +56,6 @@ from inmanta.protocol.common import (
     MethodProperties,
     Result,
     ReturnValue,
-    encode_api_body,
 )
 from inmanta.protocol.methods import ENV_OPTS
 from inmanta.protocol.rest import CallArguments
@@ -551,8 +551,7 @@ def test_pydantic_json():
     assert project is not new
 
 
-@pytest.mark.parametrize("tz_aware", [True, False])
-def test_encode_api_body(tz_aware: bool) -> None:
+def test_to_json() -> None:
     """
     Test the serialization of the types API bodies contain on top of plain JSON types
     """
@@ -560,6 +559,9 @@ def test_encode_api_body(tz_aware: bool) -> None:
     class Project(BaseModel):
         name: str = pydantic.Field(alias="projectName")
         created: datetime.datetime
+
+    class Color(enum.Enum):
+        red = 1
 
     utc = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc)
     plus_two = datetime.datetime(2026, 1, 1, 14, 0, 0, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=2)))
@@ -573,35 +575,40 @@ def test_encode_api_body(tz_aware: bool) -> None:
         "unknown": [Unknown(source=None)],
         "state": const.ResourceState.deployed,
         "level": const.LogLevel.INFO,
+        "color": Color.red,
+        "error": ValueError("failed"),
+        "tags": {"a"},
         "html": "</script>",
         "big": 2**70,
+        "nan": float("nan"),
+        "surrogate": "a\ud800b",
         1: "int key",
     }
-    encoded = encode_api_body(value, tz_aware=tz_aware)
+    encoded = util.to_json(value)
     assert b"<\\/script>" in encoded
 
-    if tz_aware:
-        timestamps = {"utc": "2026-01-01T12:00:00Z", "plus_two": "2026-01-01T14:00:00.000005+02:00"}
-    else:
-        timestamps = {"utc": "2026-01-01T12:00:00.000000", "plus_two": "2026-01-01T12:00:00.000005"}
     assert json.loads(encoded) == {
-        **timestamps,
+        "utc": "2026-01-01T12:00:00Z",
+        "plus_two": "2026-01-01T14:00:00.000005+02:00",
         "id": str(project_id),
-        "project": {"projectName": "test", "created": timestamps["utc"]},
+        "project": {"projectName": "test", "created": "2026-01-01T12:00:00Z"},
         "unknown": [const.UNKNOWN_STRING],
         "state": "deployed",
         "level": "INFO",
+        "color": 1,
+        "error": "failed",
+        "tags": ["a"],
         "html": "</script>",
         "big": 2**70,
+        "nan": None,
+        "surrogate": "a\ufffdb",
         "1": "int key",
     }
-    assert parse_timestamp(timestamps["utc"]) == utc
-    assert parse_timestamp(timestamps["plus_two"]) == plus_two
+    assert parse_timestamp("2026-01-01T12:00:00Z") == utc
+    assert parse_timestamp("2026-01-01T14:00:00.000005+02:00") == plus_two
 
-    # Values pydantic rejects fall back to json_encode
-    assert json.loads(encode_api_body({"surrogate": "\ud800"})) == {"surrogate": "\ud800"}
     with pytest.raises(TypeError):
-        encode_api_body({"value": object()})
+        util.to_json({"value": object()})
 
 
 async def test_api_body_big_int(server_config, async_finalizer):

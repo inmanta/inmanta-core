@@ -31,6 +31,7 @@ import logging
 import os
 import pathlib
 import pkgutil
+import re
 import socket
 import threading
 import time
@@ -641,7 +642,8 @@ def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnT
 def protocol_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
     """
     The API boundary encoder, extended with the values a compile produces: an Unknown is written as its marker string and
-    a reference is rejected. This is the encoder json_encode uses.
+    a reference is rejected. Use it as json.dumps default where the output must stay stable, e.g. for a hash with
+    sort_keys. Use to_json for anything else.
 
     :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
     """
@@ -660,9 +662,76 @@ def protocol_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes
 
 @stable_api
 def json_encode(value: object, tz_aware: bool = True) -> str:
-    """Encode a value as json, with protocol_json_encoder for the types json itself does not support."""
+    """
+    Encode a value as json, with protocol_json_encoder for the types json itself does not support.
+
+    Deprecated: use to_json, which the API uses. This function will be removed.
+    """
     # see json_encode in tornado.escape
     return json.dumps(value, default=functools.partial(protocol_json_encoder, tz_aware=tz_aware)).replace("</", "<\\/")
+
+
+_ANY_ADAPTER: pydantic.TypeAdapter[object] = pydantic.TypeAdapter(object)
+
+
+def _to_json_fallback(o: object) -> object:
+    """Encode the Inmanta types pydantic does not know."""
+    # Not at module scope: inmanta.references imports this module
+    from inmanta.references import Reference
+
+    if isinstance(o, JSONSerializable):
+        return o.json_serialization_step()
+    if isinstance(o, Unknown):
+        return const.UNKNOWN_STRING
+    if isinstance(o, Reference):
+        # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
+        raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
+    if isinstance(o, Exception):
+        # Logs can push exceptions through RPC
+        return str(o)
+    to_dict = getattr(o, "to_dict", None)
+    if callable(to_dict):
+        return to_dict()
+    raise TypeError(f"{o!r} is not JSON serializable")
+
+
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _replace_surrogates(value: object) -> object:
+    """Replace lone surrogates, which UTF-8 can not encode, in the string values of a json compatible value."""
+    if isinstance(value, str):
+        return _SURROGATE.sub("�", value)
+    if isinstance(value, list):
+        return [_replace_surrogates(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _replace_surrogates(v) for k, v in value.items()}
+    return value
+
+
+@stable_api
+def to_json(value: object) -> bytes:
+    """
+    Encode a value as UTF-8 json, the way the API does: pydantic's json mode, extended with the Inmanta types (an Unknown
+    is written as its marker string, a reference is rejected). Notably, an enum is written as its value, a timestamp as
+    e.g. 2026-01-01T12:00:00Z and a naive timestamp without offset: values crossing the API must be timezone aware.
+    A lone surrogate in a string value, e.g. from undecodable command output, is written as U+FFFD.
+
+    :raises TypeError: The value can not be serialized.
+    """
+    try:
+        encoded = _ANY_ADAPTER.dump_json(value, by_alias=True, fallback=_to_json_fallback)
+    except pydantic_core.PydanticSerializationError as e:
+        if "surrogates not allowed" not in str(e):
+            raise TypeError(str(e)) from e
+        try:
+            plain = _ANY_ADAPTER.dump_python(value, mode="json", by_alias=True, fallback=_to_json_fallback)
+        except UnicodeEncodeError as key_error:
+            # A lone surrogate in a dict key
+            raise TypeError(str(key_error)) from key_error
+        encoded = _ANY_ADAPTER.dump_json(_replace_surrogates(plain))
+    # Escape </ so the json can be embedded in html, see json_encode in tornado.escape
+    return encoded.replace(b"</", b"<\\/")
 
 
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:

@@ -43,7 +43,6 @@ from pydantic import ValidationError
 from pydantic.main import create_model
 from tornado import web
 
-import pydantic_core
 import typing_extensions
 from inmanta import const, types, util
 from inmanta.protocol import exceptions
@@ -57,8 +56,7 @@ if TYPE_CHECKING:
     from inmanta.protocol.rest.client import RESTClient
 
 
-# These live in inmanta.util so that low level code, in particular the DTOs, can encode itself without depending on the
-# protocol layer. Kept importable here because that is where they have always been part of the API.
+# Deprecated, use inmanta.util.to_json. Kept importable here because that is where they have always been part of the API.
 custom_json_encoder = util.protocol_json_encoder
 json_encode = util.json_encode
 
@@ -1177,26 +1175,8 @@ def attach_warnings(code: int, value: Optional[JsonType], warnings: Optional[lis
     return code, value
 
 
-def encode_api_body(value: object, tz_aware: bool = True) -> bytes:
-    """
-    Serialize an API request or response body to UTF-8 encoded JSON.
-
-    Timezone aware timestamps are written in pydantic's ISO 8601 format, e.g. 2026-01-01T00:00:00Z. With tz_aware=False
-    this falls back to json_encode, which writes naive UTC timestamps.
-    """
-    if not tz_aware:
-        return json_encode(value, tz_aware=False).encode()
-    try:
-        encoded = pydantic_core.to_json(value, by_alias=True, fallback=custom_json_encoder)
-    except pydantic_core.PydanticSerializationError:
-        # e.g. a lone surrogate, which the json module escapes, or a value json_encode rejects with a TypeError
-        return json_encode(value).encode()
-    # see json_encode in tornado.escape
-    return encoded.replace(b"</", b"<\\/")
-
-
 def gzipped_json(value: JsonType) -> tuple[bool, bytes]:
-    json_bytes = encode_api_body(value)
+    json_bytes = util.to_json(value)
     if len(json_bytes) < web.GZipContentEncoding.MIN_LENGTH:
         return False, json_bytes
 

@@ -24,7 +24,7 @@ import os
 import sys
 import uuid
 from collections.abc import AsyncIterator, Sequence
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from functools import partial
 
 import pytest
@@ -1476,11 +1476,7 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
     assert resource_action["started"] is not None
     assert resource_action["finished"] is not None
 
-    expected_timestamp: str
-    if opt.server_tz_aware_timestamps.get():
-        expected_timestamp = now.astimezone().isoformat(timespec="microseconds")
-    else:
-        expected_timestamp = now.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+    expected_timestamp = now.astimezone().isoformat(timespec="microseconds")
 
     expected_resource_action_messages = [
         {

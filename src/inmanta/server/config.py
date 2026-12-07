@@ -187,16 +187,6 @@ server_max_request_body_size = Option(
     is_lower_bounded_int(1),
 )
 
-server_tz_aware_timestamps = Option(
-    "server",
-    "tz_aware_timestamps",
-    True,
-    "Whether the server should return timezone aware timestamps. "
-    "If False, the server will serialize timestamps in a time zone naive way (in implicit UTC). "
-    "If True, timestamps are serialized as time zone aware objects.",
-    is_bool,
-)
-
 server_enable_auth = Option("server", "auth", False, "Enable authentication on the server API", is_bool)
 server_auth_method = Option("server", "auth_method", "oidc", "The authentication method to use: oidc, database or jwt", is_str)
 server_additional_auth_header = Option(

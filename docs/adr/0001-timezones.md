@@ -47,7 +47,8 @@ Chosen option: option 3 with timezone-aware internal representation.
 * Support both timezone aware and naive timestamps as API input,
 * Any timezone-naive timestamps represent a timestamp in UTC.
 * Use timezone-naive timestamps in API return values for iso<6.5. For iso>=6.5 this can be configured through the server.tz_aware_timestamps option.
-For iso>=7 use timezone aware timestamps in API return values by default.
+For iso>=7 use timezone aware timestamps in API return values by default. ISO 10 removed the option: API return values
+always hold timezone aware timestamps.
 * Internally (database + code), always use timezone-aware timestamps (objects are converted at
 the API boundary).
 

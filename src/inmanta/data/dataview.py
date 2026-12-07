@@ -69,7 +69,6 @@ from inmanta.dto.resource import LatestReleasedResource, ResourceHistory
 from inmanta.protocol.exceptions import BadRequest
 from inmanta.protocol.return_value_meta import ReturnValueWithMeta
 from inmanta.resources import Id
-from inmanta.server import config as opt
 from inmanta.server.validate_filter import (
     BooleanEqualityFilter,
     BooleanIsNotNullFilter,
@@ -428,7 +427,7 @@ class DataView(FilterValidator, Generic[T_ORDER, T_DTO], ABC):
             if isinstance(value, datetime):
                 # Accross API boundaries, all naive datetime instances are assumed UTC.
                 # Returns ISO timestamp.
-                return datetime_iso_format(value, tz_aware=opt.server_tz_aware_timestamps.get())
+                return datetime_iso_format(value)
             return str(value)
 
         def make_link(**args: Optional[Union[str, int, UUID, datetime]]) -> str:

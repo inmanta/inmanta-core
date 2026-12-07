@@ -240,8 +240,8 @@ class WSMessage(BaseModel):
     action: str
 
     def to_json(self) -> bytes:
-        """Serialize with common.encode_api_body, so request and response bodies are encoded exactly like over REST."""
-        return common.encode_api_body({name: getattr(self, name) for name in type(self).model_fields})
+        """Serialize with util.to_json, so request and response bodies are encoded exactly like over REST."""
+        return util.to_json({name: getattr(self, name) for name in type(self).model_fields})
 
 
 class OpenSession(WSMessage):
