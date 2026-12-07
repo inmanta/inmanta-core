@@ -3361,10 +3361,8 @@ async def test_multiple_versions_intent_changes(agent: TestAgent, make_resource_
     assert scheduler._state.intent == all_models[-1].resources
     for rid in (rid1, rid2, rid4):
         assert scheduler._state.resource_state[rid].compliance is Compliance.UNDEFINED
-        assert (
-            scheduler._state.resource_state[rid].last_handler_run is HandlerResult.SUCCESSFUL
-            if rid != rid4
-            else HandlerResult.NEW
+        assert scheduler._state.resource_state[rid].last_handler_run is (
+            HandlerResult.SUCCESSFUL if rid != rid4 else HandlerResult.NEW
         )
         assert scheduler._state.resource_state[rid].blocked is Blocked.BLOCKED
 

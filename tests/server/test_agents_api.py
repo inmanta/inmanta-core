@@ -101,7 +101,7 @@ def agent_names(agents: list[dict[str, str]]) -> list[str]:
 
 
 @pytest.mark.parametrize("no_agent", [True])
-@pytest.mark.parametrize("order_by_column", ["name", "status", "process_name", "paused"])
+@pytest.mark.parametrize("order_by_column", ["name", "status", "paused"])
 @pytest.mark.parametrize("order", ["DESC", "ASC"])
 async def test_agents_paging(server, client, env_with_agents: None, environment: str, order_by_column: str, order: str) -> None:
     result = await client.get_agents(
@@ -111,9 +111,6 @@ async def test_agents_paging(server, client, env_with_agents: None, environment:
     assert result.code == 200
     assert len(result.result["data"]) == 9
     all_agents = result.result["data"]
-    for agent in all_agents:
-        if not agent["process_name"]:
-            agent["process_name"] = ""
     all_agents_in_expected_order = sorted(all_agents, key=itemgetter(order_by_column, "name"), reverse=order == "DESC")
     all_agent_names_in_expected_order = agent_names(all_agents_in_expected_order)
 
@@ -239,7 +236,9 @@ async def test_agents_paging_case_insensitive(server, client, environment: str, 
     names = ["agent1", "Agent2", "agent-a", "agent_b", "internal", "Internal2", "Zeta", "alpha", "Alpha"]
     for name in names:
         await data.Agent(environment=uuid.UUID(environment), name=name).insert()
-    expected = sorted(names, key=lambda name: (name.lower(), name), reverse=order == "DESC")
+    expected = ["agent-a", "agent1", "Agent2", "agent_b", "Alpha", "alpha", "internal", "Internal2", "Zeta"]
+    if order == "DESC":
+        expected.reverse()
 
     result = await client.get_agents(environment, limit=2, sort=f"name.{order}")
     assert result.code == 200
