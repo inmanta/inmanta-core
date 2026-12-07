@@ -735,10 +735,7 @@ async def test_resource_action_log(server, client, environment, clienthelper, sn
         parser.parse(f"{parts[0]} {parts[1]}")
 
 
-@pytest.mark.parametrize("tz_aware_timestamp", [True, False])
-async def test_get_param(server, client, environment, tz_aware_timestamp: bool):
-    config.Config.set("server", "tz-aware-timestamps", str(tz_aware_timestamp).lower())
-
+async def test_get_param(server, client, environment):
     metadata = {"key1": "val1", "key2": "val2"}
 
     await client.set_param(environment, "param", ParameterSource.user, "val", "", metadata, False)
@@ -747,17 +744,7 @@ async def test_get_param(server, client, environment, tz_aware_timestamp: bool):
     res = await client.list_params(tid=environment, query={"key1": "val1"})
     assert res.code == 200
 
-    def check_datetime_serialization(timestamp: str, tz_aware_timestamp):
-        """
-        Check that the given timestamp was serialized appropriately according to the server.tz-aware-timestamps option.
-        """
-        expected_format: str = const.TIME_ISOFMT
-        if tz_aware_timestamp:
-            expected_format += "%z"
-        is_aware = datetime.strptime(timestamp, expected_format).tzinfo is not None
-        assert is_aware == tz_aware_timestamp
-
-    check_datetime_serialization(res.result["now"], tz_aware_timestamp)
+    assert datetime.fromisoformat(res.result["now"]).tzinfo is not None
 
     parameters = res.result["parameters"]
     assert len(parameters) == 1
