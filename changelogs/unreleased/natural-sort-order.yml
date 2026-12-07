@@ -1,5 +1,5 @@
 description: >
-  Lists that the API and the GraphQL API sort on a text field sort case-insensitively, in the same order on every database.
+  Lists that the API and the GraphQL API sort on a text field sort case-insensitively.
   They sort on the lowercase form of the text first and on the text itself second.
 issue-nr: 10824
 change-type: minor
@@ -8,5 +8,4 @@ sections:
   minor-improvement: "{{description}}"
   upgrade-note: |
     - Lists sorted on a text field, such as agents by name or resources by type, may come back in a different order.
-      The order no longer depends on the collation of the database. Names that differ only in case sort next to each
-      other, and punctuation sorts before digits and letters: `agent-a` sorts before `agent1`.
+      Names that differ only in case sort next to each other.
