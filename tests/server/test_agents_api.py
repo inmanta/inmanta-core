@@ -228,10 +228,12 @@ async def test_agents_paging(server, client, env_with_agents: None, environment:
 
 @pytest.mark.parametrize("no_agent", [True])
 @pytest.mark.parametrize("order", ["ASC", "DESC"])
-async def test_agents_paging_case_insensitive(server, client, environment: str, order: str) -> None:
+@pytest.mark.parametrize("sort_key", ["name", "status"])
+async def test_agents_paging_case_insensitive(server, client, environment: str, order: str, sort_key: str) -> None:
     """
     Verify that agents sort on the lowercase form of their name first and on the name itself second, and that paging
-    through the links returns every agent once, across the case boundaries.
+    through the links returns every agent once, across the case boundaries. All agents have the same status, so when
+    sorting on status, the name alone decides the order.
     """
     names = ["agent1", "Agent2", "agent-a", "agent_b", "internal", "Internal2", "Zeta", "alpha", "Alpha"]
     for name in names:
@@ -240,7 +242,7 @@ async def test_agents_paging_case_insensitive(server, client, environment: str, 
     if order == "DESC":
         expected.reverse()
 
-    result = await client.get_agents(environment, limit=2, sort=f"name.{order}")
+    result = await client.get_agents(environment, limit=2, sort=f"{sort_key}.{order}")
     assert result.code == 200
     pages = [agent_names(result.result["data"])]
     links = result.result["links"]

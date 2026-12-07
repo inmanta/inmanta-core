@@ -469,6 +469,66 @@ async def test_query_environments_sorted_case_insensitively(server, client, orde
     assert found == expected
 
 
+@pytest.mark.parametrize("auto_start_agent", [True])
+@pytest.mark.parametrize("order", ["asc", "desc", None])
+async def test_query_resources_tiebreak_case_insensitive(server, client, clienthelper, environment, order):
+    """
+    Verify that resources with the same sort value, and resources without a sort key, sort on the lowercase form of their
+    resource id first and on the resource id itself second, and that paging with the cursors returns every resource
+    once, across the case boundaries.
+    """
+    names = ["agent1", "Agent2", "agent-a", "agent_b", "internal", "Internal2", "Zeta", "alpha", "Alpha"]
+
+    def resource_id(name: str) -> str:
+        return f"std::testing::NullResource[agent1,name={name}]"
+
+    version = await clienthelper.get_version()
+    await clienthelper.put_version_simple(
+        [{"id": f"{resource_id(name)},v={version}", "name": name, "purged": False, "requires": []} for name in names],
+        version,
+    )
+    result = await client.release_version(environment, version)
+    assert result.code == 200
+    # The resources query returns the version the scheduler has picked up
+    await clienthelper.wait_for_deployed(version=version)
+
+    # "internal2]" sorts before "internal]" because "2" sorts before "]"
+    expected = [
+        resource_id(name)
+        for name in ["agent-a", "agent1", "Agent2", "agent_b", "Alpha", "alpha", "Internal2", "internal", "Zeta"]
+    ]
+    # All resources have the same type, so the resource id alone decides the order. It sorts ascending, after the user's
+    # sort key in either direction, and on its own without one.
+    order_by = f', orderBy: [{{key: "resourceType", order: "{order}"}}]' if order is not None else ""
+
+    query = """
+{
+    resources(filter: {environment: "%s"}%s, first: 2%s){
+        pageInfo{
+            endCursor,
+            hasNextPage
+        }
+        edges {
+            node {
+              resourceId
+            }
+        }
+    }
+}
+"""
+    found: list[str] = []
+    after = ""
+    while True:
+        result = await client.graphql(query=query % (environment, order_by, after))
+        check_correct_graphql_response(result)
+        resources = result.result["data"]["data"]["resources"]
+        found.extend(edge["node"]["resourceId"] for edge in resources["edges"])
+        if not resources["pageInfo"]["hasNextPage"]:
+            break
+        after = f', after: "{resources["pageInfo"]["endCursor"]}"'
+    assert found == expected
+
+
 async def test_query_environments_with_paging(server, client, setup_database):
     """
     Display basic paging capabilities.

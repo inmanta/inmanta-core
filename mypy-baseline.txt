@@ -328,7 +328,6 @@ src/inmanta/data/__init__.py:0: error: Missing type arguments for generic type "
 src/inmanta/data/__init__.py:0: error: Missing type arguments for generic type "Field"  [type-arg]
 src/inmanta/data/__init__.py:0: error: Missing type arguments for generic type "dict"  [type-arg]
 src/inmanta/data/__init__.py:0: error: Need type annotation for "_updates" (hint: "_updates: dict[<type>, <type>] = ...")  [var-annotated]
-src/inmanta/data/__init__.py:0: error: No overload variant of "__add__" of "list" matches argument type "Sequence[tuple[str, ColumnType, PagingOrder]]"  [operator]
 src/inmanta/data/__init__.py:0: error: No overload variant of "int" matches argument type "object"  [call-overload]
 src/inmanta/data/__init__.py:0: error: No overload variant of "int" matches argument type "object"  [call-overload]
 src/inmanta/data/__init__.py:0: error: No overload variant of "list" matches argument type "object"  [call-overload]
@@ -339,7 +338,6 @@ src/inmanta/data/__init__.py:0: error: Returning Any from function declared to r
 src/inmanta/data/__init__.py:0: error: Returning Any from function declared to return "Sequence[ResourceIdStr]"  [no-any-return]
 src/inmanta/data/__init__.py:0: error: Returning Any from function declared to return "int | None"  [no-any-return]
 src/inmanta/data/__init__.py:0: error: Returning Any from function declared to return "list[TBaseDocument]"  [no-any-return]
-src/inmanta/data/__init__.py:0: error: Returning Any from function declared to return "list[tuple[ColumnNameStr, ColumnType, PagingOrder]]"  [no-any-return]
 src/inmanta/data/__init__.py:0: error: Signature of "_generate_next_value_" incompatible with supertype "enum.Enum"  [override]
 src/inmanta/data/__init__.py:0: error: Signature of "get_list" incompatible with supertype "BaseDocument"  [override]
 src/inmanta/data/__init__.py:0: error: Unsupported left operand type for + ("dict[str, object]")  [operator]
@@ -353,19 +351,16 @@ src/inmanta/data/__init__.py:0: note: Possible overload variants:
 src/inmanta/data/__init__.py:0: note: Possible overload variants:
 src/inmanta/data/__init__.py:0: note: Possible overload variants:
 src/inmanta/data/__init__.py:0: note: Possible overload variants:
-src/inmanta/data/__init__.py:0: note: Possible overload variants:
 src/inmanta/data/__init__.py:0: note: See https://mypy.readthedocs.io/en/stable/common_issues.html#incompatible-overrides
 src/inmanta/data/__init__.py:0: note: Subclass:
 src/inmanta/data/__init__.py:0: note: Subclass:
 src/inmanta/data/__init__.py:0: note: Superclass:
 src/inmanta/data/__init__.py:0: note: Superclass:
 src/inmanta/data/__init__.py:0: note: This violates the Liskov substitution principle
-src/inmanta/data/__init__.py:0: note: def [_S] __add__(self, list[_S], /) -> list[_S | tuple[str, ColumnType, PagingOrder]]
 src/inmanta/data/__init__.py:0: note: def [_T] list() -> list[_T]
 src/inmanta/data/__init__.py:0: note: def [_T] list() -> list[_T]
 src/inmanta/data/__init__.py:0: note: def [_T] list(Iterable[_T], /) -> list[_T]
 src/inmanta/data/__init__.py:0: note: def [_T] list(Iterable[_T], /) -> list[_T]
-src/inmanta/data/__init__.py:0: note: def __add__(self, list[tuple[str, ColumnType, PagingOrder]], /) -> list[tuple[str, ColumnType, PagingOrder]]
 src/inmanta/data/__init__.py:0: note: def _generate_next_value_(name, start: int, count: int, last_values: Sequence[object]) -> str
 src/inmanta/data/__init__.py:0: note: def _generate_next_value_(name: str, start: int, count: int, last_values: list[Any]) -> Any
 src/inmanta/data/__init__.py:0: note: def get_list(cls, *, order_by_column: str | None = ..., order: str | None = ..., limit: int | None = ..., offset: int | None = ..., no_obj: bool | None = ..., lock: RowLockMode | None = ..., connection: Connection | None = ..., **query: object) -> Coroutine[Any, Any, list[Environment]]

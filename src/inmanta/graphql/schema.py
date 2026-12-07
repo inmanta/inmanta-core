@@ -157,7 +157,7 @@ There are 4 important building blocks that we have to take into account:
             @strawberry.input
             class EnvironmentOrder(StrawberryOrder):
                 key_to_column = {"id": models.Environment.id, "name": models.Environment.name}
-                default_order = {"id": models.Environment.id.asc()}
+                default_order = {"id": [models.Environment.id.asc()]}
         ```
         This class determines what fields we allow our users to sort the results.
 
@@ -558,8 +558,9 @@ class StrawberryOrder:
     order: str = "asc"
     # The columns clients can sort on, by key. Set by each subclass.
     key_to_column: typing.ClassVar[Mapping[str, SQLColumnExpression[typing.Any]]] = {}
-    # The sorting for each key the client doesn't sort on, needed for paging with sqlakeyset. Set by each subclass.
-    default_order: typing.ClassVar[Mapping[str, UnaryExpression[typing.Any]]]
+    # The sorting for each key the client doesn't sort on, needed for paging with sqlakeyset. Set by each subclass. A text
+    # key sorts like get_order_by sorts it: on its lowercase form first, then on the value itself.
+    default_order: typing.ClassVar[Mapping[str, Sequence[UnaryExpression[typing.Any]]]]
 
     @classmethod
     def get_order_by(cls, order: "StrawberryOrder") -> Sequence[UnaryExpression[typing.Any]]:
@@ -680,7 +681,7 @@ class CoreEnvironmentFilter(StrawberryFilter):
 @strawberry.input
 class EnvironmentOrder(StrawberryOrder):
     key_to_column = {"id": models.Environment.id, "name": models.Environment.name}
-    default_order = {"id": models.Environment.id.asc()}
+    default_order = {"id": [models.Environment.id.asc()]}
 
 
 class CoreNotificationMixin:
@@ -701,7 +702,7 @@ class CoreNotificationFilter(StrawberryFilter):
 @strawberry.input
 class NotificationOrder(StrawberryOrder):
     key_to_column = {"created": models.Notification.created}
-    default_order = {"environment": models.Notification.environment.asc(), "id": models.Notification.id.asc()}
+    default_order = {"environment": [models.Notification.environment.asc()], "id": [models.Notification.id.asc()]}
 
 
 def get_requires_length(root: "CoreResourceMixin") -> int:
@@ -954,7 +955,12 @@ class ResourceOrder(StrawberryOrder):
         "last_handler_run": models.ResourcePersistentState.last_handler_run,
         "is_deploying": models.ResourcePersistentState.is_deploying,
     }
-    default_order = {"resource_id": models.ResourcePersistentState.resource_id.asc()}
+    default_order = {
+        "resource_id": [
+            func.lower(models.ResourcePersistentState.resource_id).asc(),
+            models.ResourcePersistentState.resource_id.asc(),
+        ]
+    }
 
 
 @mapper.type(models.ResourcePersistentState)
@@ -1004,9 +1010,9 @@ def add_filter_and_sort[*Ts](
             if order.key in order_expressions:
                 raise Exception(f"Sorting key appears multiple times in orderBy: {order.key}")
             order_expressions[order.key] = order_type.get_order_by(order)
-    for default_key, order_expression in order_type.default_order.items():
+    for default_key, default_expressions in order_type.default_order.items():
         if default_key not in order_expressions:
-            order_expressions[default_key] = [order_expression]
+            order_expressions[default_key] = default_expressions
     stmt = stmt.order_by(*itertools.chain.from_iterable(order_expressions.values()))
     return stmt
 

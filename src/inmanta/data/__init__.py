@@ -466,7 +466,7 @@ class NaturalStringColumn(ColumnType):
 
 # A string column that users sort on
 StringColumn = NaturalStringColumn(nullable=False)
-# A string column that only makes the order unique, after the column the user sorts on
+# A string column that only makes the order unique, after the column the user sorts on, and whose values have no case
 TiebreakStringColumn = ColumnType(base_type=str, nullable=False)
 
 DateTimeColumn = ColumnType(base_type=datetime.datetime, nullable=False)
@@ -764,9 +764,10 @@ class AbstractDatabaseOrderV2(SingleDatabaseOrder, ABC):
         order = self.get_order(invert)
         id_name, id_type = self.id_column
 
-        return list(
-            self.get_order_by_column_type().as_basic_order_elements(self.order_by_column, order)
-        ) + id_type.as_basic_order_elements(id_name, order)
+        elements = list(self.get_order_by_column_type().as_basic_order_elements(self.order_by_column, order))
+        if id_name != self.order_by_column:
+            elements.extend(id_type.as_basic_order_elements(id_name, order))
+        return [(ColumnNameStr(name), column_type, column_order) for name, column_type, column_order in elements]
 
     def get_paging_boundaries(self, first: abc.Mapping[str, object], last: abc.Mapping[str, object]) -> PagingBoundaries:
         """Return the page boundaries, given the first and last record returned"""
@@ -800,7 +801,7 @@ class VersionedResourceOrder(AbstractDatabaseOrderV2):
     @property
     def id_column(self) -> tuple[ColumnNameStr, ColumnType]:
         """Name of the id column of this database order"""
-        return ColumnNameStr("resource_id"), TiebreakStringColumn
+        return ColumnNameStr("resource_id"), StringColumn
 
 
 class ResourceStatusOrder(VersionedResourceOrder):
@@ -870,7 +871,7 @@ class AgentOrder(AbstractDatabaseOrderV2):
     @property
     def id_column(self) -> tuple[ColumnNameStr, ColumnType]:
         """Name and type of the id column of this database order"""
-        return (ColumnNameStr("name"), TablePrefixWrapper("a", TiebreakStringColumn))
+        return (ColumnNameStr("name"), TablePrefixWrapper("a", StringColumn))
 
 
 class DesiredStateVersionOrder(SingleDatabaseOrder):
