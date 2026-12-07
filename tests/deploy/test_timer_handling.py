@@ -30,12 +30,11 @@ import pytest
 
 from deploy.scheduler_mocks import FAIL_DEPLOY, NON_COMPLIANT_DEPLOY, DummyManager, TestScheduler
 from deploy.test_scheduler_agent import retry_limited_fast
-from inmanta import const, data
+from inmanta import const, data, util
 from inmanta.deploy import state
 from inmanta.deploy.scheduler import ModelVersion
 from inmanta.deploy.timers import ResourceTimer, TimerManager
 from inmanta.deploy.work import TaskPriority
-from inmanta.protocol.common import custom_json_encoder
 from inmanta.types import ResourceIdStr
 from inmanta.util import CronSchedule, IntervalSchedule, ScheduledTask, Scheduler, TaskMethod, TaskSchedule
 from utils import make_requires
@@ -165,7 +164,7 @@ def make_resource_minimal(environment_mock):
         attributes["requires"] = requires
         character = json.dumps(
             {k: v for k, v in attributes.items() if k not in ["requires", "provides", "version"]},
-            default=custom_json_encoder,
+            default=util.protocol_json_encoder,
             sort_keys=True,  # sort the keys for stable hashes when using dicts, see #5306
         )
         m = hashlib.md5()

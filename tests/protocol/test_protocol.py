@@ -44,7 +44,7 @@ from inmanta.agent.handler import LoggerABC
 from inmanta.const import ClientType
 from inmanta.data.model import BaseModel
 from inmanta.execute.util import Unknown
-from inmanta.protocol import VersionMatch, exceptions, json_encode
+from inmanta.protocol import VersionMatch, exceptions
 from inmanta.protocol.auth.decorators import auth
 from inmanta.protocol.common import (
     HTML_CONTENT,
@@ -537,7 +537,7 @@ def test_pydantic_json():
     project = Project(id=uuid.uuid4(), name="test", opts="no")
     assert project.opts == Options.no
 
-    json_string = json_encode(project)
+    json_string = util.to_json(project)
     data = json.loads(json_string)
 
     assert "id" in data
@@ -1434,7 +1434,7 @@ async def test_multi_version_method(server_config, async_finalizer):
     port = opt.server_bind_port.get()
 
     request = HTTPRequest(
-        url=f"http://localhost:{port}/api/v1/test", method="POST", body=json_encode({"project": {"name": "a", "value": "b"}})
+        url=f"http://localhost:{port}/api/v1/test", method="POST", body=util.to_json({"project": {"name": "a", "value": "b"}})
     )
     client = AsyncHTTPClient()
     response = await client.fetch(request)
@@ -1443,7 +1443,7 @@ async def test_multi_version_method(server_config, async_finalizer):
     assert "project" in body
 
     request = HTTPRequest(
-        url=f"http://localhost:{port}/api/v2/test", method="POST", body=json_encode({"project": {"name": "a", "value": "b"}})
+        url=f"http://localhost:{port}/api/v2/test", method="POST", body=util.to_json({"project": {"name": "a", "value": "b"}})
     )
     client = AsyncHTTPClient()
     response = await client.fetch(request)
@@ -1452,7 +1452,7 @@ async def test_multi_version_method(server_config, async_finalizer):
     assert "data" in body
 
     request = HTTPRequest(
-        url=f"http://localhost:{port}/api/v3/test2", method="POST", body=json_encode({"project": {"name": "a", "value": "b"}})
+        url=f"http://localhost:{port}/api/v3/test2", method="POST", body=util.to_json({"project": {"name": "a", "value": "b"}})
     )
     client = AsyncHTTPClient()
     response = await client.fetch(request)
@@ -1833,7 +1833,7 @@ async def test_2151_method_header_parameter_in_body(async_finalizer, unused_tcp_
     request = tornado.httpclient.HTTPRequest(
         url=f"http://localhost:{opt.server_bind_port.get()}/api/v1/testmethod",
         method="POST",
-        body=json_encode({"body_param": "body_param_value"}),
+        body=util.to_json({"body_param": "body_param_value"}),
         headers={"X-Inmanta-Header-Param": param_value},
     )
     response: tornado.httpclient.HTTPResponse = await client.fetch(request)
@@ -1843,7 +1843,7 @@ async def test_2151_method_header_parameter_in_body(async_finalizer, unused_tcp_
     request = tornado.httpclient.HTTPRequest(
         url=f"http://localhost:{opt.server_bind_port.get()}/api/v1/testmethod",
         method="POST",
-        body=json_encode({"header_param": param_value, "body_param": "body_param_value"}),
+        body=util.to_json({"header_param": param_value, "body_param": "body_param_value"}),
     )
     response: tornado.httpclient.HTTPResponse = await client.fetch(request)
     assert response.code == 200
@@ -1852,7 +1852,7 @@ async def test_2151_method_header_parameter_in_body(async_finalizer, unused_tcp_
     request = tornado.httpclient.HTTPRequest(
         url=f"http://localhost:{opt.server_bind_port.get()}/api/v1/testmethod",
         method="POST",
-        body=json_encode({"header_param": param_value, "body_param": "body_param_value"}),
+        body=util.to_json({"header_param": param_value, "body_param": "body_param_value"}),
         headers={"X-Inmanta-Header-Param": param_value},
     )
     response: tornado.httpclient.HTTPResponse = await client.fetch(request)
@@ -1863,7 +1863,7 @@ async def test_2151_method_header_parameter_in_body(async_finalizer, unused_tcp_
     request = tornado.httpclient.HTTPRequest(
         url=f"http://localhost:{opt.server_bind_port.get()}/api/v1/testmethod",
         method="POST",
-        body=json_encode({"header_param": param_value, "body_param": "body_param_value"}),
+        body=util.to_json({"header_param": param_value, "body_param": "body_param_value"}),
         headers={"X-Inmanta-Header-Param": param_different_value},
     )
     response = await client.fetch(request, raise_error=False)

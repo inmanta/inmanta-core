@@ -30,7 +30,7 @@ import pydantic
 
 import inmanta.loader
 import inmanta.module
-from inmanta import const, protocol, references
+from inmanta import const, protocol, references, util
 from inmanta.agent.handler import Commander
 from inmanta.ast import CompilerException, Namespace, UnknownException
 from inmanta.ast.entity import Entity
@@ -425,7 +425,7 @@ class Exporter:
 
         if export_to_json:
             with open(self.options.json, "wb+") as fd:
-                fd.write(protocol.json_encode(resources).encode("utf-8"))
+                fd.write(util.to_json(resources))
 
         elif (not self.failed or len(self._resources) > 0) and not no_commit:
             self._version = self.commit_resources(
