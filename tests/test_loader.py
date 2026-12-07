@@ -532,7 +532,9 @@ def test_plugin_module_finder(
     module: str = "mymodule"
     python_module: str = f"{const.PLUGINS_PACKAGE}.{module}"
 
-    # set up libs dir for the custom module finder
+    # Set up the module path of the custom module finder. The finder looks up inmanta_plugins.<module> at
+    # <module path>/<module>/plugins/__init__.py, so that file is all it needs. Its `where` tells it apart from the copy
+    # installed in the venv.
     libs_dir: py.path.local = tmpdir.mkdir("libs")
     libs_dir.join(module, "plugins", "__init__.py").write("where = 'libs'", ensure=True)
 
