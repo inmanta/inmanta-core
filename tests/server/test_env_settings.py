@@ -23,7 +23,8 @@ from uuid import UUID
 import pytest
 
 from inmanta import data
-from inmanta.data import Environment, Setting, convert_boolean, model
+from inmanta.data import Environment, Setting, convert_boolean
+from inmanta.dto import environment as dto_environment
 from utils import log_contains
 
 
@@ -157,10 +158,10 @@ async def test_delete_protected_environment(server, client):
     async def assert_env_deletion(env_id: str, deletion_succeeds: bool) -> None:
         # Execute delete operation
         result = await client.environment_delete(env_id)
-        assert result.code == 200 if deletion_succeeds else 403
+        assert result.code == (200 if deletion_succeeds else 403)
         # Assert result
         result = await client.environment_get(env_id)
-        assert result.code == 404 if deletion_succeeds else 200
+        assert result.code == (404 if deletion_succeeds else 200)
 
     # Test default setting
     env_id = await create_environment()
@@ -208,7 +209,7 @@ async def test_clear_protected_environment(server, client):
         assert len(result.result["versions"]) != 0
         # Execute clear operation
         result = await client.environment_clear(env_id)
-        assert result.code == 200 if clear_succeeds else 403
+        assert result.code == (200 if clear_succeeds else 403)
         # Assert result
         result = await client.list_versions(env_id)
         assert result.code == 200
@@ -368,7 +369,7 @@ async def test_protect_environment_settings(environment, server, client):
         for setting_name, definition in result.result["data"]["definition"].items():
             if setting_name in protected_settings:
                 assert definition["protected"]
-                assert model.ProtectedBy(definition["protected_by"]) is model.ProtectedBy.project_yml
+                assert dto_environment.ProtectedBy(definition["protected_by"]) is dto_environment.ProtectedBy.project_yml
             else:
                 assert not definition["protected"]
                 assert definition["protected_by"] is None
@@ -377,7 +378,7 @@ async def test_protect_environment_settings(environment, server, client):
     result = await client.protected_environment_settings_set_batch(
         tid=environment,
         settings={data.AUTO_DEPLOY: False, data.RESOURCE_ACTION_LOGS_RETENTION: 12},
-        protected_by=model.ProtectedBy.project_yml,
+        protected_by=dto_environment.ProtectedBy.project_yml,
     )
     assert result.code == 200
 
@@ -399,13 +400,13 @@ async def test_protect_environment_settings(environment, server, client):
     assert result.result["data"]["settings"][data.AUTO_DEPLOY] is False
     definition = result.result["data"]["definition"][data.AUTO_DEPLOY]
     assert definition["protected"] is True
-    assert definition["protected_by"] == model.ProtectedBy.project_yml.value
+    assert definition["protected_by"] == dto_environment.ProtectedBy.project_yml.value
 
     # Update set of protected settings
     result = await client.protected_environment_settings_set_batch(
         tid=environment,
         settings={data.RESOURCE_ACTION_LOGS_RETENTION: 12, data.AVAILABLE_VERSIONS_TO_KEEP: 5},
-        protected_by=model.ProtectedBy.project_yml,
+        protected_by=dto_environment.ProtectedBy.project_yml,
     )
     assert result.code == 200
 

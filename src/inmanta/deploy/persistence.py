@@ -29,9 +29,9 @@ from asyncpg import Connection, UniqueViolationError
 from inmanta import const, data
 from inmanta.agent import executor
 from inmanta.const import TRANSIENT_STATES, VALID_STATES_ON_STATE_UPDATE, Change, ResourceState
-from inmanta.data import LogLine
 from inmanta.deploy import state
 from inmanta.dto.diff import ResourceDiffStatus
+from inmanta.dto.log import LogLine
 from inmanta.protocol import Client
 from inmanta.resources import Id
 from inmanta.types import ResourceIdStr, ResourceVersionIdStr
@@ -150,7 +150,7 @@ class ToDbUpdateManager(StateUpdateManager):
         """
         Update the db to reflect that deployment has started for a given resource.
         """
-        log_line = data.LogLine.log(
+        log_line = LogLine.log(
             logging.INFO,
             "Resource deploy started on agent %(agent)s, setting status to deploying",
             agent=resource_id.agent_name,
