@@ -543,6 +543,17 @@ class StrawberryFilter:
         return
 
 
+def is_text_column(column: object) -> bool:
+    """
+    Return whether the given column or expression holds text. Enums are stored as text, but are not text to sort.
+    """
+    return (
+        isinstance(column, (ColumnElement, QueryableAttribute))
+        and isinstance(column.type, String)
+        and not isinstance(column.type, Enum)
+    )
+
+
 @strawberry.input
 class StrawberryOrder:
     """
@@ -574,12 +585,9 @@ class StrawberryOrder:
                 f"Invalid sort key provided expected one of {cls.key_to_column.keys()} instead got {snake_case_key}."
             )
         column = cls.key_to_column[snake_case_key]
-        is_text = (
-            isinstance(column, (ColumnElement, QueryableAttribute))
-            and isinstance(column.type, String)
-            and not isinstance(column.type, Enum)
+        sort_expressions: Sequence[SQLColumnExpression[typing.Any]] = (
+            [func.lower(column), column] if is_text_column(column) else [column]
         )
-        sort_expressions: Sequence[SQLColumnExpression[typing.Any]] = [func.lower(column), column] if is_text else [column]
         if order.order == "asc":
             return [expression.asc() for expression in sort_expressions]
         elif order.order == "desc":

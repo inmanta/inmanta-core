@@ -1779,13 +1779,20 @@ class BaseDocument(metaclass=DocumentMeta):
         return ColumnNameStr(order_by_column), PagingOrder[order]
 
     @classmethod
+    def _is_text_field(cls, name: str) -> bool:
+        """
+        Return whether the field with the given name holds a single text value.
+        """
+        field = cls.get_field_metadata().get(name)
+        return field is not None and field.field_type is str and not field.is_many
+
+    @classmethod
     def _get_order_by_statement(cls, order_by_column: str, order: str) -> str:
         """
         Return the ORDER BY clause for a validated column and order. A text column sorts case-insensitively, like
         NaturalStringColumn: on its lowercase form first, then on the value itself.
         """
-        field = cls.get_field_metadata().get(order_by_column)
-        if field is not None and field.field_type is str and not field.is_many:
+        if cls._is_text_field(order_by_column):
             return f" ORDER BY lower({order_by_column}) {order}, {order_by_column} {order}"
         return f" ORDER BY {order_by_column} {order}"
 
@@ -1883,7 +1890,8 @@ class BaseDocument(metaclass=DocumentMeta):
         Get a list of documents matching the filter args, with paging support
 
         :param page_by_column: The name of the column in the database on which the paging should be applied
-        :param order_by_column: The name of the column in the database the sorting should be based on
+        :param order_by_column: The name of the column in the database the sorting should be based on. Text columns are
+            not supported: their order must be case-insensitive, which needs paging on two terms. Use a DatabaseOrder.
         :param order: The order to apply to the sorting
         :param limit: If specified, the maximum number of entries to return
         :param start: A value conforming the sorting column type, all returned rows will have greater value in the sorted column
@@ -1896,6 +1904,11 @@ class BaseDocument(metaclass=DocumentMeta):
             order = "ASC"
         if order_by_column:
             cls._validate_order(order_by_column, order)
+            if cls._is_text_field(order_by_column):
+                raise RuntimeError(
+                    f"get_list_paged can't sort on text column {order_by_column}: use a DatabaseOrder, which sorts it"
+                    " case-insensitively."
+                )
 
         if no_obj is None:
             no_obj = False
