@@ -39,7 +39,8 @@ from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 from tornado.httputil import url_concat
 
 import utils
-from inmanta import config, const, protocol, util
+from inmanta import config, const, protocol, references, util
+from inmanta.agent.handler import LoggerABC
 from inmanta.const import ClientType
 from inmanta.data.model import BaseModel
 from inmanta.execute.util import Unknown
@@ -609,6 +610,14 @@ def test_to_json() -> None:
 
     with pytest.raises(TypeError):
         util.to_json({"value": object()})
+
+    @references.reference("test::Test")
+    class TestReference(references.Reference[str]):
+        def resolve(self, logger: LoggerABC) -> str:
+            return "test"
+
+    with pytest.raises(ValueError, match="is a reference"):
+        util.to_json({"value": TestReference()})
 
 
 async def test_api_body_big_int(server_config, async_finalizer):

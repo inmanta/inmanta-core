@@ -717,15 +717,28 @@ def to_json(value: object) -> bytes:
     e.g. 2026-01-01T12:00:00Z and a naive timestamp without offset: values crossing the API must be timezone aware.
     A lone surrogate in a string value, e.g. from undecodable command output, is written as U+FFFD.
 
-    :raises TypeError: The value can not be serialized.
+    :raises TypeError: The value holds a type that can not be serialized.
+    :raises ValueError: The value holds a reference.
     """
+    # pydantic wraps an exception of the fallback without chaining it: keep it to raise it as is
+    fallback_errors: list[Exception] = []
+
+    def fallback(o: object) -> object:
+        try:
+            return _to_json_fallback(o)
+        except Exception as e:
+            fallback_errors.append(e)
+            raise
+
     try:
-        encoded = _ANY_ADAPTER.dump_json(value, by_alias=True, fallback=_to_json_fallback)
+        encoded = _ANY_ADAPTER.dump_json(value, by_alias=True, fallback=fallback)
     except pydantic_core.PydanticSerializationError as e:
+        if fallback_errors:
+            raise fallback_errors[0]
         if "surrogates not allowed" not in str(e):
             raise TypeError(str(e)) from e
         try:
-            plain = _ANY_ADAPTER.dump_python(value, mode="json", by_alias=True, fallback=_to_json_fallback)
+            plain = _ANY_ADAPTER.dump_python(value, mode="json", by_alias=True, fallback=fallback)
         except UnicodeEncodeError as key_error:
             # A lone surrogate in a dict key
             raise TypeError(str(key_error)) from key_error
