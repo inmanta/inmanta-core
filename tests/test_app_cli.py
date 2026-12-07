@@ -33,14 +33,9 @@ from inmanta.command import ShowUsageException
 from inmanta.compiler.config import feature_compiler_cache
 from inmanta.config import Config
 from inmanta.const import INMANTA_REMOVED_SET_ID
-from inmanta.data import (
-    AUTO_DEPLOY,
-    ENVIRONMENT_METRICS_RETENTION,
-    NOTIFICATION_RETENTION,
-    RESOURCE_ACTION_LOGS_RETENTION,
-    model,
-)
-from inmanta.data.model import PipConfig
+from inmanta.data import AUTO_DEPLOY, ENVIRONMENT_METRICS_RETENTION, NOTIFICATION_RETENTION, RESOURCE_ACTION_LOGS_RETENTION
+from inmanta.dto import environment as dto_environment
+from inmanta.dto.install import PipConfig
 from utils import module_from_template
 
 
@@ -271,7 +266,7 @@ std::testing::NullResource(name="test", agentname="non_existing_agent")
     for setting_name, s in result.result["data"]["definition"].items():
         if setting_name in {ENVIRONMENT_METRICS_RETENTION, NOTIFICATION_RETENTION}:
             assert s["protected"]
-            assert model.ProtectedBy(s["protected_by"]) == model.ProtectedBy.project_yml
+            assert dto_environment.ProtectedBy(s["protected_by"]) == dto_environment.ProtectedBy.project_yml
         else:
             assert not s["protected"]
             assert s["protected_by"] is None

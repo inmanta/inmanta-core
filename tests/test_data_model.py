@@ -24,8 +24,9 @@ import pydantic
 import pytest
 
 from inmanta import const, types
-from inmanta.data.model import BaseModel, LogLine
+from inmanta.dto.log import LogLine
 from inmanta.protocol.common import json_encode
+from inmanta.types import BaseModel
 
 
 def test_union_bool_json():

@@ -284,22 +284,18 @@ class CodeRepository:
             )
         return result
 
-    async def delete_version(self, environment: uuid.UUID, model_version: int) -> None:
+    async def delete_model_version(self, environment: uuid.UUID, model_version: int) -> None:
         """
-        Delete what was registered for the given model version: which agents load which modules, then which modules
-        the version uses. The modules themselves are shared between model versions, see delete_unused.
+        Delete the code registrations of the given model version, and the inmanta modules that no model version of the
+        environment uses any more as a result. Does not rely on cascading deletes.
         """
+        # Which agents load which modules, then which modules the version uses.
         for table in (AgentModules.__tablename__, ConfigurationModelModules.__tablename__):
             await self.connection.execute(
                 f"DELETE FROM {table} WHERE environment=$1 AND cm_version=$2", environment, model_version
             )
-
-    async def delete_unused(self, environment: uuid.UUID) -> None:
-        """
-        Delete the inmanta modules of the given environment that no model version uses any more, and their files.
-        Expected to be called after delete_version, as the last step of the cleanup of a model version.
-        """
-        # The files go first: a module still has to be there to be found unused.
+        # The modules themselves are shared between model versions. Their files go first: a module still has to be there
+        # to be found unused.
         await self.connection.execute(
             f"""
             DELETE FROM {ModuleFiles.__tablename__}
