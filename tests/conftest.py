@@ -16,6 +16,15 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import os
+
+if os.getenv("LOGFIRE_TOKEN") is None:
+    # Logfire registers a pydantic entry point plugin, which pydantic autoloads on the first BaseModel subclass. That
+    # pulls in logfire, opentelemetry and rich on every interpreter start, including every subprocess the tests spawn.
+    # Without a token none of it does anything, so disable that one plugin by its entry point name: other pydantic plugins
+    # still load. Must happen before the first pydantic model is created.
+    os.environ.setdefault("PYDANTIC_DISABLE_PLUGINS", "logfire-plugin")
+
 import asyncio
 import concurrent
 import copy
@@ -24,7 +33,6 @@ import datetime
 import json
 import logging
 import logging.config
-import os
 import pathlib
 import queue
 import random
@@ -185,6 +193,7 @@ logger = logging.getLogger(__name__)
 TABLES_TO_KEEP = [x.table_name() for x in data._classes] + [
     "resource_set_configuration_model",
     "resourceaction_resource",
+    "dryrun_resource",
     "inmanta_module",
     "configurationmodel_modules",
     "agent_modules",
@@ -539,13 +548,11 @@ def get_type_of_column(postgresql_client) -> Callable[[], Awaitable[Optional[str
 @pytest.fixture(scope="function")
 def deactive_venv() -> ActiveEnv:
     snapshot = env.store_venv()
-    old_available_extensions = (
-        dict(InmantaBootloader.AVAILABLE_EXTENSIONS) if InmantaBootloader.AVAILABLE_EXTENSIONS is not None else None
-    )
     yield process_env
     snapshot.restore()
     loader.PluginModuleFinder.reset()
-    InmantaBootloader.AVAILABLE_EXTENSIONS = old_available_extensions
+    # The venv is back to what it was, so discovery will find the same extensions again.
+    inmanta.util.reset_available_extensions_cache()
 
 
 def reset_metrics():
@@ -585,7 +592,7 @@ def reset_all_objects():
     handler.Commander.reset()
     Project._project = None
     unknown_parameters.clear()
-    InmantaBootloader.AVAILABLE_EXTENSIONS = None
+    inmanta.util.reset_available_extensions_cache()
     V2ModuleBuilder.DISABLE_DEFAULT_ISOLATED_ENV_CACHED = False
     compiler.Finalizers.reset_finalizers()
     auth.AuthJWTConfig.reset()
@@ -1760,26 +1767,6 @@ class SnippetCompilationTest(KeepOnFail):
         os.symlink(self.env, venv)
         return self._load_project(autostd=False, install_project=True, main_file=main_file)
 
-    def create_module(self, name: str, initcf: str = "", initpy: str = "") -> None:
-        module_dir = os.path.join(self.libs, name)
-        os.mkdir(module_dir)
-        os.mkdir(os.path.join(module_dir, "model"))
-        os.mkdir(os.path.join(module_dir, "files"))
-        os.mkdir(os.path.join(module_dir, "templates"))
-        os.mkdir(os.path.join(module_dir, "plugins"))
-
-        with open(os.path.join(module_dir, "model", "_init.cf"), "w+") as fd:
-            fd.write(initcf)
-
-        with open(os.path.join(module_dir, "plugins", "__init__.py"), "w+") as fd:
-            fd.write(initpy)
-
-        with open(os.path.join(module_dir, "module.yml"), "w+") as fd:
-            fd.write(f"""name: {name}
-version: 0.1
-license: Test License
-                """)
-
 
 @pytest.fixture(scope="session")
 def snippetcompiler_global() -> Iterator[SnippetCompilationTest]:
@@ -1798,6 +1785,7 @@ SNIPPET_TEST_MODULES: Sequence[str] = [
     "dataclasses",
     "exp",
     "keyword_only_arguments",
+    "lma",
     "math",
     "mod4",
     "plugin_context_and_defaults",
@@ -1805,6 +1793,7 @@ SNIPPET_TEST_MODULES: Sequence[str] = [
     "plugin_missing_type_annotation",
     "plugin_native_types",
     "plugin_returned_type_validation",
+    "plugin_typing",
     "test_1221",
     "test_1774",
     "test_1920",
@@ -1816,6 +1805,7 @@ SNIPPET_TEST_MODULES: Sequence[str] = [
     "test_resources",
     "testmodule_integer_id",
     "tests",
+    "type_hinting",
 ]
 
 
@@ -2942,7 +2932,7 @@ def resource_container(clean_reset):
 
 @pytest.fixture
 async def mixed_resource_generator(
-    server, client, clienthelper, null_agent, monkeypatch
+    server, client, null_agent, monkeypatch
 ) -> AsyncIterator[Callable[[str, int, int], Awaitable[None]]]:
     """
     Generates resources with a mix of different status in the provided environment.
@@ -2984,7 +2974,7 @@ async def mixed_resource_generator(
         async def make_resource_set(agent_index: int, iteration: int) -> tuple[list[dict[str, object]], int]:
             is_full = agent_index == 0 and iteration == 0
             if is_full:
-                version = await clienthelper.get_version()
+                version = await utils.ClientHelper(client, environment).get_version()
             else:
                 version = 0
 
