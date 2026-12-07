@@ -17,7 +17,6 @@ Contact: code@inmanta.com
 """
 
 import inspect
-import json
 import logging
 import re
 from typing import Callable, Optional, Union
@@ -25,7 +24,6 @@ from typing import Callable, Optional, Union
 from pydantic import ConfigDict
 from typing_inspect import get_args, get_origin, is_generic_type
 
-from inmanta import util
 from inmanta.protocol.common import ArgOption, MethodProperties, ReturnValue, UrlMethod
 from inmanta.protocol.openapi.model import (
     Components,
@@ -48,17 +46,11 @@ from inmanta.protocol.openapi.model import (
 )
 from inmanta.server import config
 from inmanta.server.extensions import FeatureManager
-from inmanta.types import BaseModel, ReturnTypes
+from inmanta.types import BaseModel
 
 LOGGER = logging.getLogger(__name__)
 
 OPENAPI_VERSION = "3.1.0"
-
-
-def openapi_json_encoder(o: object) -> Union[ReturnTypes, util.JSONSerializable]:
-    if isinstance(o, BaseModel):
-        return o.dict(by_alias=True, exclude_none=True)
-    return util.api_boundary_json_encoder(o)
 
 
 class OpenApiConverter:
@@ -132,7 +124,7 @@ class OpenApiConverter:
     def generate_openapi_json(self, *, swagger_description: str | None = None) -> str:
         openapi = self.generate_openapi_definition(swagger_description=swagger_description)
 
-        return json.dumps(openapi, default=openapi_json_encoder)
+        return openapi.model_dump_json(by_alias=True, exclude_none=True)
 
     def generate_swagger_html(self) -> str:
         return self.get_swagger_html(self.generate_openapi_json())

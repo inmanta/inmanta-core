@@ -624,42 +624,6 @@ def internal_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
     return _encode_common_types(o)
 
 
-@stable_api
-def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    Json encoder for values that cross the API. A naive datetime is taken to be UTC.
-
-    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
-    """
-    if isinstance(o, datetime.datetime):
-        # Accross API boundaries, all naive datetime instances are assumed UTC.
-        return datetime_iso_format(o, tz_aware=tz_aware)
-
-    return _encode_common_types(o)
-
-
-@stable_api
-def protocol_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    The API boundary encoder, extended with the values a compile produces: an Unknown is written as its marker string and
-    a reference is rejected. Use it as json.dumps default where the output must stay stable, e.g. for a hash with
-    sort_keys. Use to_json for anything else.
-
-    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
-    """
-    # Not at module scope: inmanta.references imports this module
-    from inmanta.references import Reference
-
-    if isinstance(o, Unknown):
-        return const.UNKNOWN_STRING
-
-    if isinstance(o, Reference):
-        # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
-        raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
-
-    return api_boundary_json_encoder(o, tz_aware)
-
-
 _ANY_ADAPTER: pydantic.TypeAdapter[object] = pydantic.TypeAdapter(object)
 
 
@@ -698,17 +662,21 @@ def _replace_surrogates(value: object) -> object:
     return value
 
 
-@stable_api
-def to_json(value: object) -> bytes:
-    """
-    Encode a value as UTF-8 json, the way the API does: pydantic's json mode, extended with the Inmanta types (an Unknown
-    is written as its marker string, a reference is rejected). Notably, an enum is written as its value, a timestamp as
-    e.g. 2026-01-01T12:00:00Z and a naive timestamp without offset: values crossing the API must be timezone aware.
-    A lone surrogate in a string value, e.g. from undecodable command output, is written as U+FFFD.
+def _to_json_sorted(value: object) -> bytes:
+    """Encode a value like to_json, with the keys of every dict in sorted order."""
+    try:
+        plain = _ANY_ADAPTER.dump_python(value, mode="json", by_alias=True, fallback=_to_json_fallback)
+    except UnicodeEncodeError as key_error:
+        # A lone surrogate in a dict key
+        raise TypeError(str(key_error)) from key_error
+    # pydantic can not sort keys: let the json module write the json compatible value
+    try:
+        return json.dumps(plain, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        return json.dumps(_replace_surrogates(plain), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
-    :raises TypeError: The value holds a type that can not be serialized.
-    :raises ValueError: The value holds a reference.
-    """
+
+def _to_json_unsorted(value: object) -> bytes:
     # pydantic wraps an exception of the fallback without chaining it: keep it to raise it as is
     fallback_errors: list[Exception] = []
 
@@ -720,7 +688,7 @@ def to_json(value: object) -> bytes:
             raise
 
     try:
-        encoded = _ANY_ADAPTER.dump_json(value, by_alias=True, fallback=fallback)
+        return _ANY_ADAPTER.dump_json(value, by_alias=True, fallback=fallback)
     except pydantic_core.PydanticSerializationError as e:
         if fallback_errors:
             raise fallback_errors[0]
@@ -731,7 +699,23 @@ def to_json(value: object) -> bytes:
         except UnicodeEncodeError as key_error:
             # A lone surrogate in a dict key
             raise TypeError(str(key_error)) from key_error
-        encoded = _ANY_ADAPTER.dump_json(_replace_surrogates(plain))
+        return _ANY_ADAPTER.dump_json(_replace_surrogates(plain))
+
+
+@stable_api
+def to_json(value: object, *, sort_keys: bool = False) -> bytes:
+    """
+    Encode a value as UTF-8 json, the way the API does: pydantic's json mode, extended with the Inmanta types (an Unknown
+    is written as its marker string, a reference is rejected). Notably, an enum is written as its value, a timestamp as
+    e.g. 2026-01-01T12:00:00Z and a naive timestamp without offset: values crossing the API must be timezone aware.
+    A lone surrogate in a string value, e.g. from undecodable command output, is written as U+FFFD.
+
+    :param sort_keys: Write the keys of every dict in sorted order, for output that must not depend on the order of a
+        dict, e.g. a hash. This is slower.
+    :raises TypeError: The value holds a type that can not be serialized.
+    :raises ValueError: The value holds a reference.
+    """
+    encoded = _to_json_sorted(value) if sort_keys else _to_json_unsorted(value)
     # Escape </ so the json can be embedded in html, see json_encode in tornado.escape
     return encoded.replace(b"</", b"<\\/")
 
@@ -1247,14 +1231,13 @@ def make_attribute_hash(resource_id: "ResourceId", attributes: Mapping[str, obje
     """
     This method returns the attribute hash for the attributes of the given resource.
     """
-    character = json.dumps(
+    character = to_json(
         {k: v for k, v in attributes.items() if k not in ["id", "requires", "provides", "version"]},
-        default=protocol_json_encoder,
         sort_keys=True,  # sort the keys for stable hashes when using dicts, see #5306
     )
     m = hashlib.md5()
     m.update(resource_id.encode("utf-8"))
-    m.update(character.encode("utf-8"))
+    m.update(character)
     return m.hexdigest()
 
 

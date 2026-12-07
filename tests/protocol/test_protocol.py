@@ -608,8 +608,16 @@ def test_to_json() -> None:
     assert parse_timestamp("2026-01-01T12:00:00Z") == utc
     assert parse_timestamp("2026-01-01T14:00:00.000005+02:00") == plus_two
 
+    sorted_value = {"b": {"z": 1, "a": utc}, "a": [{"d": 2, "c": "x\ud800"}]}
+    assert util.to_json(sorted_value, sort_keys=True) == (
+        b'{"a":[{"c":"x\xef\xbf\xbd","d":2}],"b":{"a":"2026-01-01T12:00:00Z","z":1}}'
+    )
+    assert json.loads(util.to_json(sorted_value, sort_keys=True)) == json.loads(util.to_json(sorted_value))
+
     with pytest.raises(TypeError):
         util.to_json({"value": object()})
+    with pytest.raises(TypeError):
+        util.to_json({"value": object()}, sort_keys=True)
 
     @references.reference("test::Test")
     class TestReference(references.Reference[str]):
@@ -618,6 +626,8 @@ def test_to_json() -> None:
 
     with pytest.raises(ValueError, match="is a reference"):
         util.to_json({"value": TestReference()})
+    with pytest.raises(ValueError, match="is a reference"):
+        util.to_json({"value": TestReference()}, sort_keys=True)
 
 
 async def test_api_body_big_int(server_config, async_finalizer):

@@ -1,0 +1,6 @@
+description: Compute the attribute hash and the reference ids with `inmanta.util.to_json`, and remove `api_boundary_json_encoder` and `protocol_json_encoder`.
+change-type: major
+destination-branches: [master]
+sections:
+  upgrade-note: "The attribute hashes and the ids of references change. After the upgrade and its full compile, every resource is deployed once, because it no longer matches the hash of its last deploy."
+  deprecation-note: "`inmanta.util.api_boundary_json_encoder` and `inmanta.util.protocol_json_encoder` are removed. Use `inmanta.util.to_json`, with `sort_keys=True` where the output must not depend on the order of a dict."

@@ -22,7 +22,6 @@ import asyncio
 import datetime
 import hashlib
 import itertools
-import json
 import logging
 import typing
 import uuid
@@ -144,14 +143,13 @@ def make_resource_minimal(environment):
         """Produce a resource that is valid to the scheduler"""
         attributes = dict(values)
         attributes["requires"] = requires
-        character = json.dumps(
+        character = util.to_json(
             {k: v for k, v in attributes.items() if k not in ["requires", "provides", "version"]},
-            default=util.protocol_json_encoder,
             sort_keys=True,  # sort the keys for stable hashes when using dicts, see #5306
         )
         m = hashlib.md5()
         m.update(rid.encode("utf-8"))
-        m.update(character.encode("utf-8"))
+        m.update(character)
         attribute_hash = m.hexdigest()
 
         return state.ResourceIntent(resource_id=rid, attributes=attributes, attribute_hash=attribute_hash)
