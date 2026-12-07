@@ -62,11 +62,9 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import DeclarativeBase, Mapped, class_mapper, foreign, mapped_column, relationship
 
-# This file is mostly generated code (generated with sqlacodegen),
-# but it suffered some modifications, keep that in mind if you were to regenerate it.
-# Most of these models are read-only projections and carry no validation beyond typing, so avoid
-# inserting/modifying DB entries through them directly. A model may be written through a dedicated
-# repository once it enforces its own write-time validation (see Token / TokenRepository below).
+# The models are maintained by hand: tests/db/test_sqlalchemy_model_sync.py checks them against the database schema.
+# Most of them are read-only projections without validation beyond typing. Only write a table through a repository whose
+# model validates its values on assignment, like Token (see inmanta.db.repository.token).
 
 
 class Base(DeclarativeBase):

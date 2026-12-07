@@ -14,7 +14,7 @@ Contact: code@inmanta.com
 
 import datetime
 import uuid
-from typing import Sequence
+from collections.abc import Sequence
 
 from inmanta.db.models import Token
 from sqlalchemy import and_, delete, func, or_, select, update
