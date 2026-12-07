@@ -29,7 +29,7 @@ from inmanta import const, loader
 from inmanta.agent.code_manager import CodeManager
 from inmanta.data.model import InmantaModule as InmantaModuleDTO
 from inmanta.data.model import ModuleFileMetadata
-from inmanta.db.models import InmantaModule
+from inmanta.db.repository.code import CodeRepository
 
 file_name_regex = re.compile("test_v([0-9]{9})_to_v[0-9]{9}")
 part = file_name_regex.match(__name__)[1]
@@ -79,7 +79,7 @@ async def test_reregister_unchanged_module_after_upgrade(
     # Register the very same python files again, at the version the exporter registers them at. Their requirements are
     # declared in the setup.cfg, so the exporter doesn't register them separately.
     new_version = f"{loader.SOURCE_INSTALL_VERSION_PREFIX}{loader.CodeManager.get_module_version(files)}"
-    await InmantaModule.register_modules(
+    await CodeRepository(postgresql_client).register_modules(
         environment,
         {
             "std": InmantaModuleDTO(
@@ -90,7 +90,6 @@ async def test_reregister_unchanged_module_after_upgrade(
                 editable_install=True,
             )
         },
-        postgresql_client,
     )
 
     registrations = {

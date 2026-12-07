@@ -17,26 +17,19 @@ Contact: code@inmanta.com
 # What goes here: the tables, their columns, constraints, indexes and relationships, properties derived from the
 # columns, and the conversion of a row to its DTO.
 # What does not go here: statements that read or write rows. Those go in a repository, see inmanta.db.repository.
-# The query classmethods that some models still have predate this rule, do not add new ones.
 #
 # All models stay in this one module. The relationships refer to each other by class name, so every model has to be
 # imported before any of them can be used.
 #
 # This module must not import inmanta.data, tests/db/test_models_import.py guards that.
 
-import dataclasses
 import datetime
 import uuid
-from collections.abc import Mapping
-from typing import Any, Callable, Optional, Sequence
-
-import asyncpg
+from typing import Any, Callable, Optional
 
 from inmanta.const import ClientType
 from inmanta.deploy import state
 from inmanta.dto.auth import Token as TokenDTO
-from inmanta.dto.code import InmantaModule as InmantaModuleDTO
-from inmanta.dto.code import InmantaModuleName, InmantaModuleVersion, LoadOnAgents
 from sqlalchemy import (
     ARRAY,
     Boolean,
@@ -66,14 +59,11 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, class_mapper, foreign, mappe
 # but it suffered some modifications, keep that in mind if you were to regenerate it.
 # Most of these models are read-only projections and carry no validation beyond typing, so avoid
 # inserting/modifying DB entries through them directly. A model may be written through a dedicated
-# repository once it enforces its own write-time validation (see Token / TokenRepository below).
+# repository once it enforces its own write-time validation (see Token and inmanta.db.repository.token).
 
 
 class Base(DeclarativeBase):
-
-    @classmethod
-    async def delete_all(cls, environment: uuid.UUID, connection: asyncpg.connection.Connection) -> None:
-        await connection.execute("DELETE FROM %s WHERE environment=$1" % cls.__tablename__, environment)
+    pass
 
 
 class SetValidatedMixin:
@@ -126,24 +116,6 @@ class SetValidatedMixin:
             )
 
 
-# Subquery selecting the inmanta modules of one environment ($1) that no model version uses any more. A module version
-# is shared by every model version that uses it, so it can only be deleted along with the last one.
-# configurationmodel_modules is the only table that references inmanta_module with ON DELETE RESTRICT, which makes
-# deleting what this returns safe.
-_UNUSED_INMANTA_MODULES = """
-    SELECT unused_module.environment, unused_module.name, unused_module.version
-    FROM public.inmanta_module AS unused_module
-    WHERE unused_module.environment=$1
-    AND NOT EXISTS (
-        SELECT 1
-        FROM public.configurationmodel_modules AS cm_module
-        WHERE cm_module.environment=unused_module.environment
-        AND cm_module.inmanta_module_name=unused_module.name
-        AND cm_module.inmanta_module_version=unused_module.version
-    )
-"""
-
-
 class InmantaModule(Base):
     __tablename__ = "inmanta_module"
 
@@ -189,110 +161,6 @@ class InmantaModule(Base):
         "ConfigurationModelModules", back_populates="inmanta_module", viewonly=True
     )
 
-    @classmethod
-    async def register_modules(
-        cls, environment: uuid.UUID, modules: Mapping[InmantaModuleName, InmantaModuleDTO], connection: asyncpg.Connection
-    ) -> None:
-        """
-        This is the first phase of code registration:
-        For all provided modules, this method will write to the database:
-            For a module whose code has to be transported (i.e. an editable v2 or a legacy v1):
-                - the version being registered for this module. (This is a hash derived from
-                    the path and content of the files in this module)
-                - which files belong to this module for this version.
-            For a module that will be installed via pip on the agent:
-                - the pep 440 version
-                - (no files, we fully delegate to pip and the agent will discover the files in its venv)
-
-        Any attempt to register a module or file again is silently ignored.
-
-        The second phase takes place in the ConfigurationModelModules.register_modules_for_version method,
-        where we pin all the module versions for the given model version.
-
-        The third phase is the AgentModules.register_modules_for_agents method, where we register which agents load which of
-        these modules.
-
-        :param environment: The environment for which to register inmanta modules.
-        :param modules: Map of module name to inmanta module data.
-        :param connection: The asyncpg connection to use.
-        """
-
-        insert_modules_query = f"""
-            INSERT INTO {InmantaModule.__tablename__}(
-                name,
-                version,
-                environment,
-                editable_install
-            ) VALUES(
-                $1,
-                $2,
-                $3,
-                $4
-            )
-            ON CONFLICT DO NOTHING;
-        """
-
-        insert_files_query = f"""
-            INSERT INTO {ModuleFiles.__tablename__}(
-                inmanta_module_name,
-                inmanta_module_version,
-                environment,
-                file_content_hash,
-                path
-            ) VALUES(
-                $1,
-                $2,
-                $3,
-                $4,
-                $5
-            )
-            ON CONFLICT DO NOTHING;
-        """
-        async with connection.transaction():
-            await connection.executemany(
-                insert_modules_query,
-                [
-                    (
-                        inmanta_module_name,
-                        inmanta_module_data.version,
-                        environment,
-                        inmanta_module_data.editable_install,
-                    )
-                    for inmanta_module_name, inmanta_module_data in modules.items()
-                ],
-            )
-            await connection.executemany(
-                insert_files_query,
-                [
-                    (
-                        inmanta_module_name,
-                        inmanta_module_data.version,
-                        environment,
-                        file.hash_value,
-                        file.path,
-                    )
-                    # A package installed module has no files to register: the agent installs it with pip
-                    for inmanta_module_name, inmanta_module_data in modules.items()
-                    if inmanta_module_data.files_in_module is not None
-                    for file in inmanta_module_data.files_in_module
-                ],
-            )
-
-    @classmethod
-    async def delete_unused(cls, environment: uuid.UUID, connection: asyncpg.connection.Connection) -> None:
-        """
-        Delete the inmanta modules of the given environment that no model version uses any more. Expected to be called
-        once the registrations (i.e. which agents use which modules) of a deleted model version are gone, as the last step
-        of its cleanup: the files of these modules have to be deleted first (see ModuleFiles.delete_unused).
-        """
-        await connection.execute(
-            f"""
-            DELETE FROM {cls.__tablename__}
-            WHERE (environment, name, version) IN ({_UNUSED_INMANTA_MODULES})
-            """,
-            environment,
-        )
-
 
 class ModuleFiles(Base):
     __tablename__ = "module_files"
@@ -325,34 +193,6 @@ class ModuleFiles(Base):
 
     inmanta_module: Mapped["InmantaModule"] = relationship("InmantaModule", back_populates="module_files")
     file: Mapped["File"] = relationship("File", back_populates="module_files")
-
-    @classmethod
-    async def delete_unused(cls, environment: uuid.UUID, connection: asyncpg.connection.Connection) -> None:
-        """
-        Delete the files of the inmanta modules of the given environment that no model version uses any more. Expected
-        to be called before those modules themselves are deleted (see InmantaModule.delete_unused): a module still has
-        to be there to be found unused.
-        """
-        await connection.execute(
-            f"""
-            DELETE FROM {cls.__tablename__}
-            WHERE (environment, inmanta_module_name, inmanta_module_version) IN ({_UNUSED_INMANTA_MODULES})
-            """,
-            environment,
-        )
-
-
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class ModulePin:
-    """
-    The version and extras of an inmanta module that a model version uses.
-
-    :param version: The version of the module.
-    :param extras: The extras of the module that get installed along with it, sorted.
-    """
-
-    version: InmantaModuleVersion
-    extras: Sequence[str]
 
 
 class ConfigurationModelModules(Base):
@@ -410,112 +250,6 @@ class ConfigurationModelModules(Base):
         "AgentModules", back_populates="configurationmodel_module", viewonly=True
     )
 
-    @classmethod
-    async def register_modules_for_version(
-        cls,
-        model_version: int,
-        environment: uuid.UUID,
-        modules: Mapping[InmantaModuleName, InmantaModuleDTO],
-        base_version: Optional[int],
-        connection: asyncpg.Connection,
-    ) -> None:
-        """
-        This is phase 2 of code registration. This method is expected to be called after the
-        InmantaModule.register_modules method that takes care of phase 1.
-
-        For a given model version, pin the version and extras of each inmanta module it uses.
-
-        This method is meant to be used in a context where we want to use an already open
-        asyncpg connection.
-
-        :param model_version: The model version for which to pin the modules.
-        :param environment: The environment for which to pin the modules.
-        :param modules: The inmanta modules used by this model version, keyed by name.
-        :param base_version: For a partial compile, the model version this one is based on. Its pinned modules, version
-            and extras, are carried forward, except for the modules in `modules`: the current export takes precedence,
-            so a module it registers at another version is used at that version by this whole model version.
-        :param connection: The asyncpg connection to use.
-        """
-        query = f"""
-            INSERT INTO {cls.__tablename__}(
-                cm_version,
-                environment,
-                inmanta_module_name,
-                inmanta_module_version,
-                extras
-            ) VALUES(
-                $1,
-                $2,
-                $3,
-                $4,
-                $5
-            );
-        """
-        carry_forward_query = f"""
-            INSERT INTO {cls.__tablename__}(
-                cm_version,
-                environment,
-                inmanta_module_name,
-                inmanta_module_version,
-                extras
-            )
-            SELECT $1, environment, inmanta_module_name, inmanta_module_version, extras
-            FROM {cls.__tablename__}
-            WHERE cm_version=$2 AND environment=$3
-            ON CONFLICT DO NOTHING;
-        """
-        async with connection.transaction():
-            await connection.executemany(
-                query,
-                [
-                    (model_version, environment, inmanta_module_name, module.version, module.extras)
-                    for inmanta_module_name, module in modules.items()
-                ],
-            )
-            if base_version is not None:
-                # Copy forward all module versions from base_version, except for versions that were updated
-                # in the current export.
-                await connection.execute(carry_forward_query, model_version, base_version, environment)
-
-    @classmethod
-    async def get_module_pins(
-        cls, model_version: int, environment: uuid.UUID, *, connection: asyncpg.Connection
-    ) -> dict[InmantaModuleName, ModulePin]:
-        """
-        Return the version and extras of each inmanta module that the given model version uses.
-
-        This method is meant to be used in a context where we want to use an already open
-        asyncpg connection.
-
-        :param model_version: The model version for which to retrieve the module pins.
-        :param environment: The environment for which to retrieve the module pins.
-        :param connection: The asyncpg connection to use.
-        """
-        query = f"""
-            SELECT inmanta_module_name, inmanta_module_version, extras
-            FROM {cls.__tablename__}
-            WHERE cm_version=$1 AND environment=$2
-        """
-        records = await connection.fetch(query, model_version, environment)
-        result: dict[InmantaModuleName, ModulePin] = {}
-        for record in records:
-            extras = record["extras"]
-            assert isinstance(extras, list)
-            result[str(record["inmanta_module_name"])] = ModulePin(
-                version=str(record["inmanta_module_version"]), extras=tuple(str(extra) for extra in extras)
-            )
-        return result
-
-    @classmethod
-    async def delete_version(
-        cls, environment: uuid.UUID, model_version: int, *, connection: asyncpg.connection.Connection
-    ) -> None:
-        await connection.execute(
-            f"DELETE FROM {cls.__tablename__} WHERE environment=$1 AND cm_version=$2",
-            environment,
-            model_version,
-        )
-
 
 class AgentModules(Base):
     """
@@ -560,80 +294,6 @@ class AgentModules(Base):
     configurationmodel_module: Mapped["ConfigurationModelModules"] = relationship(
         "ConfigurationModelModules", back_populates="agent_modules"
     )
-
-    @classmethod
-    async def register_modules_for_agents(
-        cls,
-        model_version: int,
-        environment: uuid.UUID,
-        load_on_agents: Mapping[InmantaModuleName, LoadOnAgents],
-        base_version: Optional[int],
-        connection: asyncpg.Connection,
-    ) -> None:
-        """
-        This is phase 3 of code registration. This method is expected to be called after the
-        ConfigurationModelModules.register_modules_for_version method that takes care of phase 2, which
-        pins every module this method registers an agent for.
-
-        For a given model version, register which agents load which modules.
-
-        This method is meant to be used in a context where we want to use an already open
-        asyncpg connection.
-
-        :param model_version: The model version for which to register the load registrations.
-        :param environment: The environment for which to register the load registrations.
-        :param load_on_agents: Maps inmanta module names to the set of agents that load this module after
-            installation for this model version.
-        :param base_version: For a partial compile, the model version this one is based on. Its load registrations
-            are carried forward, at the module versions that phase 2 pinned for this model version.
-        :param connection: The asyncpg connection to use.
-        """
-        query = f"""
-            INSERT INTO {cls.__tablename__}(
-                cm_version,
-                environment,
-                agent_name,
-                inmanta_module_name
-            ) VALUES(
-                $1,
-                $2,
-                $3,
-                $4
-            );
-        """
-        carry_forward_query = f"""
-            INSERT INTO {cls.__tablename__}(
-                cm_version,
-                environment,
-                agent_name,
-                inmanta_module_name
-            )
-            SELECT $1, environment, agent_name, inmanta_module_name
-            FROM {cls.__tablename__}
-            WHERE cm_version=$2 AND environment=$3
-            ON CONFLICT DO NOTHING;
-        """
-        async with connection.transaction():
-            await connection.executemany(
-                query,
-                [
-                    (model_version, environment, agent_name, inmanta_module_name)
-                    for inmanta_module_name, agents in load_on_agents.items()
-                    for agent_name in agents
-                ],
-            )
-            if base_version is not None:
-                await connection.execute(carry_forward_query, model_version, base_version, environment)
-
-    @classmethod
-    async def delete_version(
-        cls, environment: uuid.UUID, model_version: int, connection: asyncpg.connection.Connection
-    ) -> None:
-        await connection.execute(
-            f"DELETE FROM {AgentModules.__tablename__} WHERE environment=$1 AND cm_version=$2",
-            environment,
-            model_version,
-        )
 
 
 class File(Base):

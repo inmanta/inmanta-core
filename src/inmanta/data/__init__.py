@@ -58,7 +58,7 @@ from inmanta.const import AgentStatus, ResourceState
 from inmanta.data import model as m
 from inmanta.data import schema
 from inmanta.data.model import AttributeStateChange, AuthMethod, BaseModel, PagingBoundaries, PipConfig, ReleasedResourceState
-from inmanta.db.models import AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles
+from inmanta.db.repository.code import CodeRepository
 from inmanta.deploy import state
 from inmanta.dto.log import LogLine as LogLine  # noqa: F401  kept importable as data.LogLine
 from inmanta.protocol.exceptions import BadRequest, NotFound
@@ -2912,12 +2912,7 @@ class Environment(BaseDocument):
             await Parameter.delete_all(environment=self.id, connection=con)
             await Notification.delete_all(environment=self.id, connection=con)
 
-            # As per the docstring, don't rely on PostgreSQL cascading delete. Instead, delete all
-            # entries that reference InmantaModules first, and only then the InmantaModules themselves.
-            await AgentModules.delete_all(environment=self.id, connection=con)
-            await ConfigurationModelModules.delete_all(environment=self.id, connection=con)
-            await ModuleFiles.delete_all(environment=self.id, connection=con)
-            await InmantaModule.delete_all(environment=self.id, connection=con)
+            await CodeRepository(con).delete_all(environment=self.id)
 
             await DiscoveredResource.delete_all(environment=self.id, connection=con)
             await EnvironmentMetricsGauge.delete_all(environment=self.id, connection=con)
@@ -6612,14 +6607,9 @@ class ConfigurationModel(BaseDocument):
             # these specific modules versions. These modules versions might still be used by other cm versions, which
             # means we can only remove entries from InmantaModule (and by extension from ModuleFiles) when there is no
             # model version using them anymore.
-            await AgentModules.delete_version(environment=self.environment, model_version=self.version, connection=con)
-            await ConfigurationModelModules.delete_version(
-                environment=self.environment, model_version=self.version, connection=con
-            )
-            # As per the docstring, don't rely on PostgreSQL cascading delete. Instead, we first delete
-            # entries that reference InmantaModules first, and only then the InmantaModules themselves.
-            await ModuleFiles.delete_unused(environment=self.environment, connection=con)
-            await InmantaModule.delete_unused(environment=self.environment, connection=con)
+            code_repository = CodeRepository(con)
+            await code_repository.delete_version(environment=self.environment, model_version=self.version)
+            await code_repository.delete_unused(environment=self.environment)
 
             await UnknownParameter.delete_all(environment=self.environment, version=self.version, connection=con)
             await self._execute_query(
