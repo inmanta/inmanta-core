@@ -36,13 +36,14 @@ from inmanta import const, data
 from inmanta.const import ResourceState
 from inmanta.data import APILIMIT, AVAILABLE_VERSIONS_TO_KEEP, InvalidSort, ResourcePersistentState, RowLockMode
 from inmanta.data.dataview import DesiredStateVersionView
-from inmanta.data.sqlalchemy import AgentModules, ConfigurationModelModules, InmantaModule, ModulePin
+from inmanta.db.models import AgentModules, ConfigurationModelModules, InmantaModule, ModulePin
 from inmanta.dto.agent import AgentName
 from inmanta.dto.code import InmantaModule as InmantaModuleDTO
 from inmanta.dto.code import InmantaModuleName
 from inmanta.dto.desiredstate import DesiredStateVersion, PromoteTriggerMethod
 from inmanta.dto.diff import ResourceDiff
 from inmanta.dto.install import PipConfig
+from inmanta.dto.log import LogLine
 from inmanta.dto.resource import Resource as ResourceDTO
 from inmanta.dto.resource import ResourceMinimal
 from inmanta.dto.scheduler import SchedulerStatusReport
@@ -935,7 +936,7 @@ class OrchestrationService(protocol.ServerSlice):
             all_rvids = [i.resource_version_str() for i in all_ids]
             if all_rvids:
                 now = datetime.datetime.now().astimezone()
-                log_line = data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=version)
+                log_line = LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=version)
                 self.resource_service.log_resource_action(env.id, list(all_rvids), logging.INFO, now, log_line.msg)
                 ra = data.ResourceAction(
                     environment=env.id,

@@ -37,7 +37,8 @@ import setuptools.config.setupcfg
 from inmanta import const, env, module
 from inmanta.ast import CompilerException
 from inmanta.compiler.help.explainer import ExplainerFactory
-from inmanta.data.model import InmantaModule, ModuleFileMetadata, ModuleSourceMetadata, PipConfig
+from inmanta.dto.code import InmantaModule, ModuleFileMetadata, ModuleSourceMetadata
+from inmanta.dto.install import PipConfig
 from inmanta.env import LocalPackagePath
 from inmanta.loader import CodeManager, PluginModuleFinder, PluginModuleLoader
 from inmanta.module import InmantaModuleRequirement
