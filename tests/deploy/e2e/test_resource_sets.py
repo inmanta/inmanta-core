@@ -2655,7 +2655,7 @@ async def test_get_requires_that_can_form_cycle(
     """
     Verify that ResourceSet.get_requires_that_can_form_cycle only returns the requires relationships of the resources
     that are reachable from the dependency of a requires relationship that is new with respect to the base version, and
-    only when the dependent of such a requires relationship is reachable as well.
+    only when the dependent of a (possibly different) new requires relationship is reachable from such a dependency.
 
     :param base_requires: Maps the key of a resource in the base version to the keys of the resources it requires.
     :param partial_requires: Maps the key of a resource in the partial compile of set-a and the shared resource set to
