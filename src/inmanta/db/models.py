@@ -26,7 +26,7 @@ Contact: code@inmanta.com
 
 import datetime
 import uuid
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Optional
 
 import asyncpg
 
