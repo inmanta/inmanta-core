@@ -17,13 +17,16 @@ Contact: code@inmanta.com
 """
 
 import inspect
+import json
 import logging
 import re
+import warnings
 from typing import Callable, Optional, Union
 
 from pydantic import ConfigDict
 from typing_inspect import get_args, get_origin, is_generic_type
 
+from inmanta import util
 from inmanta.protocol.common import ArgOption, MethodProperties, ReturnValue, UrlMethod
 from inmanta.protocol.openapi.model import (
     Components,
@@ -51,6 +54,17 @@ from inmanta.types import BaseModel
 LOGGER = logging.getLogger(__name__)
 
 OPENAPI_VERSION = "3.1.0"
+
+
+@warnings.deprecated("Use model_dump_json(by_alias=True, exclude_none=True) on the openapi model instead")
+def openapi_json_encoder(o: object) -> object:
+    """
+    Deprecated json.dumps default hook for the openapi document: drops the None fields of a model, encodes anything
+    else like inmanta.util.to_json does.
+    """
+    if isinstance(o, BaseModel):
+        return o.model_dump(mode="json", by_alias=True, exclude_none=True)
+    return json.loads(util.to_json(o))
 
 
 class OpenApiConverter:
