@@ -609,21 +609,17 @@ def _replace_surrogates(value: object) -> object:
     return value
 
 
-def _to_json_sorted(value: object) -> bytes:
-    """Encode a value like to_json, with the keys of every dict in sorted order."""
-    try:
-        plain = _ANY_ADAPTER.dump_python(value, mode="json", by_alias=True, fallback=_to_json_fallback)
-    except UnicodeEncodeError as key_error:
-        # A lone surrogate in a dict key
-        raise TypeError(str(key_error)) from key_error
-    # pydantic can not sort keys: let the json module write the json compatible value
-    try:
-        return json.dumps(plain, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    except UnicodeEncodeError:
-        return json.dumps(_replace_surrogates(plain), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+@stable_api
+def to_json(value: object) -> bytes:
+    """
+    Encode a value as UTF-8 json, the way the API does: pydantic's json mode, extended with the Inmanta types (an Unknown
+    is written as its marker string, a reference is rejected). Notably, an enum is written as its value, a timestamp as
+    e.g. 2026-01-01T12:00:00Z and a naive timestamp without offset: values crossing the API must be timezone aware.
+    A lone surrogate in a string value, e.g. from undecodable command output, is written as U+FFFD.
 
-
-def _to_json_unsorted(value: object) -> bytes:
+    :raises TypeError: The value holds a type that can not be serialized.
+    :raises ValueError: The value holds a reference.
+    """
     # pydantic wraps an exception of the fallback without chaining it: keep it to raise it as is
     fallback_errors: list[Exception] = []
 
@@ -635,7 +631,7 @@ def _to_json_unsorted(value: object) -> bytes:
             raise
 
     try:
-        return _ANY_ADAPTER.dump_json(value, by_alias=True, fallback=fallback)
+        encoded = _ANY_ADAPTER.dump_json(value, by_alias=True, fallback=fallback)
     except pydantic_core.PydanticSerializationError as e:
         if fallback_errors:
             raise fallback_errors[0]
@@ -646,23 +642,7 @@ def _to_json_unsorted(value: object) -> bytes:
         except UnicodeEncodeError as key_error:
             # A lone surrogate in a dict key
             raise TypeError(str(key_error)) from key_error
-        return _ANY_ADAPTER.dump_json(_replace_surrogates(plain))
-
-
-@stable_api
-def to_json(value: object, *, sort_keys: bool = False) -> bytes:
-    """
-    Encode a value as UTF-8 json, the way the API does: pydantic's json mode, extended with the Inmanta types (an Unknown
-    is written as its marker string, a reference is rejected). Notably, an enum is written as its value, a timestamp as
-    e.g. 2026-01-01T12:00:00Z and a naive timestamp without offset: values crossing the API must be timezone aware.
-    A lone surrogate in a string value, e.g. from undecodable command output, is written as U+FFFD.
-
-    :param sort_keys: Write the keys of every dict in sorted order, for output that must not depend on the order of a
-        dict, e.g. a hash. This is slower.
-    :raises TypeError: The value holds a type that can not be serialized.
-    :raises ValueError: The value holds a reference.
-    """
-    encoded = _to_json_sorted(value) if sort_keys else _to_json_unsorted(value)
+        encoded = _ANY_ADAPTER.dump_json(_replace_surrogates(plain))
     # Escape </ so the json can be embedded in html, see json_encode in tornado.escape
     return encoded.replace(b"</", b"<\\/")
 
