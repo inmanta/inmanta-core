@@ -2620,6 +2620,13 @@ async def test_put_partial_requires_cycle(server, client, environment, clienthel
             {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["a2"]},
             {},
         ),
+        # The new requires is a1 -> s2. Resources s2, s3 and s4 are reachable from s2 and have requires, but dependent a1
+        # is not reachable from s2.
+        (
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["s2"]},
+            {},
+        ),
         # The new requires form the chain a1 -> a2 -> a3. Resources a2 and a3 are reachable from a2 or a3, and dependent
         # a2 is one of them.
         (
