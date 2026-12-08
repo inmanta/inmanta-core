@@ -1,3 +1,3 @@
 description: Move the SQLAlchemy models from inmanta.data.sqlalchemy to inmanta.db.models. The old location keeps working.
 change-type: patch
-destination-branches: [master, iso9]
+destination-branches: [iso9]
