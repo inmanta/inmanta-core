@@ -709,7 +709,7 @@ def internal_json_encoder(o: object) -> object:
     """
     Deprecated json.dumps default hook: encodes o like to_json does.
     """
-    return json.loads(to_json(o))
+    return to_json_default(o)
 
 
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:
