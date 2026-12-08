@@ -620,6 +620,21 @@ def test_to_json() -> None:
         util.to_json({"value": TestReference()})
 
 
+def test_deprecated_json_encoders() -> None:
+    """
+    Test that the deprecated json encoders warn and encode like to_json
+    """
+    value = {"timestamp": datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc), "tags": {"a"}}
+    expected = json.loads(util.to_json(value))
+
+    with pytest.deprecated_call():
+        assert json.loads(util.json_encode(value)) == expected
+    with pytest.deprecated_call():
+        assert json.loads(protocol.json_encode(value)) == expected
+    with pytest.deprecated_call():
+        assert json.loads(json.dumps(value, default=protocol.common.custom_json_encoder)) == expected
+
+
 async def test_api_body_big_int(server_config, async_finalizer):
     """
     Test that integers above 64 bit are sent exactly in requests and responses
