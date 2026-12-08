@@ -642,12 +642,11 @@ def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnT
 
 
 @stable_api
-def protocol_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
+def to_jsonable(o: object) -> object:
     """
-    The API boundary encoder, extended with the values a compile produces: an Unknown is written as its marker string and
-    a reference is rejected. This is the encoder json_encode uses.
-
-    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
+    Convert o into a value json can encode. Use it as a json.dumps default hook. Covers the values that cross the API and
+    the values a compile produces: an Unknown is written as its marker string and a reference is rejected. A naive datetime
+    is taken to be UTC.
     """
     # Not at module scope: inmanta.references imports this module
     from inmanta.references import Reference
@@ -659,14 +658,17 @@ def protocol_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes
         # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
         raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
 
-    return api_boundary_json_encoder(o, tz_aware)
+    return api_boundary_json_encoder(o)
 
 
 @stable_api
-def json_encode(value: object, tz_aware: bool = True) -> str:
-    """Encode a value as json, with protocol_json_encoder for the types json itself does not support."""
+def to_json(value: object) -> bytes:
+    """
+    Encode a value as UTF-8 json, the way the API does, with to_jsonable for the values json can not encode itself.
+    Use it instead of the other json encoders: those are deprecated in ISO10, this one stays.
+    """
     # see json_encode in tornado.escape
-    return json.dumps(value, default=functools.partial(protocol_json_encoder, tz_aware=tz_aware)).replace("</", "<\\/")
+    return json.dumps(value, default=to_jsonable).replace("</", "<\\/").encode()
 
 
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:
@@ -1182,7 +1184,7 @@ def make_attribute_hash(resource_id: "ResourceId", attributes: Mapping[str, obje
     """
     character = json.dumps(
         {k: v for k, v in attributes.items() if k not in ["id", "requires", "provides", "version"]},
-        default=protocol_json_encoder,
+        default=to_jsonable,
         sort_keys=True,  # sort the keys for stable hashes when using dicts, see #5306
     )
     m = hashlib.md5()
@@ -1239,26 +1241,3 @@ def get_default_event_loop() -> AbstractEventLoop | None:
     If an event loop is returned it will be running.
     """
     return default_event_loop
-
-
-@stable_api
-def to_json(value: object) -> bytes:
-    """
-    Encode a value as UTF-8 json, the way the API does. Use it instead of the other json encoders: those are deprecated in
-    ISO10, this one stays.
-    """
-    # Not at module scope: inmanta.protocol.common imports this module
-    from inmanta.protocol.common import json_encode
-
-    return json_encode(value).encode()
-
-
-@stable_api
-def to_jsonable(o: object) -> object:
-    """
-    Convert o into a value json can encode, like to_json does. Use it as a json.dumps default hook.
-    """
-    # Not at module scope: inmanta.protocol.common imports this module
-    from inmanta.protocol.common import custom_json_encoder
-
-    return custom_json_encoder(o)
