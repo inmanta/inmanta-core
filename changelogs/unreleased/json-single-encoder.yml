@@ -1,3 +1,3 @@
-description: Compute the attribute hash and the reference ids with `inmanta.util.to_json`, and deprecate `api_boundary_json_encoder`, `protocol_json_encoder` and `openapi_json_encoder`.
-change-type: major
+description: Deprecate `api_boundary_json_encoder`, `protocol_json_encoder` and `openapi_json_encoder`, use `inmanta.util.to_json`, or `inmanta.util.to_json_default` as `json.dumps` default.
+change-type: minor
 destination-branches: [master]
