@@ -737,15 +737,6 @@ def to_json(value: object) -> bytes:
     return encoded.replace(b"</", b"<\\/")
 
 
-@stable_api
-@warnings.deprecated("Use inmanta.util.to_json instead")
-def json_encode(value: object, tz_aware: bool = True) -> str:
-    """
-    Deprecated: use to_json. Encodes the value like to_json does, tz_aware is ignored.
-    """
-    return to_json(value).decode()
-
-
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:
     """
     Add a future to the ioloop to be handled, but do not require the result.
