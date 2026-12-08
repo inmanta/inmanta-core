@@ -1040,6 +1040,14 @@ class SimpleQueryBuilder(BaseQueryBuilder):
         return full_query, self.values
 
 
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def json_encode(value: object) -> str:
+    """
+    Deprecated: use inmanta.util.to_json. Encodes the value like to_json does.
+    """
+    return util.to_json(value).decode()
+
+
 T = TypeVar("T")
 
 

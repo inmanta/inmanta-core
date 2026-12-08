@@ -693,6 +693,15 @@ def protocol_json_encoder(o: object, tz_aware: bool = True) -> object:
     return json.loads(to_json(o))
 
 
+@stable_api
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def internal_json_encoder(o: object) -> object:
+    """
+    Deprecated json.dumps default hook: encodes o like to_json does.
+    """
+    return json.loads(to_json(o))
+
+
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:
     """
     Add a future to the ioloop to be handled, but do not require the result.
