@@ -1,5 +1,3 @@
-description: Remove `json_encode` and `custom_json_encoder`, use `inmanta.util.to_json` instead.
-change-type: major
+description: Deprecate `json_encode` and `custom_json_encoder`, use `inmanta.util.to_json` instead.
+change-type: minor
 destination-branches: [master]
-sections:
-  deprecation-note: "`inmanta.util.json_encode`, `inmanta.protocol.json_encode`, `inmanta.protocol.common.json_encode` and `inmanta.protocol.common.custom_json_encoder` are removed. Use `inmanta.util.to_json` to encode a value as json, or `inmanta.util.protocol_json_encoder` as `json.dumps` default where the output must stay stable."
