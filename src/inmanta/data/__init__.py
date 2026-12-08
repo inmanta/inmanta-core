@@ -5366,20 +5366,21 @@ class ResourceSet(BaseDocument):
             WHERE r.environment=$1
                 AND r.resource_set=ANY($4::uuid[])
         """
-        # The removed resources are passed as an array parameter, so that the membership test is a hashed filter on each
-        # requires relationship. A join is not used, because the planner can't estimate the size of the new version.
+        # The resources that require a removed resource are looked up through the resource_requires_index, so that the
+        # query doesn't read the requires relationships of every resource in the new version. The index returns these
+        # resources for every version that contains them, so the join with resource_set_configuration_model keeps the
+        # ones of the new version.
         requires_to_deleted_resources_query = """
             SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
-            FROM public.resource_set_configuration_model AS rscm
-            INNER JOIN public.resource AS r
-                ON r.environment=rscm.environment
-                AND r.resource_set=rscm.resource_set
-            CROSS JOIN LATERAL jsonb_array_elements_text(
-                COALESCE(r.attributes->'requires', '[]'::jsonb)
-            ) AS req(resource_id_dependency)
-            WHERE rscm.environment=$1
+            FROM public.resource AS r
+            INNER JOIN public.resource_set_configuration_model AS rscm
+                ON rscm.environment=r.environment
+                AND rscm.resource_set=r.resource_set
                 AND rscm.model=$2
-                AND rscm.resource_set <> ALL($3::uuid[])
+            CROSS JOIN LATERAL jsonb_array_elements_text(r.attributes->'requires') AS req(resource_id_dependency)
+            WHERE r.environment=$1
+                AND r.attributes->'requires' ?| $4::text[]
+                AND r.resource_set <> ALL($3::uuid[])
                 AND req.resource_id_dependency = ANY($4::text[])
         """
         with pyformance.timer("sql.get_requires_on_removed_resources").time():
