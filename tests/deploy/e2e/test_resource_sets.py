@@ -2597,11 +2597,77 @@ async def test_put_partial_requires_cycle(server, client, environment, clienthel
     assert result.code == 200
 
 
-async def test_get_requires_that_can_form_cycle(server, client, environment, clienthelper) -> None:
+@pytest.mark.parametrize(
+    "base_requires, partial_requires, expected_requires",
+    [
+        # The new requires are a1 -> s1 and a2 -> a3. Resources s1, a2 and a3 are reachable from s1 or a3, and dependent
+        # a2 is one of them. The requires of the shared resources s2 and s3 are rewritten, but they are not new.
+        (
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["s1"], "a2": ["a3"]},
+            {"s1": {"a2"}, "a2": {"a3"}},
+        ),
+        # The new requires are a1 -> s1, a2 -> a3 and a3 -> s4. Resources s1, a2, a3 and s4 are reachable from s1, a3 or
+        # s4, and dependents a2 and a3 are among them.
+        (
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["s1"], "a2": ["a3"], "a3": ["s4"]},
+            {"s1": {"a2"}, "a2": {"a3"}, "a3": {"s4"}},
+        ),
+        # The new requires is a1 -> a2. Dependent a1 is not reachable from dependency a2.
+        (
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["a2"]},
+            {},
+        ),
+        # The new requires is a1 -> s2. Resources s2, s3 and s4 are reachable from s2 and have requires, but dependent a1
+        # is not reachable from s2.
+        (
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["s2"]},
+            {},
+        ),
+        # The new requires form the chain a1 -> a2 -> a3. Resources a2 and a3 are reachable from a2 or a3, and dependent
+        # a2 is one of them.
+        (
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["a2"], "a2": ["a3"]},
+            {"a2": {"a3"}},
+        ),
+        # The new requires are a1 -> a2, a2 -> a3 and a3 -> s2. Resources a2, a3, s2, s3 and s4 are reachable from a2, a3
+        # or s2, and dependents a2 and a3 are among them. The requires of the downstream resources s2 and s3 are returned
+        # as well, although s2, s3 and s4 can't reach a dependent of a new requires.
+        (
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"]},
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["a2"], "a2": ["a3"], "a3": ["s2"]},
+            {"a2": {"a3"}, "a3": {"s2"}, "s2": {"s3"}, "s3": {"s4"}},
+        ),
+        # All requires of the rewritten resource sets already exist in the base version
+        (
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["s1"]},
+            {"s1": ["a2"], "s2": ["s3"], "s3": ["s4"], "a1": ["s1"]},
+            {},
+        ),
+    ],
+)
+async def test_get_requires_that_can_form_cycle(
+    server,
+    client,
+    environment,
+    clienthelper,
+    base_requires: dict[str, list[str]],
+    partial_requires: dict[str, list[str]],
+    expected_requires: dict[str, set[str]],
+) -> None:
     """
-    Verify that ResourceSet.get_requires_that_can_form_cycle only returns the requires relationships between resources
-    that are reachable from the dependency of a requires relationship that is new with respect to the base version and
-    that can reach the dependent of such a requires relationship.
+    Verify that ResourceSet.get_requires_that_can_form_cycle only returns the requires relationships of the resources
+    that are reachable from the dependency of a requires relationship that is new with respect to the base version, and
+    only when the dependent of a (possibly different) new requires relationship is reachable from such a dependency.
+
+    :param base_requires: Maps the key of a resource in the base version to the keys of the resources it requires.
+    :param partial_requires: Maps the key of a resource in the partial compile of set-a and the shared resource set to
+                             the keys of the resources it requires.
+    :param expected_requires: The expected result, using the keys of the resources.
     """
     env_id = uuid.UUID(environment)
     resource_sets = {
@@ -2609,19 +2675,14 @@ async def test_get_requires_that_can_form_cycle(server, client, environment, cli
         "test::Resource[agent1,key=a2]": "set-a",
         "test::Resource[agent1,key=a3]": "set-a",
     }
-    version_1 = await clienthelper.get_version()
+    keys_in_partial = ["s1", "s2", "s3", "s4", "a1", "a2", "a3"]
+    base_version = await clienthelper.get_version()
     result = await client.put_version(
         tid=environment,
-        version=version_1,
+        version=base_version,
         resources=[
-            create_resource_with_requires("s1", ["a2"], version_1),
-            create_resource_with_requires("s2", ["s3"], version_1),
-            create_resource_with_requires("s3", ["s4"], version_1),
-            create_resource_with_requires("s4", [], version_1),
-            create_resource_with_requires("a1", [], version_1),
-            create_resource_with_requires("a2", [], version_1),
-            create_resource_with_requires("a3", [], version_1),
-            create_resource_with_requires("b1", ["s2"], version_1),
+            *(create_resource_with_requires(key, base_requires.get(key, []), base_version) for key in keys_in_partial),
+            create_resource_with_requires("b1", ["s2"], base_version),
         ],
         resource_state={},
         unknowns=[],
@@ -2631,59 +2692,38 @@ async def test_get_requires_that_can_form_cycle(server, client, environment, cli
     )
     assert result.code == 200
 
-    async def put_partial() -> int:
-        """
-        Do a partial compile of set-a and the shared resource set that adds the requires a1 -> s1 and a2 -> a3 to
-        version 1. All other requires of the partial compile already exist in version 1.
-        """
-        result = await client.put_partial(
-            tid=environment,
-            resources=[
-                create_resource_with_requires("s1", ["a2"]),
-                create_resource_with_requires("s2", ["s3"]),
-                create_resource_with_requires("s3", ["s4"]),
-                create_resource_with_requires("s4", []),
-                create_resource_with_requires("a1", ["s1"]),
-                create_resource_with_requires("a2", ["a3"]),
-                create_resource_with_requires("a3", []),
-            ],
-            resource_state={},
-            unknowns=[],
-            version_info=None,
-            resource_sets=resource_sets,
-            module_version_info={},
-        )
-        assert result.code == 200
-        return result.result["data"]
-
-    version_2 = await put_partial()
-    version_3 = await put_partial()
+    result = await client.put_partial(
+        tid=environment,
+        resources=[create_resource_with_requires(key, partial_requires.get(key, [])) for key in keys_in_partial],
+        resource_state={},
+        unknowns=[],
+        version_info=None,
+        resource_sets=resource_sets,
+        module_version_info={},
+    )
+    assert result.code == 200
+    version = result.result["data"]
 
     async with data.ResourceSet.get_connection() as con:
+        new_resource_set_ids = await con.fetch(
+            """
+            SELECT resource_set FROM public.resource_set_configuration_model WHERE environment=$1 AND model=$2
+            EXCEPT
+            SELECT resource_set FROM public.resource_set_configuration_model WHERE environment=$1 AND model=$3
+            """,
+            env_id,
+            version,
+            base_version,
+        )
+        requires_that_can_form_cycle = await data.ResourceSet.get_requires_that_can_form_cycle(
+            environment=env_id,
+            base_version=base_version,
+            version=version,
+            resource_set_ids={record["resource_set"] for record in new_resource_set_ids},
+            connection=con,
+        )
 
-        async def get_requires_that_can_form_cycle(base_version: int, version: int) -> dict[ResourceIdStr, set[ResourceIdStr]]:
-            new_resource_set_ids = await con.fetch(
-                """
-                SELECT resource_set FROM public.resource_set_configuration_model WHERE environment=$1 AND model=$2
-                EXCEPT
-                SELECT resource_set FROM public.resource_set_configuration_model WHERE environment=$1 AND model=$3
-                """,
-                env_id,
-                version,
-                base_version,
-            )
-            return await data.ResourceSet.get_requires_that_can_form_cycle(
-                environment=env_id,
-                base_version=base_version,
-                version=version,
-                resource_set_ids={record["resource_set"] for record in new_resource_set_ids},
-                connection=con,
-            )
-
-        # The new requires are a1 -> s1 and a2 -> a3. Resources s1 and a2 are reachable from s1 or a3 and can reach a1
-        # or a2. The requires of the shared resources s2 and s3 were rewritten, but they are not new.
-        assert await get_requires_that_can_form_cycle(base_version=version_1, version=version_2) == {
-            "test::Resource[agent1,key=s1]": {"test::Resource[agent1,key=a2]"},
-        }
-        # All requires of the rewritten resource sets already exist in the base version
-        assert await get_requires_that_can_form_cycle(base_version=version_2, version=version_3) == {}
+    assert requires_that_can_form_cycle == {
+        f"test::Resource[agent1,key={dependent}]": {f"test::Resource[agent1,key={dependency}]" for dependency in dependencies}
+        for dependent, dependencies in expected_requires.items()
+    }
