@@ -504,6 +504,23 @@ class LateContribution:
     consumers: Sequence[WaiterStatement]
 
 
+def enclosing_block(resolver: Optional[Resolver]) -> Optional[BasicBlock]:
+    """
+    Return the block a resolver executes in, or None if it is not known, e.g. for the resolver of an instance.
+    """
+    current: Optional[Resolver] = resolver
+    while current is not None:
+        if isinstance(current, Instance):
+            return None
+        if isinstance(current, ExecutionContext):
+            return current.block
+        if isinstance(current, (NamespaceResolver, VariableResolver)):
+            current = current.parent
+        else:
+            return None
+    return None
+
+
 def enclosing_instance(resolver: Optional[Resolver]) -> Optional[Instance]:
     """
     Return the instance whose implementation a resolver belongs to, or None for a top level resolver.
@@ -557,12 +574,14 @@ class ModelIndex:
 
     def statement_at(self, locations: Iterable[Location]) -> Optional[DynamicStatement]:
         """
-        Return the first block level statement on any of the given source lines.
+        Return the innermost block level statement on the first of the given source lines that has one. Locations only
+        carry a line, and statements only share a line when one is nested in the other, e.g. `if c: x = A() end`, where an
+        expression on that line most likely belongs to the innermost statement.
         """
         for location in locations:
             statements: list[DynamicStatement] = self.by_line.get((location.file, location.lnr), [])
             if statements:
-                return statements[0]
+                return statements[-1]
         return None
 
     def enclosing_blocks(self, block: Optional[BasicBlock]) -> Iterable[BasicBlock]:
@@ -680,8 +699,11 @@ def explain_late_contribution(
     implementation: Optional[Implementation] = None
     gates: list[Gate] = []
     block: Optional[BasicBlock] = index.block_of.get(id(statement)) if statement is not None else None
+    if block is None:
+        # the statement is an expression nested in a block level statement, e.g. a constructor in an assignment: the block
+        # it ran in is known from its resolver
+        block = enclosing_block(resolver)
     if block is None and statement is not None:
-        # the statement is an expression nested in a block level statement, e.g. a constructor in an assignment
         location: Optional[Location] = statement.get_location()
         enclosing: Optional[DynamicStatement] = index.statement_at([location]) if location is not None else None
         block = index.block_of.get(id(enclosing)) if enclosing is not None else None

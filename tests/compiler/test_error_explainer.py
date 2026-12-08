@@ -25,6 +25,7 @@ from inmanta.ast import AttributeException
 from inmanta.compiler.help.explainer import ExplainerFactory
 from inmanta.execute import scheduler
 from inmanta.module import RelationPrecedenceRule
+from utils import v1_module_from_template
 
 
 def test_optional_loop_forward(snippetcompiler):
@@ -367,8 +368,10 @@ def test_modified_after_freeze_explains_wait_cycle(snippetcompiler):
     # the for loop over Spec.items processes it gradually and is not something to change
     assert "for item in self.spec.items" not in explanation.split("How to fix the model")[1]
     assert (
-        "Alternatively, keep the model as it is and tell the compiler to consider __config__::Spec.items complete before"
-        " __config__::Service.resources by adding this relation precedence rule to the project.yml file:\n"
+        "Alternatively, keep the model as it is and add this relation precedence rule to the project.yml file. It tells"
+        " the compiler to consider __config__::Spec.items complete before __config__::Service.resources,"
+        " which likely avoids this guess; if the compiler then guesses wrong on another relation, its error suggests"
+        " the next rule:\n"
         "\n"
         "    relation_precedence_policy:\n"
         '      - "__config__::Spec.items before __config__::Service.resources"\n'
@@ -517,8 +520,10 @@ def test_modified_after_freeze_explains_gated_contribution(snippetcompiler):
         " to be complete.\n"
     ) in explanation
     assert (
-        "Alternatively, keep the model as it is and tell the compiler to consider __config__::Registry.sources complete"
-        " before __config__::Host.rules by adding this relation precedence rule to the project.yml file:\n"
+        "Alternatively, keep the model as it is and add this relation precedence rule to the project.yml file. It tells"
+        " the compiler to consider __config__::Registry.sources complete before __config__::Host.rules,"
+        " which likely avoids this guess; if the compiler then guesses wrong on another relation, its error suggests"
+        " the next rule:\n"
         "\n"
         "    relation_precedence_policy:\n"
         '      - "__config__::Registry.sources before __config__::Host.rules"\n'
@@ -575,3 +580,70 @@ def test_modified_after_freeze_explanation_failure(snippetcompiler, monkeypatch,
     assert explanation is not None
     assert "This can mean one of two things" in explanation
     assert "Why the compiler made this guess" not in explanation
+
+
+@pytest.mark.parametrize(
+    "relation, gated",
+    [
+        # the value is added in the implementation of an instance constructed on the line of the if statement
+        ("Host.rules [0:] -- Rule", 'App(host=host, name="one")'),
+        # the value is added through the inverse relation by a constructor nested in an assignment
+        ("Host.rules [0:] -- Rule.host [0:1]", 'rule = Rule(name="gated", host=host)'),
+    ],
+)
+def test_modified_after_freeze_gated_contribution_one_line(snippetcompiler, relation: str, gated: str):
+    """
+    Verify that the condition a contribution is gated on is found when the if statement and the statement in it share a
+    source line.
+    """
+    model: str = MODEL_GATED_CONTRIBUTION.replace("Host.rules [0:] -- Rule\n", f"{relation}\n").replace(
+        'if std::count(registry.sources) > 0:\n    App(host=host, name="one")\n    App(host=host, name="two")\nend\n',
+        f"if std::count(registry.sources) > 0: {gated} end\n",
+    )
+    assert model.count(gated) == 1
+    snippetcompiler.setup_for_snippet(model, autostd=True)
+    with pytest.raises(AttributeException) as e:
+        compiler.do_compile()
+    explanation = ExplainerFactory().explain_and_format(e.value)
+    assert explanation is not None
+    main_cf: str = os.path.join(snippetcompiler.project_dir, "main.cf")
+    with open(main_cf, encoding="utf-8") as fh:
+        line: int = fh.read().split("\n").index(f"if std::count(registry.sources) > 0: {gated} end") + 1
+    assert (
+        "That statement was only scheduled afterwards, because it depends on:\n"
+        f"  if (std::count(registry.sources) > 0) ({main_cf}:{line})\n"
+        "      which needs relation registry.sources (__config__::Registry.sources) to be complete\n"
+    ) in explanation
+
+
+def test_modified_after_freeze_count_of_other_module(snippetcompiler, modules_dir: str, tmp_path):
+    """
+    Verify that the `is defined` advice is only given for std::count, not for another plugin that is called count.
+    """
+    libs_dir: str = str(tmp_path / "libs")
+    v1_module_from_template(
+        os.path.join(modules_dir, "minimalv1module"),
+        os.path.join(libs_dir, "counter"),
+        new_name="counter",
+        new_content_init_cf="",
+        new_content_init_py="""
+from inmanta.plugins import plugin
+
+
+@plugin
+def count(values: "list") -> "int":
+    return len(values)
+        """.strip(),
+    )
+    snippetcompiler.setup_for_snippet(
+        "import counter\n" + MODEL_WAIT_CYCLE.replace("std::count(", "counter::count("),
+        autostd=True,
+        add_to_module_path=[libs_dir],
+    )
+    with pytest.raises(AttributeException) as e:
+        compiler.do_compile()
+    explanation = ExplainerFactory().explain_and_format(e.value)
+    assert explanation is not None
+    assert "counter::count(self.service.resources)" in explanation.split("How to fix the model")[1]
+    assert "is defined" not in explanation
+    assert "A plugin can only be called once all its arguments are complete." in explanation

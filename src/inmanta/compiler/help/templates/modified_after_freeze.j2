@@ -41,7 +41,7 @@ The compiler only has to guess because the following statements need a relation 
 {%- endfor %}
 {% endif %}
 {%- if precedence_rule %}
-Alternatively, keep the model as it is and tell the compiler to consider {{ unblocked_relation | underline }} complete before {{ frozen_relation | underline }} by adding this relation precedence rule to the project.yml file:
+Alternatively, keep the model as it is and add this relation precedence rule to the project.yml file. It tells the compiler to consider {{ unblocked_relation | underline }} complete before {{ frozen_relation | underline }}, which likely avoids this guess; if the compiler then guesses wrong on another relation, its error suggests the next rule:
 
     relation_precedence_policy:
       - {{ precedence_rule | underline }}
@@ -81,7 +81,7 @@ The relation was considered complete before the statement that still adds to it 
 The value was added through the inverse relation, for which the compiler can not register the pending contribution on the relation that was considered complete. Adding it through that relation instead, as {{ reverse_example | underline }}, lets the compiler take the contribution into account as soon as the statement is scheduled.
 {% endif %}
 {%- if precedence_rule %}
-Alternatively, keep the model as it is and tell the compiler to consider {{ unblocked_relation | underline }} complete before {{ frozen_relation | underline }} by adding this relation precedence rule to the project.yml file:
+Alternatively, keep the model as it is and add this relation precedence rule to the project.yml file. It tells the compiler to consider {{ unblocked_relation | underline }} complete before {{ frozen_relation | underline }}, which likely avoids this guess; if the compiler then guesses wrong on another relation, its error suggests the next rule:
 
     relation_precedence_policy:
       - {{ precedence_rule | underline }}
