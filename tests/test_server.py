@@ -35,6 +35,8 @@ from inmanta import config, const, data, util
 from inmanta.agent import executor
 from inmanta.const import ParameterSource
 from inmanta.data import AUTO_DEPLOY, ResourcePersistentState
+from inmanta.db.models import AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles
+from inmanta.db.repository.code import CodeRepository
 from inmanta.deploy import persistence, state
 from inmanta.dto.code import InmantaModule as InmantaModuleDTO
 from inmanta.dto.diff import AttributeStateChange
@@ -401,7 +403,7 @@ async def get_module_code_row_counts(environment: str) -> dict[str, int]:
                     select(func.count()).select_from(table).where(table.environment == uuid.UUID(environment))
                 )
             ).scalar_one()
-            for table in (data.AgentModules, data.ConfigurationModelModules, data.InmantaModule, data.ModuleFiles)
+            for table in (AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles)
         }
 
 
@@ -570,8 +572,8 @@ async def test_delete_version_cleans_up_module_code(client, server, environment,
     )
     async with data.Environment.get_connection() as connection:
         for env in (environment, other_environment):
-            await data.InmantaModule.register_modules(
-                environment=uuid.UUID(env), modules={leaked_module.name: leaked_module}, connection=connection
+            await CodeRepository(connection).register_modules(
+                environment=uuid.UUID(env), modules={leaked_module.name: leaked_module}
             )
 
     assert await get_module_code_row_counts(environment) == {
