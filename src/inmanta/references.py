@@ -21,6 +21,7 @@ import builtins
 import collections
 import dataclasses
 import hashlib
+import json
 import typing
 import uuid
 from typing import Generic, Literal, Never, Optional, Tuple
@@ -291,9 +292,9 @@ def compute_reference_or_mutator_id(
     reference_type: ReferenceType,
     args: list[ArgumentTypes],
 ) -> uuid.UUID:
-    data = util.to_json({"type": reference_type, "args": args}, sort_keys=True)
+    data = json.dumps({"type": reference_type, "args": args}, default=util.to_json_default, sort_keys=True)
     hasher = hashlib.md5()
-    hasher.update(data)
+    hasher.update(data.encode())
     return uuid.uuid3(uuid.NAMESPACE_OID, hasher.digest())
 
 
