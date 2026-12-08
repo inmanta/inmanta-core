@@ -23,11 +23,13 @@ import gzip
 import importlib
 import inspect
 import io
+import json
 import logging
 import re
 import time
 import typing
 import uuid
+import warnings
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from datetime import datetime
@@ -55,6 +57,16 @@ from inmanta.types import ArgumentTypes, BaseModel, DateTimeNormalizerModel, Han
 if TYPE_CHECKING:
     from inmanta.protocol.rest.client import RESTClient
 
+
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def custom_json_encoder(o: object, tz_aware: bool = True) -> object:
+    """
+    Deprecated json.dumps default hook: encodes o like inmanta.util.to_json does, tz_aware is ignored.
+    """
+    return json.loads(util.to_json(o))
+
+
+json_encode = util.json_encode
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
