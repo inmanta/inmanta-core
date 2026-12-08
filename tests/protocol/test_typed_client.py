@@ -21,10 +21,10 @@ import uuid
 import pytest
 
 from inmanta import const, protocol
-from inmanta.data.model import BaseModel
 from inmanta.protocol import exceptions
 from inmanta.protocol.auth.decorators import auth
 from inmanta.server.protocol import LocalClient, Server, ServerSlice, common
+from inmanta.types import BaseModel
 
 
 async def test_local_client(server_config, async_finalizer) -> None:

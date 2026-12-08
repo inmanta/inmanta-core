@@ -22,7 +22,7 @@ import uuid
 import pytest
 
 from inmanta import data
-from inmanta.data import model
+from inmanta.dto import discovery as dto_discovery
 
 
 @pytest.fixture
@@ -35,7 +35,7 @@ async def environment_with_discovered_resources(server_multi, environment_multi:
     await data.DiscoveredResource.insert_many(
         [
             data.DiscoveredResource.from_dto(
-                model.DiscoveredResourceInput(
+                dto_discovery.DiscoveredResourceInput(
                     discovered_resource_id=f"test::Resource[agent1,name=resource{i}]",
                     values={"name": f"resource{i}"},
                     discovery_resource_id="test::Discovery[agent1,name=discovery]",

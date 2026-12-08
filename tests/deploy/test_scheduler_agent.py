@@ -38,11 +38,11 @@ from inmanta.agent import executor
 from inmanta.agent.agent_new import Agent
 from inmanta.agent.executor import InmantaModuleInstallSpec, ResourceDetails
 from inmanta.config import Config
-from inmanta.data.model import ResourceDiffStatus
 from inmanta.deploy import state, tasks
 from inmanta.deploy.scheduler import ModelVersion, ResourceScheduler
 from inmanta.deploy.state import Blocked, Compliance, HandlerResult
 from inmanta.deploy.work import ScheduledWork, TaskPriority
+from inmanta.dto.diff import ResourceDiffStatus
 from inmanta.resources import Id
 from inmanta.types import ResourceIdStr
 from inmanta.util import retry_limited
@@ -3358,10 +3358,8 @@ async def test_multiple_versions_intent_changes(agent: TestAgent, make_resource_
     assert scheduler._state.intent == all_models[-1].resources
     for rid in (rid1, rid2, rid4):
         assert scheduler._state.resource_state[rid].compliance is Compliance.UNDEFINED
-        assert (
-            scheduler._state.resource_state[rid].last_handler_run is HandlerResult.SUCCESSFUL
-            if rid != rid4
-            else HandlerResult.NEW
+        assert scheduler._state.resource_state[rid].last_handler_run is (
+            HandlerResult.SUCCESSFUL if rid != rid4 else HandlerResult.NEW
         )
         assert scheduler._state.resource_state[rid].blocked is Blocked.BLOCKED
 
