@@ -16,7 +16,7 @@ import re
 
 import pytest
 
-import inmanta.data.sqlalchemy as models
+import inmanta.db.models as models
 import strawberry
 from graphql import GraphQLInputObjectType
 from inmanta.graphql.rest_filter import GraphQLFilterSchema

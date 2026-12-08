@@ -57,7 +57,7 @@ from inmanta.const import AgentStatus, ResourceState
 from inmanta.data import model as m
 from inmanta.data import schema
 from inmanta.data.model import AttributeStateChange, AuthMethod, BaseModel, PagingBoundaries, PipConfig, ReleasedResourceState
-from inmanta.data.sqlalchemy import AgentModules, InmantaModule, ModuleFiles
+from inmanta.db.models import AgentModules, InmantaModule, ModuleFiles
 from inmanta.deploy import state
 from inmanta.dto.log import LogLine as LogLine  # noqa: F401  kept importable as data.LogLine
 from inmanta.protocol.exceptions import BadRequest, NotFound

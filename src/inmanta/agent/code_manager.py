@@ -21,7 +21,7 @@ import logging
 import sys
 import uuid
 
-import inmanta.data.sqlalchemy as models
+import inmanta.db.models as models
 from inmanta import data
 from inmanta.agent import executor
 from inmanta.agent.executor import ModuleInstallSpec
