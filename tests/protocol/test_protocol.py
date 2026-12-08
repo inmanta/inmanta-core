@@ -634,15 +634,11 @@ def test_deprecated_json_encoders() -> None:
     expected = json.loads(util.to_json(value))
 
     with pytest.deprecated_call():
-        assert json.loads(util.json_encode(value)) == expected
-    with pytest.deprecated_call():
         assert json.loads(protocol.json_encode(value)) == expected
     with pytest.deprecated_call():
         assert json.loads(json.dumps(value, default=protocol.common.custom_json_encoder)) == expected
     with pytest.deprecated_call():
         assert json.loads(json.dumps(value, default=util.api_boundary_json_encoder)) == expected
-    with pytest.deprecated_call():
-        assert json.loads(json.dumps(value, default=util.protocol_json_encoder)) == expected
     with pytest.deprecated_call():
         assert json.loads(json.dumps(value, default=util.internal_json_encoder)) == expected
     with pytest.deprecated_call():

@@ -658,25 +658,7 @@ def to_json_default(o: object) -> object:
 
 @stable_api
 @warnings.deprecated("Use inmanta.util.to_json instead")
-def json_encode(value: object, tz_aware: bool = True) -> str:
-    """
-    Deprecated: use to_json. Encodes the value like to_json does, tz_aware is ignored.
-    """
-    return to_json(value).decode()
-
-
-@stable_api
-@warnings.deprecated("Use inmanta.util.to_json instead")
 def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> object:
-    """
-    Deprecated json.dumps default hook: encodes o like to_json does, tz_aware is ignored.
-    """
-    return to_json_default(o)
-
-
-@stable_api
-@warnings.deprecated("Use inmanta.util.to_json instead")
-def protocol_json_encoder(o: object, tz_aware: bool = True) -> object:
     """
     Deprecated json.dumps default hook: encodes o like to_json does, tz_aware is ignored.
     """
