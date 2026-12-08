@@ -73,7 +73,7 @@ def raises_wrapped(
 
 def round_trip_resource(resource):
     serialized = resource.serialize()
-    data = util.to_json(serialized)
+    data = json.dumps(serialized, default=util.to_json_default)
     r = resources.Resource.deserialize(json.loads(data))
 
     # Test cloning includes caches
@@ -95,7 +95,7 @@ def round_trip_resource(resource):
 
 def round_trip_ref(reference: Reference):
     serialized = reference.serialize()
-    data = util.to_json(serialized)
+    data = json.dumps(serialized, default=util.to_json_default)
     intermediate = references.ReferenceModel(**json.loads(data))
     references.reference.get_class(intermediate.type).deserialize(intermediate, None, logging.getLogger("test.refs"))
 
@@ -143,19 +143,19 @@ def test_references_in_model(
     serialized = res_dict.popitem()[1].serialize()
 
     # validate that our UUID is stable
-    assert_id(serialized["references"], "refs::Bool", "a1de6f69-c82d-33bc-a7df-9ab15242ce02")
-    assert_id(serialized["references"], "refs::dc::AllRefsDataclassReference", "50813168-e660-3e22-97e7-8c32e0988dfb")
-    assert_id(serialized["references"], "core::AttributeReference", "fc2aae1d-3089-3641-bf97-44bb9c3b21ee")
-    assert_id(serialized["references"], "refs::String", "58be5f3f-6974-3886-af90-6fb18fa83367")
+    assert_id(serialized["references"], "refs::Bool", "0d3b10e5-3f6c-32ae-8662-02e5d46a59c7")
+    assert_id(serialized["references"], "refs::dc::AllRefsDataclassReference", "1102e0ce-2f03-31a5-ac3e-ef1a6609daaf")
+    assert_id(serialized["references"], "core::AttributeReference", "8eafdfaf-9734-3d72-85dd-423df232c28e")
+    assert_id(serialized["references"], "refs::String", "a8ed8c4f-204a-3f7e-a630-e21cb20e9209")
 
-    data = util.to_json(serialized)
+    data = json.dumps(serialized, default=util.to_json_default)
 
     resource = resources.Resource.deserialize(json.loads(data))
     resource.resolve_all_references(PythonLogger(logging.getLogger("test.refs")))
     assert not resource.fail and resource.fail is not None
 
     with caplog.at_level(DEBUG):
-        resource.get_reference_value(UUID("50813168-e660-3e22-97e7-8c32e0988dfb"), PythonLogger(logging.getLogger("test.refs")))
+        resource.get_reference_value(UUID("1102e0ce-2f03-31a5-ac3e-ef1a6609daaf"), PythonLogger(logging.getLogger("test.refs")))
 
     # AllRefsDataclassReference has lazy arguments: the StringReference is passed to the constructor unresolved
     log_contains(caplog, "test.refs", DEBUG, "Using cached value for reference AllRefsDataclassReference(StringReference())")
@@ -184,7 +184,7 @@ def test_reference_id(snippetcompiler: "SnippetCompilationTest", modules_v2_dir:
     )
     _, res_dict = snippetcompiler.do_export()
     serialized = res_dict.popitem()[1].serialize()
-    resource = resources.Resource.deserialize(json.loads(util.to_json(serialized)))
+    resource = resources.Resource.deserialize(json.loads(json.dumps(serialized, default=util.to_json_default)))
     logger = PythonLogger(logging.getLogger("test.refs"))
     resource.resolve_all_references(logger)
 
