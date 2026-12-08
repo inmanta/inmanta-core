@@ -23,7 +23,7 @@ import asyncpg
 import inmanta.db.versions
 from db.schema_compare import MAX_IDENTIFIER_LENGTH, DatabaseSchemaComparison, get_database_schema
 from inmanta.data import CORE_SCHEMA_NAME, schema
-from inmanta.data.sqlalchemy import Base
+from inmanta.db.models import Base
 from sqlalchemy import (
     ARRAY,
     CheckConstraint,
@@ -486,7 +486,7 @@ async def test_sqlalchemy_models_in_sync_with_database_schema(
     hard_clean_db_post,
 ) -> None:
     """
-    Verify that the SQLAlchemy models in inmanta.data.sqlalchemy describe the schema that the database migration
+    Verify that the SQLAlchemy models in inmanta.db.models describe the schema that the database migration
     scripts produce. A migration that changes a table has to be accompanied by a change to the model of that table,
     and this test fails until it is.
 
@@ -504,6 +504,6 @@ async def test_sqlalchemy_models_in_sync_with_database_schema(
     comparison = DatabaseSchemaComparison(Base.metadata.tables, database_schema.tables)
 
     assert not comparison.differences, (
-        "The SQLAlchemy models in inmanta.data.sqlalchemy are out of sync with the schema created by the database "
+        "The SQLAlchemy models in inmanta.db.models are out of sync with the schema created by the database "
         "migration scripts. Update the models to match the database:\n" + comparison.format_report()
     )
