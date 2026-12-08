@@ -66,7 +66,13 @@ def custom_json_encoder(o: object, tz_aware: bool = True) -> object:
     return json.loads(util.to_json(o))
 
 
-json_encode = util.json_encode
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def json_encode(value: object, tz_aware: bool = True) -> str:
+    """
+    Deprecated: use inmanta.util.to_json. Encodes the value like to_json does, tz_aware is ignored.
+    """
+    return util.to_json(value).decode()
+
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
