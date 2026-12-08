@@ -6,8 +6,8 @@ sections:
     Inmanta now encodes JSON the way pydantic does, for the API, handler logs, `inmanta export -j` and the JSON values it stores in the database:
 
     - UTC timestamps are written as `2026-01-01T12:00:00Z` instead of `2026-01-01T12:00:00.000000+00:00`, enums by value instead of by name, and NaN as `null`.
-    - A naive timestamp is no longer taken to be local time. Values stored in the database before the upgrade keep their format.
+    - A timestamp without a timezone is written without an offset, instead of as UTC (API) or local time (database). Use timezone-aware timestamps. Values stored in the database before the upgrade keep their format.
     - The `server.tz_aware_timestamps` option is removed.
     - The deprecated json encoders, see the deprecation notes, write this new format too.
   deprecation-note: |
-    `inmanta.util.json_encode`, `inmanta.protocol.json_encode`, `inmanta.protocol.common.json_encode`, `inmanta.protocol.common.custom_json_encoder`, `inmanta.util.api_boundary_json_encoder`, `inmanta.util.protocol_json_encoder`, `inmanta.util.internal_json_encoder`, `inmanta.data.json_encode` and `inmanta.protocol.openapi.converter.openapi_json_encoder` are deprecated and will be removed in iso11. They now encode like `inmanta.util.to_json`, so their output follows the new format. Use `inmanta.util.to_json`, or `inmanta.util.to_json_default` as `json.dumps` default where the text must stay byte for byte the same, e.g. for a hash.
+    `inmanta.protocol.json_encode`, `inmanta.protocol.common.json_encode`, `inmanta.protocol.common.custom_json_encoder`, `inmanta.util.api_boundary_json_encoder`, `inmanta.util.internal_json_encoder`, `inmanta.data.json_encode` and `inmanta.protocol.openapi.converter.openapi_json_encoder` are deprecated and will be removed in iso11. They now encode like `inmanta.util.to_json`, so their output follows the new format. Use `inmanta.util.to_json`, or `inmanta.util.to_json_default` as `json.dumps` default where the text must stay byte for byte the same, e.g. for a hash.
