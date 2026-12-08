@@ -1239,3 +1239,26 @@ def get_default_event_loop() -> AbstractEventLoop | None:
     If an event loop is returned it will be running.
     """
     return default_event_loop
+
+
+@stable_api
+def to_json(value: object) -> bytes:
+    """
+    Encode a value as UTF-8 json, the way the API does. Use it instead of the other json encoders: those are deprecated in
+    ISO10, this one stays.
+    """
+    # Not at module scope: inmanta.protocol.common imports this module
+    from inmanta.protocol.common import json_encode
+
+    return json_encode(value).encode()
+
+
+@stable_api
+def to_jsonable(o: object) -> object:
+    """
+    Convert o into a value json can encode, like to_json does. Use it as a json.dumps default hook.
+    """
+    # Not at module scope: inmanta.protocol.common imports this module
+    from inmanta.protocol.common import custom_json_encoder
+
+    return custom_json_encoder(o)
