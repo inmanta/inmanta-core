@@ -26,6 +26,7 @@ import pytest
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
 from inmanta import const, data
+from inmanta.dto.log import LogLine
 from inmanta.server import config
 from utils import insert_with_link_to_configuration_model
 
@@ -95,7 +96,7 @@ async def env_with_logs(client, server, environment: str):
         if i % 2:
             resource_action.add_logs(
                 [
-                    data.LogLine.log(
+                    LogLine.log(
                         logging.INFO,
                         "Successfully stored version %(version)d",
                         version=i,
@@ -107,13 +108,13 @@ async def env_with_logs(client, server, environment: str):
         else:
             resource_action.add_logs(
                 [
-                    data.LogLine.log(
+                    LogLine.log(
                         logging.INFO,
                         "Resource version pulled by client for agent %(agent)s",
                         agent="admin",
                         timestamp=msg_timings[msg_timings_idx],
                     ),
-                    data.LogLine.log(
+                    LogLine.log(
                         logging.DEBUG, "Setting deployed due to known good status", timestamp=msg_timings[msg_timings_idx + 1]
                     ),
                 ]
@@ -403,7 +404,7 @@ async def test_log_nested_kwargs(server, client, environment: str):
 
     resource_action.add_logs(
         [
-            data.LogLine.log(
+            LogLine.log(
                 logging.INFO,
                 "Calling update_resource ",
                 timestamp=datetime.datetime.now(),

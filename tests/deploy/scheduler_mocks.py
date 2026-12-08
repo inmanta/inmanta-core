@@ -33,11 +33,11 @@ from inmanta.agent import executor
 from inmanta.agent.agent_new import Agent
 from inmanta.agent.executor import DeployReport, DryrunReport, GetFactReport, InmantaModuleInstallSpec, ResourceDetails
 from inmanta.const import Change
-from inmanta.data.model import AttributeStateChange, ResourceDiffStatus
 from inmanta.deploy import state
 from inmanta.deploy.persistence import StateUpdateManager
 from inmanta.deploy.scheduler import ModelVersion, ResourceScheduler
 from inmanta.deploy.timers import TimerManager
+from inmanta.dto.diff import AttributeStateChange, ResourceDiffStatus
 from inmanta.protocol import Client
 from inmanta.resources import Id
 from inmanta.types import ResourceIdStr
