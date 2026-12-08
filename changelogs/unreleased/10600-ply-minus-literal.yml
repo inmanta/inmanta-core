@@ -2,3 +2,8 @@ description: Fix subtraction without a space after the minus sign, such as `a -1
 issue-nr: 10600
 change-type: patch
 destination-branches: [master, iso9, iso8]
+sections:
+  upgrade-note: >-
+    A minus sign followed directly by a digit is now a subtraction: `x = a -1` and `x = 5-1` assign `a - 1` and `4`.
+    Before, they assigned `a` and `5` and ignored the `-1`. Check models that write a binary minus without a space
+    after it, because they now compile to a different value.
