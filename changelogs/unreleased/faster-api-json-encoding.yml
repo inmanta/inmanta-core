@@ -3,5 +3,3 @@ change-type: major
 destination-branches: [master]
 sections:
   minor-improvement: "{{description}}"
-  upgrade-note: "The API now encodes JSON the way pydantic does: UTC timestamps are written as `2026-01-01T12:00:00Z` instead of `2026-01-01T12:00:00.000000+00:00`, enums by value instead of by name, and NaN as `null`. The `server.tz_aware_timestamps` option is removed."
-  deprecation-note: "`inmanta.util.json_encode`, `inmanta.protocol.json_encode` and `inmanta.protocol.common.custom_json_encoder` are deprecated, use `inmanta.util.to_json` instead."

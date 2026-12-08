@@ -22,7 +22,7 @@ import pytest
 from asyncpg import Connection
 
 from inmanta import data
-from inmanta.data.model import ReportedStatus
+from inmanta.dto.status import ReportedStatus
 from inmanta.server import SLICE_AGENT_MANAGER
 from inmanta.server import config as opt
 from inmanta.server.services import databaseservice

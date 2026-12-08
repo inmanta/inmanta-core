@@ -45,8 +45,8 @@ from forking_agent.ipc_commands import Echo, GetConfig, GetName, ImportModule, I
 from inmanta.agent import executor
 from inmanta.agent.executor import EditableModuleInstall, ExecutorBlueprint, ExecutorVirtualEnvironment
 from inmanta.agent.forking_executor import MPExecutor, MPManager
-from inmanta.data import PipConfig
-from inmanta.data.model import ModuleSource, ModuleSourceMetadata
+from inmanta.dto.code import ModuleSource, ModuleSourceMetadata
+from inmanta.dto.install import PipConfig
 from inmanta.protocol.ipc_light import ConnectionLost
 from packaging.version import Version
 from utils import NOISY_LOGGERS, log_contains, retry_limited
@@ -200,7 +200,7 @@ async def test_executor_server_iso9_compatibility_layer(
     # Simple empty venv
     simplest_blueprint = executor.ExecutorBlueprint(
         environment_id=uuid.UUID(environment),
-        pip_config=inmanta.data.PipConfig(),
+        pip_config=PipConfig(),
         requirements=[],
         python_version=sys.version_info[:2],
         # A model version that was exported by an iso<10 orchestrator loads every module registered for the agent
@@ -247,7 +247,7 @@ def test():
     # when the cap is reached
     dummy = executor.ExecutorBlueprint(
         environment_id=uuid.UUID(environment),
-        pip_config=inmanta.data.PipConfig(use_system_config=True),
+        pip_config=PipConfig(use_system_config=True),
         requirements=["lorem"],
         python_version=sys.version_info[:2],
         inmanta_modules_to_load=["test"],
@@ -256,7 +256,7 @@ def test():
     # Full config: 2 source files, one python dependency
     full = executor.ExecutorBlueprint(
         environment_id=uuid.UUID(environment),
-        pip_config=inmanta.data.PipConfig(use_system_config=True),
+        pip_config=PipConfig(use_system_config=True),
         requirements=["lorem"],
         python_version=sys.version_info[:2],
         inmanta_modules_to_load=["test"],
@@ -285,7 +285,7 @@ def test():
     # The executor cap is reached -> check that the oldest executor got correctly stopped
     dummy = executor.ExecutorBlueprint(
         environment_id=uuid.UUID(environment),
-        pip_config=inmanta.data.PipConfig(use_system_config=True),
+        pip_config=PipConfig(use_system_config=True),
         requirements=["lorem"],
         python_version=sys.version_info[:2],
         inmanta_modules_to_load=["test"],
@@ -497,7 +497,7 @@ async def test_executor_server_dirty_shutdown(mpmanager: MPManager, caplog):
 
     blueprint = executor.ExecutorBlueprint(
         environment_id=uuid.uuid4(),
-        pip_config=inmanta.data.PipConfig(use_system_config=True),
+        pip_config=PipConfig(use_system_config=True),
         requirements=[],
         python_version=sys.version_info[:2],
         legacy_on_disk_module_sources=[module_source],

@@ -24,11 +24,12 @@ import traceback
 import uuid
 from dataclasses import dataclass
 
-from inmanta import data, resources
+from inmanta import resources
 from inmanta.agent import executor, resourcepool
 from inmanta.agent.executor import DeployReport, ModuleLoadingException
 from inmanta.deploy import scheduler, state
 from inmanta.dto.diff import AttributeStateChange
+from inmanta.dto.log import LogLine
 from inmanta.types import ResourceIdStr, ResourceVersionIdStr
 from inmanta.vendor import pyformance
 
@@ -153,7 +154,7 @@ class Deploy(Task):
                         version=version,
                     )
                 except resourcepool.PoolManagerNotRunning as e:
-                    log_line = data.LogLine.log(
+                    log_line = LogLine.log(
                         logging.ERROR,
                         "Trying to create executor while executor manager is not running.\n%(traceback)s",
                         traceback="".join(traceback.format_tb(e.__traceback__)),
@@ -175,7 +176,7 @@ class Deploy(Task):
                     return
 
                 except Exception as e:
-                    log_line = data.LogLine.log(
+                    log_line = LogLine.log(
                         logging.ERROR,
                         "All resources of type `%(res_type)s` failed to install handler code "
                         "dependencies: `%(error)s`\n%(traceback)s",
@@ -204,7 +205,7 @@ class Deploy(Task):
                     # FIXME: can be logging be unified without losing the ability to have this warning prior to writing to DB?
                     # Such that we can have it if the DB is not there
                     LOGGER.error("Failure during executor execution for resource %s", self.resource, exc_info=True)
-                    log_line = data.LogLine.log(
+                    log_line = LogLine.log(
                         logging.ERROR,
                         "Failure during executor execution for resource %(res)s",
                         res=self.resource,
