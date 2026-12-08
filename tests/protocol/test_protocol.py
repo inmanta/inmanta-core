@@ -643,6 +643,10 @@ def test_deprecated_json_encoders() -> None:
         assert json.loads(protocol.json_encode(value)) == expected
     with pytest.deprecated_call():
         assert json.loads(json.dumps(value, default=protocol.common.custom_json_encoder)) == expected
+    with pytest.deprecated_call():
+        assert json.loads(json.dumps(value, default=util.api_boundary_json_encoder)) == expected
+    with pytest.deprecated_call():
+        assert json.loads(json.dumps(value, default=util.protocol_json_encoder)) == expected
 
 
 async def test_api_body_big_int(server_config, async_finalizer):

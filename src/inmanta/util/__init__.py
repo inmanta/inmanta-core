@@ -729,6 +729,24 @@ def json_encode(value: object, tz_aware: bool = True) -> str:
     return to_json(value).decode()
 
 
+@stable_api
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> object:
+    """
+    Deprecated json.dumps default hook: encodes o like to_json does, tz_aware is ignored.
+    """
+    return json.loads(to_json(o))
+
+
+@stable_api
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def protocol_json_encoder(o: object, tz_aware: bool = True) -> object:
+    """
+    Deprecated json.dumps default hook: encodes o like to_json does, tz_aware is ignored.
+    """
+    return json.loads(to_json(o))
+
+
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:
     """
     Add a future to the ioloop to be handled, but do not require the result.
