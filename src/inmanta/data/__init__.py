@@ -5348,8 +5348,10 @@ class ResourceSet(BaseDocument):
         This method assumes that the requires relationships of the base version don't contain a cycle. This holds because a
         full compile is required after an upgrade of the server and the server checks the entire model of a full compile
         for cycles. As such, every cycle in the given version contains a requires relationship u -> v that doesn't exist in
-        the base version, and all resources of that cycle are reachable from v and can reach u. Only the requires
-        relationships between such resources are returned. When the result is empty, the given version doesn't contain a
+        the base version, and all resources of that cycle, including u, are reachable from v. Only the requires
+        relationships of the resources that are reachable from the dependency of a new requires relationship are
+        returned, and only if the dependent of a new requires relationship is reachable from the dependency of a
+        (possibly different) new requires relationship. When the result is empty, the given version doesn't contain a
         cycle. When the result is not empty, it may or may not contain a cycle.
 
         :param environment: The environment of the versions.
@@ -5361,9 +5363,13 @@ class ResourceSet(BaseDocument):
         :param connection: The connection to use.
         :return: Maps the id of a resource to the ids of the resources it requires.
         """
-        # The recursive queries only track resource ids and not transfers.
+        # The recursive query only tracks resource ids and not transfers.
         # This is done to improve the performance of the query, because a resource
         # can have many incoming and outgoing requires relationships.
+        # The query only walks the requires graph forwards, because walking backwards over the resource table requires
+        # a jsonb containment lookup on the resource_attributes_index GIN index for every reached resource, which is
+        # slow on the rows of a version that was just inserted. These rows are still in the pending list of the GIN
+        # index, which is scanned sequentially for every lookup.
         query = """
             WITH RECURSIVE new_requires AS (
                 SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
@@ -5399,31 +5405,14 @@ class ResourceSet(BaseDocument):
                 CROSS JOIN LATERAL jsonb_array_elements_text(
                     COALESCE(r.attributes->'requires', '[]'::jsonb)
                 ) AS req(resource_id_dependency)
-            ), reaching_dependents(resource_id) AS (
-                SELECT n.resource_id_dependent FROM new_requires AS n
-                UNION
-                SELECT r.resource_id
-                FROM reaching_dependents AS reaching
-                -- This containment query is served by the resource_attributes_index GIN index
-                INNER JOIN public.resource AS r
-                    ON r.environment=$1
-                    AND r.attributes @> jsonb_build_object('requires', jsonb_build_array(reaching.resource_id))
-                INNER JOIN public.resource_set_configuration_model AS rscm
-                    ON rscm.environment=r.environment
-                    AND rscm.resource_set=r.resource_set
-                    AND rscm.model=$2
-            ), resources_that_can_be_in_cycle AS (
-                SELECT resource_id FROM reachable_from_dependencies
-                INTERSECT
-                SELECT resource_id FROM reaching_dependents
-            ), reqs_from_resources_that_can_be_in_cycle AS (
+            ), reqs_from_reachable_resources AS (
                 SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
                 FROM public.resource AS r
                 INNER JOIN public.resource_set_configuration_model AS rscm
                     ON rscm.environment=r.environment
                     AND rscm.resource_set=r.resource_set
                     AND rscm.model=$2
-                INNER JOIN resources_that_can_be_in_cycle AS dependent
+                INNER JOIN reachable_from_dependencies AS dependent
                     ON dependent.resource_id=r.resource_id
                 CROSS JOIN LATERAL jsonb_array_elements_text(
                     COALESCE(r.attributes->'requires', '[]'::jsonb)
@@ -5431,9 +5420,15 @@ class ResourceSet(BaseDocument):
                 WHERE r.environment=$1
             )
             SELECT req.resource_id_dependent, req.resource_id_dependency
-            FROM reqs_from_resources_that_can_be_in_cycle AS req
-            INNER JOIN resources_that_can_be_in_cycle AS dependency
-                ON dependency.resource_id=req.resource_id_dependency
+            FROM reqs_from_reachable_resources AS req
+            -- Without a dependent of a new requires relationship that is reachable from a dependency of a new requires
+            -- relationship, the version doesn't contain a cycle.
+            WHERE EXISTS (
+                SELECT 1
+                FROM new_requires AS n
+                INNER JOIN reachable_from_dependencies AS reachable
+                    ON reachable.resource_id=n.resource_id_dependent
+            )
         """
         with pyformance.timer("sql.get_requires_that_can_form_cycle").time():
             records = await cls._fetch_query(
