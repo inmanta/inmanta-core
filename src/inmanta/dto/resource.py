@@ -22,10 +22,8 @@ import uuid
 from collections import defaultdict
 from collections.abc import Sequence
 from enum import StrEnum
-from typing import ClassVar, Optional, cast
+from typing import TYPE_CHECKING, ClassVar, Optional, cast
 
-import asyncpg
-from asyncpg import Record
 from pydantic import ConfigDict, field_validator
 
 from inmanta import const, resources
@@ -35,6 +33,9 @@ from inmanta.types import JsonType
 from inmanta.types import ResourceIdStr as ResourceIdStr
 from inmanta.types import ResourceType as ResourceType
 from inmanta.types import ResourceVersionIdStr as ResourceVersionIdStr
+
+if TYPE_CHECKING:
+    import asyncpg
 
 
 class ResourceMinimal(BaseModel):
@@ -65,7 +66,7 @@ class Resource(BaseModel):
     resource_set: str | None = None
 
     @classmethod
-    def from_postgres_record(cls, record: asyncpg.Record) -> "Resource":
+    def from_postgres_record(cls, record: "asyncpg.Record") -> "Resource":
         """
         Create a Resource from a Postgres record.
         Requires the record to have a resource_set_name.
@@ -117,7 +118,7 @@ class ComposedResourceSummary(BaseModel):
     is_deploying: dict[bool, int]
 
     @classmethod
-    def create_from_db_result(cls, summary_by_db_result: Sequence[Record]) -> "ComposedResourceSummary":
+    def create_from_db_result(cls, summary_by_db_result: Sequence["asyncpg.Record"]) -> "ComposedResourceSummary":
         parsed_results: typing.DefaultDict[str, dict[str, int]] = defaultdict(dict)
         for result in summary_by_db_result:
             parsed_results[str(result["metric"])][str(result["value"]).lower()] = cast(int, result["count"])

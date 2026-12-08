@@ -32,9 +32,8 @@ import pytest
 
 from inmanta import config, const
 from inmanta.agent.handler import DiscoveryHandler, HandlerContext, provider
-from inmanta.data.model import BaseModel
 from inmanta.resources import DiscoveryResource, Id, resource
-from inmanta.types import ResourceIdStr
+from inmanta.types import BaseModel, ResourceIdStr
 from utils import wait_until_deployment_finishes
 
 MAX_REQUEST_BODY_SIZE = 1024 * 1024

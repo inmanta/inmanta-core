@@ -34,8 +34,8 @@ import util.performance
 import utils
 from inmanta import data, util
 from inmanta.const import ResourceState
-from inmanta.data.model import LatestReleasedResource
 from inmanta.deploy.state import Blocked, Compliance, HandlerResult
+from inmanta.dto.resource import LatestReleasedResource
 from inmanta.server import config
 from inmanta.types import ResourceIdStr, ResourceVersionIdStr
 
