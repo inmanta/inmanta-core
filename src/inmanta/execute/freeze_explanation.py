@@ -174,10 +174,11 @@ def describe_statement(node: WaiterStatement) -> str:
 
 def describe_variable(variable: Union[VariableABC[object], VariableReferenceHook]) -> Optional[str]:
     """
-    Render what a statement was waiting for, or None for an anonymous intermediate result.
+    Render what a statement was waiting for, or None for an anonymous intermediate result. A relation is rendered without
+    its instance: wait chains are shared by all instances of a relation, see explain_speculative_freeze.
     """
     if isinstance(variable, RelationAttributeVariable):
-        return f"relation {variable.attribute} of {variable.myself}"
+        return f"relation {variable.attribute}"
     if isinstance(variable, VariableReferenceHook):
         reference: str = (
             f"{variable.instance.pretty_print()}.{variable.name}" if variable.instance is not None else variable.name
@@ -391,8 +392,8 @@ def explain_speculative_freeze(
     frozen, while its promises and waiters are still known.
 
     Finding the wait chain requires a pass over all pending waiters, so it is done once per combination of frozen relation
-    and candidate relations: the chain consists of statements and relations, which the other instances of the same
-    relation share, only the instances mentioned in it differ.
+    and candidate relations and reused for the other instances of the frozen relation. The chain is only meaningful at the
+    level of statements and relation attributes: the instances in it are those of the first instance that was frozen.
 
     :param candidates: All variables that were candidates to be frozen, possibly with duplicates.
     :param allwaiters: All pending waiters of the scheduler.
@@ -508,9 +509,7 @@ def enclosing_instance(resolver: Optional[Resolver]) -> Optional[Instance]:
     Return the instance whose implementation a resolver belongs to, or None for a top level resolver.
     """
     current: Optional[Resolver] = resolver
-    for _ in range(100):
-        if current is None:
-            return None
+    while current is not None:
         if isinstance(current, Instance):
             return current
         if isinstance(current, (NamespaceResolver, VariableResolver)):
@@ -572,9 +571,7 @@ class ModelIndex:
         of the top level blocks are visible everywhere, so those are yielded last.
         """
         current: Optional[BasicBlock] = block
-        for _ in range(100):
-            if current is None:
-                break
+        while current is not None:
             yield current
             owner = self.owner_of.get(id(current))
             current = self.block_of.get(id(owner)) if isinstance(owner, DynamicStatement) else None
@@ -689,9 +686,7 @@ def explain_late_contribution(
         enclosing: Optional[DynamicStatement] = index.statement_at([location]) if location is not None else None
         block = index.block_of.get(id(enclosing)) if enclosing is not None else None
     self_entity: Optional[Entity] = instance.type if instance is not None else None
-    for _ in range(50):
-        if block is None:
-            break
+    while block is not None:
         owner = index.owner_of.get(id(block))
         if owner is None:
             break

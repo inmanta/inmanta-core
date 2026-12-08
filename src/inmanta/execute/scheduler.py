@@ -79,6 +79,12 @@ LOGGER = logging.getLogger(__name__)
 MAX_ITERATIONS = 100_000
 
 
+# To explain a regular freeze, the statements that need a relation complete are sampled on the first instances of each
+# relation attribute only, so that freezing stays cheap. They are model statements, shared by the other instances.
+FREEZE_CONSUMER_SAMPLED_INSTANCES = 3
+FREEZE_CONSUMER_MAX_STATEMENTS = 5
+
+
 class Scheduler:
     """
     This class schedules statements for execution
@@ -399,11 +405,11 @@ class Scheduler:
         """
         if isinstance(variable, RelationAttributeVariable):
             samples: int = self._freeze_consumer_samples.get(variable.attribute, 0)
-            if samples < 3:
+            if samples < FREEZE_CONSUMER_SAMPLED_INSTANCES:
                 self._freeze_consumer_samples[variable.attribute] = samples + 1
                 known: list[WaiterStatement] = self._freeze_consumers.setdefault(variable.attribute, [])
                 for statement in consumers_of(variable):
-                    if len(known) < 5 and all(statement is not other for other in known):
+                    if len(known) < FREEZE_CONSUMER_MAX_STATEMENTS and all(statement is not other for other in known):
                         known.append(statement)
         variable.freeze()
 

@@ -23,6 +23,7 @@ import pytest
 from inmanta import compiler
 from inmanta.ast import AttributeException
 from inmanta.compiler.help.explainer import ExplainerFactory
+from inmanta.execute import scheduler
 from inmanta.module import RelationPrecedenceRule
 
 
@@ -339,17 +340,14 @@ def test_modified_after_freeze_explains_wait_cycle(snippetcompiler):
         "These statements could not run yet because of this chain of dependencies:\n"
         f"  self.resources += [alloc.resources,peering.resources]"
         f" ({location('    self.resources += [alloc.resources, peering.resources]')})\n"
-        f"      waiting for relation __config__::Alloc.resources of __config__::Alloc (instantiated at"
-        f" {location('    alloc = Alloc(spec=spec)')}), which still had to be completed by\n"
+        "      waiting for relation __config__::Alloc.resources, which still had to be completed by\n"
         f"  for item in self.spec.items ({location('    for item in self.spec.items:')})\n"
-        f"      waiting for relation __config__::Spec.items of __config__::Spec (instantiated at"
-        f" {location('    spec = Spec(items=[vm for vm in cluster.vms])')}) to be complete\n"
+        "      waiting for relation __config__::Spec.items to be complete\n"
     ) in explanation
     assert (
         "__config__::Spec.items could not simply be considered complete first either, because it was still waiting for:\n"
         f"  Spec(items=[vm for vm in cluster.vms]) ({location('    spec = Spec(items=[vm for vm in cluster.vms])')})\n"
-        f"      waiting for relation __config__::Cluster.vms of __config__::Cluster (instantiated at"
-        f" {location('    cluster = Cluster(count=2)')}) to be complete\n"
+        "      waiting for relation __config__::Cluster.vms to be complete\n"
         "  That relation had all its values, but nothing needed it complete, so the compiler had not concluded that yet.\n"
     ) in explanation
     assert (
@@ -421,7 +419,6 @@ def test_modified_after_freeze_suggested_rule_compiles(snippetcompiler):
 # The relation Host.rules is frozen through the scheduler's regular path: nothing is known to still add values to it,
 # while plugin calls need it complete. The App instances that add rules are only constructed once the if statement can
 # be evaluated, which needs Registry.sources complete, and the scheduler freezes Host.rules before Registry.sources.
-# Taken from the test of PR #10548, which recovers from this by retrying with a learned freeze order.
 MODEL_GATED_CONTRIBUTION: str = """
 entity Host: end
 entity Rule:
@@ -558,3 +555,23 @@ def test_modified_after_freeze_gated_contribution_rule_compiles(snippetcompiler)
         ],
     )
     compiler.do_compile()
+
+
+@pytest.mark.parametrize("model", [MODEL_WAIT_CYCLE, MODEL_GATED_CONTRIBUTION])
+def test_modified_after_freeze_explanation_failure(snippetcompiler, monkeypatch, model):
+    """
+    Verify that a failure while explaining a freeze does not change the compile error: the generic explanation is shown.
+    """
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise Exception("explanation failed")
+
+    monkeypatch.setattr(scheduler, "explain_speculative_freeze", fail)
+    monkeypatch.setattr(scheduler, "explain_late_contribution", fail)
+    snippetcompiler.setup_for_snippet(model, autostd=True)
+    with pytest.raises(AttributeException) as e:
+        compiler.do_compile()
+    explanation = ExplainerFactory().explain_and_format(e.value)
+    assert explanation is not None
+    assert "This can mean one of two things" in explanation
+    assert "Why the compiler made this guess" not in explanation

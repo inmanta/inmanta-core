@@ -30,9 +30,9 @@ import inmanta
 from inmanta.ast import CompilerException, DataClassMismatchException, ModifiedAfterFreezeException
 from inmanta.ast.constraint.expression import IsDefined
 from inmanta.ast.statements import AssignStatement, Statement, VariableReferenceHook
-from inmanta.ast.statements.call import FunctionCall
+from inmanta.ast.statements.call import FunctionCall, PluginFunction
 from inmanta.ast.statements.generator import Constructor, IndexCollisionException, ListComprehension
-from inmanta.ast.variables import AttributeReference
+from inmanta.ast.variables import Reference
 from inmanta.execute.freeze_explanation import (
     LateContribution,
     RelationRead,
@@ -180,6 +180,7 @@ class ModifiedAfterFreezeExplainer(JinjaExplainer[ModifiedAfterFreezeException])
             "reverse_example": "" if not problem.reverse else self.build_reverse_hint(problem),
             "optional": isinstance(problem.resultvariable, OptionVariable),
             "speculative": problem.speculative_freeze is not None,
+            "explained": problem.speculative_freeze is not None or problem.late_contribution is not None,
         }
         if problem.speculative_freeze is not None:
             arguments.update(self.speculation_arguments(problem, problem.speculative_freeze))
@@ -251,7 +252,7 @@ class ModifiedAfterFreezeExplainer(JinjaExplainer[ModifiedAfterFreezeException])
                 continue
             seen.add(id(statement))
             lines.append(f"- {describe_statement(statement)} needs relation {relation} to be complete.")
-            lines.extend(f"  {advice}" for advice in self.fix_advice(statement, relation))
+            lines.extend(f"  {advice}" for advice in self.fix_advice(statement))
         return lines
 
     def speculation_arguments(
@@ -291,15 +292,19 @@ class ModifiedAfterFreezeExplainer(JinjaExplainer[ModifiedAfterFreezeException])
         }
 
     @staticmethod
-    def fix_advice(consumer: WaiterStatement, relation: str) -> list[str]:
+    def fix_advice(consumer: WaiterStatement) -> list[str]:
         """
-        Advice on how to rewrite a statement so that it no longer needs the given relation to be complete.
+        Advice on how to rewrite a statement so that it no longer needs a complete relation.
         """
         if isinstance(consumer, FunctionCall):
-            argument: str = next(
-                (arg.pretty_print() for arg in consumer.arguments if isinstance(arg, AttributeReference)), relation
+            argument: Optional[str] = next(
+                (arg.pretty_print() for arg in consumer.arguments if isinstance(arg, Reference)), None
             )
-            if str(consumer.name).split("::")[-1] == "count":
+            if (
+                argument is not None
+                and isinstance(consumer.function, PluginFunction)
+                and consumer.function.plugin.get_full_name() == "std::count"
+            ):
                 return [
                     f"If it only checks whether the relation is empty, use `{argument} is defined` instead, which the"
                     " compiler evaluates as soon as a value arrives.",

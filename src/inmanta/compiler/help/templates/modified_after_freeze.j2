@@ -6,8 +6,10 @@ During compilation, the compiler has to decide when it expects an optional relat
 During compilation, the compiler has to decide when it expects a relation to have all its elements.
 In this compiler run, it guessed that the relation '{{relation | underline}}' on the instance {{instance | underline}} would be complete with the values [{{values |join(',') | underline }}], but the value {{value | underline}} was added at {{location | underline}}
 {% endif %}
+{% if explained -%}
 {{ None | bold }}Why the compiler made this guess{{ None | noformat }}
 
+{% endif -%}
 {% if speculative -%}
 The compiler could not execute any statement until it considered one of the following relations complete:
 {%- for line in candidate_lines %}
@@ -50,12 +52,14 @@ The model itself is most likely correct: the compiler had to guess in which orde
 2. If that is not possible, set a relation precedence policy on the Inmanta project (See: https://docs.inmanta.com/community/latest/troubleshooting.html#compilation-fails){{ ', for example the rule suggested above' if precedence_rule }}.
 3. Report a bug to the inmanta issue tracker at https://github.com/inmanta/inmanta/issues or directly contact inmanta. This is a priority issue to us, so you will be helped rapidly and by reporting the problem, we can fix it properly.
 {% else -%}
+{% if explained -%}
 The compiler considered {{ frozen_relation | underline }} complete because no statement was known yet that would still {{ 'assign it' if optional else 'add values to it' }}{% if consumer_lines %}, while the following statement{{ 's' if consumer_lines | length > 1 else '' }} needed it complete:
 {%- for line in consumer_lines %}
   - {{ line }}
 {%- endfor %}
 {%- else %}.
 {%- endif %}
+{% endif -%}
 {% if late_statement %}
 The value was {{ 'assigned' if optional else 'added' }} by {{ late_statement }}{{ late_context }}.
 {%- if gate_lines %} That statement was only scheduled afterwards, because it depends on:
