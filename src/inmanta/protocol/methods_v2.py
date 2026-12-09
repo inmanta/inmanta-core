@@ -1956,6 +1956,8 @@ def discovered_resources_get_batch(
     end: Optional[str] = None,
     sort: str = "discovered_resource_id.asc",
     filter: Optional[Mapping[str, Sequence[str]]] = None,
+    first_id: Optional[ResourceIdStr] = None,
+    last_id: Optional[ResourceIdStr] = None,
 ) -> list[DiscoveredResourceOutput]:
     """
     Get a list of discovered resources.
@@ -1986,6 +1988,10 @@ def discovered_resources_get_batch(
             - filter.resource_type: filter by resource type.
             - filter.agent: filter by agent.
             - filter.resource_id_value: filter by resource id value.
+    :param first_id: The discovered resource id to use as a continuation token for paging, in combination with the 'start'
+            value, because the order by column might contain non-unique values
+    :param last_id: The discovered resource id to use as a continuation token for paging, in combination with the 'end'
+            value, because the order by column might contain non-unique values
 
     :return: A list of all matching released resources
     :raise NotFound: This exception is raised when the referenced environment is not found

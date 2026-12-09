@@ -882,7 +882,7 @@ class NotificationOrder(AbstractDatabaseOrderV2):
         return (ColumnNameStr("id"), UUIDColumn)
 
 
-class DiscoveredResourceOrder(SingleDatabaseOrder):
+class DiscoveredResourceOrder(AbstractDatabaseOrderV2):
     """Represents the ordering by which discovered resources should be sorted"""
 
     @classmethod
@@ -894,6 +894,11 @@ class DiscoveredResourceOrder(SingleDatabaseOrder):
             ColumnNameStr("resource_type"): StringColumn,
             ColumnNameStr("resource_id_value"): StringColumn,
         }
+
+    @property
+    def id_column(self) -> tuple[ColumnNameStr, ColumnType]:
+        """Name and type of the id column of this database order"""
+        return ColumnNameStr("discovered_resource_id"), StringColumn
 
 
 class BaseQueryBuilder(ABC):
