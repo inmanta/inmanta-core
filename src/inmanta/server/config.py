@@ -87,6 +87,29 @@ db_singleton_lock_wait_time = Option(
     is_time,
 )
 
+db_singleton_lock_check_interval = Option(
+    "database",
+    "singleton_lock_check_interval",
+    5,
+    "How often, in seconds, the server checks that it still holds the singleton lock (see "
+    ":inmanta.config:option:`database.singleton-lock`). This is also how long each check may take before it "
+    "counts as unanswered.",
+    is_time,
+)
+
+db_singleton_lock_grace_period = Option(
+    "database",
+    "singleton_lock_grace_period",
+    60,
+    "How long, in seconds, the checks of the singleton lock (see :inmanta.config:option:`database.singleton-lock`) "
+    "may stay unanswered, e.g. because the server or the database is stalled, before the server shuts down. A "
+    "closed connection or a read-only database shuts the server down right away. Must not be shorter than "
+    ":inmanta.config:option:`database.singleton-lock-check-interval`. In an active/standby setup with automated "
+    "database failover, the grace period, the check interval and the shutdown time (up to 15 seconds) together must "
+    "be shorter than the time the standby server needs to acquire the lock after a failover.",
+    is_time,
+)
+
 db_connection_pool_min_size = Option(
     "database",
     "connection_pool_min_size",

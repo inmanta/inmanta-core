@@ -305,3 +305,23 @@ procedure mention in the :ref:`install-server` section. Set the ``INMANTA_DATABA
 ``inmanta-server.container`` file to the IP address of the new PostgreSQL master node.
 
 When the Inmanta server is up and running, a recompile should be done for each existing configuration model.
+
+
+Active and standby orchestrator with automated database failover
+-----------------------------------------------------------------
+
+The active orchestrator holds a lock on the database (see :inmanta.config:option:`database.singleton-lock`). A standby
+orchestrator only becomes active when it acquires that lock. The active orchestrator checks every
+:inmanta.config:option:`database.singleton-lock-check-interval` seconds that it still holds the lock, and shuts down
+when the checks stay unanswered for :inmanta.config:option:`database.singleton-lock-grace-period` seconds.
+
+After an automated database failover, the lock on the old master node has no effect on the new master node: the
+standby orchestrator can acquire the lock there as soon as the new master node is up. To make sure the old orchestrator
+has stopped by then, keep the sum of the grace period, the check interval and the shutdown time (up to 15 seconds)
+below the time the failover takes. For example, when the failover takes 30 seconds:
+
+.. code-block:: ini
+
+  [database]
+  singleton_lock_check_interval = 2
+  singleton_lock_grace_period = 10

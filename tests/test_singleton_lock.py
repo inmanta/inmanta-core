@@ -29,13 +29,15 @@ from inmanta.server.services.databaseservice import DatabaseService, SingletonLo
 from inmanta.signals import ProcessShutdown
 
 
-def make_lock(postgres_db, database_name: str) -> SingletonLock:
+def make_lock(postgres_db, database_name: str, *, check_interval: float = 5, grace_period: float = 60) -> SingletonLock:
     return SingletonLock(
         host=postgres_db.host,
         port=postgres_db.port,
         username=postgres_db.user,
         password=postgres_db.password,
         database=database_name,
+        check_interval=check_interval,
+        grace_period=grace_period,
     )
 
 
@@ -92,11 +94,10 @@ async def test_singleton_lock_monitor_detects_loss(postgres_db, database_name):
     When the lock connection drops while the server runs, the monitor invokes the lock-lost callback so the
     server can fail fast.
     """
-    lock = make_lock(postgres_db, database_name)
+    lock = make_lock(postgres_db, database_name, check_interval=0.1, grace_period=0.1)
     lock_lost = asyncio.Event()
     try:
         await lock.acquire(wait_time=0)
-        lock.MONITOR_INTERVAL = 0.1  # speed up the test
         lock.start_monitor(on_lock_lost=lock_lost.set)
 
         # Simulate the dedicated connection dropping (e.g. a database failover).
@@ -113,13 +114,11 @@ async def test_singleton_lock_monitor_tolerates_slow_check(postgres_db, database
     A lock check that gets no answer in time, e.g. because the event loop or the database is stalled, does not mean
     the lock is lost. The monitor only gives up after the grace period.
     """
-    lock = make_lock(postgres_db, database_name)
+    lock = make_lock(postgres_db, database_name, check_interval=0.1, grace_period=1.0)
     lock_lost = asyncio.Event()
     try:
         await lock.acquire(wait_time=0)
         assert lock._connection is not None
-        monkeypatch.setattr(lock, "MONITOR_INTERVAL", 0.1)
-        monkeypatch.setattr(lock, "UNANSWERED_GRACE_PERIOD", 1.0)
         stalled = True
         connection_class = type(lock._connection)
         fetchval = connection_class.fetchval
@@ -144,6 +143,18 @@ async def test_singleton_lock_monitor_tolerates_slow_check(postgres_db, database
         await asyncio.wait_for(lock_lost.wait(), timeout=5)
     finally:
         await lock.stop()
+
+
+async def test_server_refuses_grace_period_shorter_than_check_interval(server_config) -> None:
+    """
+    The server refuses to start when the singleton lock grace period is shorter than its check interval.
+    """
+    config.Config.set("database", "singleton_lock_check_interval", "10")
+    config.Config.set("database", "singleton_lock_grace_period", "5")
+
+    with pytest.raises(ServerStartFailure) as exc_info:
+        await DatabaseService()._acquire_singleton_lock()
+    assert "database.singleton_lock_grace_period" in str(exc_info.value)
 
 
 async def test_server_refuses_to_start_when_lock_is_held(server_config, postgres_db, database_name, hard_clean_db):

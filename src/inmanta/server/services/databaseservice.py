@@ -270,13 +270,31 @@ class SingletonLock:
     # separate from the two-int keyspace used elsewhere in inmanta.data, so this cannot collide with those.
     LOCK_KEY: int = 20633767014978625
 
-    # How often (in seconds) to verify the lock is still held while the server is running.
-    MONITOR_INTERVAL: float = 5.0
-    # How long (in seconds) the lock check may go unanswered before the server gives up on the lock. A slow answer
-    # (a stalled event loop or database) does not mean the lock is lost: it is held as long as the connection is open.
-    UNANSWERED_GRACE_PERIOD: float = 60.0
-
-    def __init__(self, *, host: str, port: int, username: str, password: Optional[str], database: str) -> None:
+    def __init__(
+        self,
+        *,
+        host: str,
+        port: int,
+        username: str,
+        password: Optional[str],
+        database: str,
+        check_interval: float,
+        grace_period: float,
+    ) -> None:
+        """
+        :param check_interval: How often (in seconds) to verify the lock is still held, also the timeout of each check.
+        :param grace_period: How long (in seconds) the checks may stay unanswered before the lock counts as lost. A
+            slow answer (a stalled event loop or database) does not mean the lock is lost: it is held as long as the
+            connection is open.
+        :raises ValueError: The grace period is shorter than the check interval.
+        """
+        if grace_period < check_interval:
+            raise ValueError(
+                f"The singleton lock grace period ({grace_period}s) must not be shorter than its check interval "
+                f"({check_interval}s)."
+            )
+        self._check_interval = check_interval
+        self._grace_period = grace_period
         self._host = host
         self._port = port
         self._username = username
@@ -356,18 +374,18 @@ class SingletonLock:
         last_answer = loop.time()
         try:
             while True:
-                await asyncio.sleep(self.MONITOR_INTERVAL)
+                await asyncio.sleep(self._check_interval)
                 try:
                     holding = await self._still_holding_lock()
                     last_answer = loop.time()
                 except TimeoutError:
                     unanswered = loop.time() - last_answer
-                    if unanswered < self.UNANSWERED_GRACE_PERIOD:
+                    if unanswered < self._grace_period:
                         LOGGER.warning(
                             "The database singleton lock check got no answer for %.0f seconds. The server shuts down "
                             "if it gets no answer for %.0f seconds.",
                             unanswered,
-                            self.UNANSWERED_GRACE_PERIOD,
+                            self._grace_period,
                         )
                         continue
                     LOGGER.warning("Database singleton lock health check failed.", exc_info=True)
@@ -377,7 +395,7 @@ class SingletonLock:
                         "Lost the database singleton lock: the connection to the database dropped, the database "
                         "became read-only or it did not answer for %.0f seconds. Another server may become active, "
                         "so this server must shut down to avoid corrupting the database.",
-                        self.UNANSWERED_GRACE_PERIOD,
+                        self._grace_period,
                     )
                     self._signal_lock_lost()
                     return
@@ -400,7 +418,7 @@ class SingletonLock:
             return False
         try:
             in_recovery = await asyncio.wait_for(
-                connection.fetchval("SELECT pg_is_in_recovery()"), timeout=self.MONITOR_INTERVAL
+                connection.fetchval("SELECT pg_is_in_recovery()"), timeout=self._check_interval
             )
             return not in_recovery
         except TimeoutError:
@@ -481,12 +499,27 @@ class DatabaseService(protocol.ServerSlice):
                 "Inmanta server against the same database will corrupt it."
             )
             return
-        self._singleton_lock = SingletonLock(
-            host=opt.db_host.get(),
-            port=opt.db_port.get(),
-            username=opt.db_username.get(),
-            password=opt.db_password.get(),
-            database=opt.db_name.get(),
+        check_interval = opt.db_singleton_lock_check_interval.get()
+        grace_period = opt.db_singleton_lock_grace_period.get()
+        try:
+            self._singleton_lock = SingletonLock(
+                host=opt.db_host.get(),
+                port=opt.db_port.get(),
+                username=opt.db_username.get(),
+                password=opt.db_password.get(),
+                database=opt.db_name.get(),
+                check_interval=check_interval,
+                grace_period=grace_period,
+            )
+        except ValueError as e:
+            raise ServerStartFailure(
+                f"{e} Check the database.singleton_lock_grace_period and database.singleton_lock_check_interval options."
+            ) from e
+        LOGGER.info(
+            "The database singleton lock is checked every %d seconds; the server shuts down when the checks stay "
+            "unanswered for %d seconds.",
+            check_interval,
+            grace_period,
         )
         await self._singleton_lock.acquire(wait_time=opt.db_singleton_lock_wait_time.get())
         self._singleton_lock.start_monitor(on_lock_lost=self._on_singleton_lock_lost)

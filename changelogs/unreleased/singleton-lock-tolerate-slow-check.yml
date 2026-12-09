@@ -1,5 +1,5 @@
 ---
-description: The server no longer shuts down when a single database singleton lock check is slow.
+description: The server no longer shuts down when a single database singleton lock check is slow, and the check interval and grace period are configurable.
 change-type: patch
 destination-branches: [master, iso9]
 sections:
