@@ -20,11 +20,13 @@ import json
 import uuid
 from operator import itemgetter
 from typing import Optional
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
 from inmanta import data
+from inmanta.data.dataview import AgentView
 from inmanta.server import SLICE_AGENT_MANAGER, config
 
 
@@ -269,6 +271,56 @@ async def test_agents_paging_case_insensitive(server, client, environment: str, 
         page = await follow(links["prev"])
         previous_pages.insert(0, agent_names(page["data"]))
         links = page["links"]
+    assert previous_pages == pages
+
+
+@pytest.mark.parametrize("no_agent", [True])
+@pytest.mark.parametrize("order", ["ASC", "DESC"])
+async def test_agents_paging_non_ascii(server, environment: str, order: str) -> None:
+    """
+    Verify that paging one agent at a time through names with non-ASCII capitals returns every agent once. The C
+    collation only lowercases ASCII letters, so the paging boundary must be lowercased with that collation as well.
+
+    The pages are requested from the agent view directly, with the paging parameters of each link, because the REST
+    server decodes non-ASCII query parameters as Latin-1.
+    """
+    env = await data.Environment.get_by_id(uuid.UUID(environment))
+    assert env is not None
+    names = ["Emile", "Zeta", "École", "Ézra", "émile"]
+    for name in names:
+        await data.Agent(environment=env.id, name=name).insert()
+    # Non-ASCII letters sort after "z", by character code, and keep their case
+    expected = ["Emile", "Zeta", "École", "Ézra", "émile"]
+    if order == "DESC":
+        expected.reverse()
+
+    async def get_page(link: str | None) -> tuple[list[str], dict[str, str]]:
+        """
+        Return the agent names of the page the given link points to, the first page if None, and the links of that page.
+        """
+        parameters = {key: values[0] for key, values in parse_qs(urlsplit(link).query).items()} if link else {}
+        parameters.pop("limit", None)
+        parameters.pop("sort", None)
+        page = await AgentView(env, limit=1, sort=f"name.{order}", **parameters).execute()
+        result = page.get_body(envelope=True, envelope_key="data")
+        assert isinstance(result, dict)
+        return [agent.name for agent in result["data"]], result.get("links", {})
+
+    page_names, links = await get_page(None)
+    pages = [page_names]
+    # A wrong paging boundary can return the same page again, so the number of pages is bounded
+    while "next" in links:
+        assert len(pages) < len(names), f"More pages than agents: {pages}"
+        page_names, links = await get_page(links["next"])
+        pages.append(page_names)
+    assert [name for page_names in pages for name in page_names] == expected
+
+    # Page back from the last page
+    previous_pages = [pages[-1]]
+    while "prev" in links:
+        assert len(previous_pages) < len(names), f"More pages than agents: {previous_pages}"
+        page_names, links = await get_page(links["prev"])
+        previous_pages.insert(0, page_names)
     assert previous_pages == pages
 
 

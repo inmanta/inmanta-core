@@ -432,7 +432,9 @@ class LowercaseStringColumn(ColumnType):
         return f"lower({super().get_accessor(column_name, table_prefix)})"
 
     def get_value_reference(self, reference: str) -> str:
-        return f"lower({reference})"
+        # lower() follows the collation of its argument. A query parameter has the database's default collation, which
+        # can lowercase more letters than C, the collation of every text column. Both sides must lowercase the same way.
+        return f'lower({reference} COLLATE "C")'
 
     def with_prefix(self, table_prefix: Optional[str]) -> "ColumnType":
         return LowercaseStringColumn(self.nullable, table_prefix)
@@ -441,7 +443,8 @@ class LowercaseStringColumn(ColumnType):
 class NaturalStringColumn(ColumnType):
     """
     A string column that sorts case-insensitively: it orders on the lowercase form of the value first and on the value
-    itself second. Values that differ only in case get a fixed order.
+    itself second. Values that differ only in case get a fixed order. Every text column uses the C collation, so this
+    order is the same on every database.
     """
 
     def __init__(self, nullable: bool, table_prefix: Optional[str] = None) -> None:
