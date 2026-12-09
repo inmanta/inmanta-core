@@ -199,37 +199,21 @@ class ModifiedAfterFreezeExplainer(JinjaExplainer[ModifiedAfterFreezeException])
             context = f" in implementation {late.implementation.name} of {late.implementation.entity.get_full_name()}"
         if late.instance is not None:
             context += f"{',' if context else ''} for {late.instance}"
-        gate_lines: list[str] = []
-        model_error: bool = False
-        other_reads: list[RelationRead] = []
-        for gate in late.gates:
-            location = gate.statement.get_location()
-            gate_lines.append(
-                f"{gate.description} ({location.file}:{location.lnr})" if location is not None else gate.description
-            )
-            for read in gate.reads:
-                if read.attribute is problem.attribute and read.on_self and gate.self_instance is problem.instance:
-                    model_error = True
-                    gate_lines.append(f"    which needs relation {read.reference} of the same instance to be complete")
-                    continue
-                detail: str = (
-                    f" ({read.attribute})" if read.attribute is not None and str(read.attribute) != read.reference else ""
-                )
-                gate_lines.append(f"    which needs relation {read.reference}{detail} to be complete")
-                if read.attribute is not None and read.attribute is not problem.attribute:
-                    other_reads.append(read)
+        gate_lines, model_error = self.gate_lines(problem, late)
+        other_reads: list[RelationRead] = [
+            read for gate in late.gates for read in gate.reads if read.attribute is not problem.attribute
+        ]
         # the statements to change: the relation reads that delayed the statement, then those that needed the frozen
         # relation complete
         blocking: list[tuple[WaiterStatement, str]] = [
-            (read.node, str(read.attribute) if read.attribute is not None else read.reference)
-            for gate in late.gates
-            for read in gate.reads
+            (read.node, str(read.attribute)) for gate in late.gates for read in gate.reads if read.needs_complete
         ]
         blocking.extend((consumer, frozen_relation) for consumer in late.consumers)
         unblocked_relation: Optional[str] = str(other_reads[0].attribute) if other_reads else None
         return {
             "frozen_relation": frozen_relation,
             "consumer_lines": [describe_statement(consumer) for consumer in late.consumers],
+            "consumers_of_instance": late.consumers_of_instance,
             "late_statement": (
                 describe_statement(late.statement) if isinstance(late.statement, (Statement, VariableReferenceHook)) else None
             ),
@@ -240,6 +224,31 @@ class ModifiedAfterFreezeExplainer(JinjaExplainer[ModifiedAfterFreezeException])
             "unblocked_relation": unblocked_relation,
             "precedence_rule": (f'"{unblocked_relation} before {frozen_relation}"' if unblocked_relation is not None else None),
         }
+
+    @staticmethod
+    def gate_lines(problem: ModifiedAfterFreezeException, late: LateContribution) -> tuple[list[str], bool]:
+        """
+        Render the conditions the late statement depended on, with the relations they read. Also returns whether one of them
+        can only pass once the relation the statement adds to is complete, which makes the model incorrect.
+        """
+        lines: list[str] = []
+        model_error: bool = False
+        for gate in late.gates:
+            location = gate.statement.get_location()
+            lines.append(f"{gate.description} ({location.file}:{location.lnr})" if location is not None else gate.description)
+            for read in gate.reads:
+                same: bool = read.attribute is problem.attribute and read.on_self and gate.self_instance is problem.instance
+                relation: str = (
+                    f"{read.reference} of the same instance"
+                    if same
+                    else read.reference + (f" ({read.attribute})" if str(read.attribute) != read.reference else "")
+                )
+                if read.needs_complete:
+                    model_error = model_error or same
+                    lines.append(f"    which needs relation {relation} to be complete")
+                else:
+                    lines.append(f"    which needs relation {relation} to have a value, or to be complete while it is empty")
+        return lines, model_error
 
     def fix_lines(self, blocking: Sequence[tuple[WaiterStatement, str]]) -> list[str]:
         """
@@ -274,8 +283,12 @@ class ModifiedAfterFreezeExplainer(JinjaExplainer[ModifiedAfterFreezeException])
                 if str(candidate.attribute) == unblocked_relation
                 for consumer in candidate.consumers
             )
+        model_error: bool = False
+        if problem.late_contribution is not None:
+            _, model_error = self.gate_lines(problem, problem.late_contribution)
         return {
             "frozen_relation": str(problem.attribute),
+            "model_error": model_error,
             "candidate_lines": [
                 f"{candidate.attribute} ({candidate.instances} instance{'s' if candidate.instances != 1 else ''})"
                 + (f", needed by {describe_statement(candidate.consumers[0])}" if candidate.consumers else "")

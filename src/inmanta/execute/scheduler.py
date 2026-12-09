@@ -44,11 +44,10 @@ from inmanta.ast.statements.define import DefineEntity, DefineImplement, DefineI
 from inmanta.ast.type import TYPES, Type
 from inmanta.const import LOG_LEVEL_TRACE
 from inmanta.execute.freeze_explanation import (
+    FreezeConsumers,
     ModelIndex,
+    SpeculationCache,
     SpeculativeFreeze,
-    WaitChainCache,
-    WaiterStatement,
-    consumers_of,
     explain_late_contribution,
     explain_speculative_freeze,
 )
@@ -79,12 +78,6 @@ LOGGER = logging.getLogger(__name__)
 MAX_ITERATIONS = 100_000
 
 
-# To explain a regular freeze, the statements that need a relation complete are sampled on the first instances of each
-# relation attribute only, so that freezing stays cheap. They are model statements, shared by the other instances.
-FREEZE_CONSUMER_SAMPLED_INSTANCES = 3
-FREEZE_CONSUMER_MAX_STATEMENTS = 5
-
-
 class Scheduler:
     """
     This class schedules statements for execution
@@ -102,11 +95,9 @@ class Scheduler:
         self.relation_precedence_rules: list["RelationPrecedenceRule"] = relation_precedence_rules
         # Why each relation frozen by find_wait_cycle was chosen, to explain a ModifiedAfterFreezeException on it
         self.speculative_freezes: dict[DelayedResultVariable[object], SpeculativeFreeze] = {}
-        self._wait_chain_cache: WaitChainCache = {}
-        # Statements that need a relation complete, sampled over the first instances of each relation attribute that
-        # the run loop freezes, to explain a ModifiedAfterFreezeException on a relation it froze
-        self._freeze_consumers: dict[RelationAttribute, list[WaiterStatement]] = {}
-        self._freeze_consumer_samples: dict[RelationAttribute, int] = {}
+        self._speculation_cache: SpeculationCache = SpeculationCache()
+        # What needed the relations the run loop froze complete, to explain a ModifiedAfterFreezeException on one of them
+        self._freeze_consumers: FreezeConsumers = FreezeConsumers()
         self._blocks: Sequence["BasicBlock"] = []
 
     def _set_precedence_rules_on_relationship_attributes(self) -> list[RelationAttribute]:
@@ -390,7 +381,7 @@ class Scheduler:
         LOGGER.log(LOG_LEVEL_TRACE, "Waiting blocked on %s", drv_to_freeze)
         try:
             self.speculative_freezes[drv_to_freeze] = explain_speculative_freeze(
-                drv_to_freeze, freeze_candidates, allwaiters, self._wait_chain_cache
+                drv_to_freeze, freeze_candidates, allwaiters, self._speculation_cache
             )
         except Exception:
             # the explanation is a diagnostic: it must never break the compile
@@ -400,23 +391,19 @@ class Scheduler:
 
     def _freeze(self, variable: DelayedResultVariable[object]) -> None:
         """
-        Freeze a variable from the run loop, sampling the statements that need it complete for the first instances of its
-        relation attribute, see _freeze_consumers.
+        Freeze a variable from the run loop, recording what needed it complete, see _freeze_consumers.
         """
-        if isinstance(variable, RelationAttributeVariable):
-            samples: int = self._freeze_consumer_samples.get(variable.attribute, 0)
-            if samples < FREEZE_CONSUMER_SAMPLED_INSTANCES:
-                self._freeze_consumer_samples[variable.attribute] = samples + 1
-                known: list[WaiterStatement] = self._freeze_consumers.setdefault(variable.attribute, [])
-                for statement in consumers_of(variable):
-                    if len(known) < FREEZE_CONSUMER_MAX_STATEMENTS and all(statement is not other for other in known):
-                        known.append(statement)
+        try:
+            self._freeze_consumers.record(variable)
+        except Exception:
+            # the explanation is a diagnostic: it must never break the compile
+            LOGGER.debug("Failed to record what needs %s", variable, exc_info=True)
         variable.freeze()
 
     def _attach_freeze_explanations(self, exception: CompilerException, waiter: Optional[Waiter] = None) -> None:
         """
         Attach the reason for the freeze to every ModifiedAfterFreezeException in the cause tree of exception: the recorded
-        speculative freeze, or an analysis of why the statement that added the value was not known yet.
+        speculative freeze, if it was one, and an analysis of the conditions the statement that added the value depended on.
 
         :param waiter: The waiter whose execution raised the exception, if any.
         """
@@ -426,19 +413,13 @@ class Scheduler:
             current: CompilerException = work.pop()
             if isinstance(current, ModifiedAfterFreezeException):
                 current.speculative_freeze = self.speculative_freezes.get(current.resultvariable)
-                if current.speculative_freeze is None:
-                    try:
-                        if index is None:
-                            index = ModelIndex(self._blocks, self.types)
-                        consumers: list[WaiterStatement] = (
-                            self._freeze_consumers.get(current.attribute, [])
-                            if isinstance(current.attribute, RelationAttribute)
-                            else []
-                        )
-                        current.late_contribution = explain_late_contribution(current, waiter, index, consumers)
-                    except Exception:
-                        # the explanation is a diagnostic: it must never hide the compile error
-                        LOGGER.debug("Failed to explain %s", current, exc_info=True)
+                try:
+                    if index is None:
+                        index = ModelIndex(self._blocks, self.types)
+                    current.late_contribution = explain_late_contribution(current, waiter, index, self._freeze_consumers)
+                except Exception:
+                    # the explanation is a diagnostic: it must never hide the compile error
+                    LOGGER.debug("Failed to explain %s", current, exc_info=True)
             work.extend(current.get_causes())
 
     def run(self, compiler: "Compiler", statements: Sequence["Statement"], blocks: Sequence["BasicBlock"]) -> bool:

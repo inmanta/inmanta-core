@@ -621,6 +621,9 @@ class If(RequiresEmitStatement):
     def __repr__(self) -> str:
         return "If"
 
+    def pretty_print(self) -> str:
+        return f"if {self.condition.pretty_print()}"
+
     def normalize(self) -> None:
         self.condition.normalize()
         self.if_branch.normalize()

@@ -1037,8 +1037,8 @@ class ModifiedAfterFreezeException(RuntimeException):
         self.location = location
         self.resultvariable = rv
         self.reverse = reverse
-        # why the relation was frozen, set by the scheduler: the speculative freeze that broke a wait cycle, or otherwise
-        # why the statement that added the value was not known yet when the relation was frozen
+        # why the relation was frozen, set by the scheduler: the speculative freeze that broke a wait cycle, if it was one,
+        # and the conditions the statement that added the value depended on
         self.speculative_freeze: Optional["SpeculativeFreeze"] = None
         self.late_contribution: Optional["LateContribution"] = None
 

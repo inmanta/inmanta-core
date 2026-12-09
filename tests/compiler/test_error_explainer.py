@@ -647,3 +647,188 @@ def count(values: "list") -> "int":
     assert "counter::count(self.service.resources)" in explanation.split("How to fix the model")[1]
     assert "is defined" not in explanation
     assert "A plugin can only be called once all its arguments are complete." in explanation
+
+
+MODEL_GATE_BASE: str = """
+entity Item:
+    string name
+end
+implement Item using std::none
+entity Registry: end
+Registry.sources [0:] -- Item
+implement Registry using std::none
+"""
+
+# The registry is filled after the instance is constructed, so the implement when clause delays the implementation, while
+# the plugin call on a.items freezes A.items first. The is defined check in the implementation is gradual: it would pass as
+# soon as a.items has a value, so the model is correct.
+MODEL_GRADUAL_IS_DEFINED: str = MODEL_GATE_BASE + """
+entity A: end
+A.items [0:] -- Item
+A.registry [1] -- Registry
+implementation extra for A:
+    if self.items is defined:
+        self.items += Item(name="extra")
+    end
+end
+implement A using extra when std::count(self.registry.sources) > 0
+a = A(registry=registry)
+a.items += Item(name="first")
+n = std::count(a.items)
+registry = Registry()
+registry.sources += Item(name="s")
+registry.sources += Item(name="t")
+"""
+
+# The if statement reads a local variable with the name of a relation of self. The value is added through the inverse
+# relation, which the compiler can not register as pending on A.items.
+MODEL_LOCAL_VARIABLE: str = MODEL_GATE_BASE + """
+entity A: end
+Item.a [0:1] -- A.items [0:]
+A.registry [1] -- Registry
+implementation extra for A:
+    items = self.registry.sources
+    if std::count(items) > 0:
+        Item(name="extra", a=self)
+    end
+end
+implement A using extra
+a = A(registry=registry)
+a.items += Item(name="first")
+n = std::count(a.items)
+registry = Registry()
+registry.sources += Item(name="s")
+registry.sources += Item(name="t")
+"""
+
+
+@pytest.mark.parametrize("model", [MODEL_GRADUAL_IS_DEFINED, MODEL_LOCAL_VARIABLE], ids=["gradual", "local"])
+def test_modified_after_freeze_correct_model_with_self_read(snippetcompiler, model: str):
+    """
+    Verify that a model that only reads the relation it adds to gradually, or reads a local variable with the name of that
+    relation, is not called incorrect, and that the suggested relation precedence rule makes it compile.
+    """
+    snippetcompiler.setup_for_snippet(model, autostd=True)
+    with pytest.raises(AttributeException) as e:
+        compiler.do_compile()
+    explanation = ExplainerFactory().explain_and_format(e.value)
+    assert explanation is not None
+    assert "The model is incorrect" not in explanation
+    assert "of the same instance to be complete" not in explanation
+    assert "is defined (" not in explanation.split("How to fix the model")[1]
+    assert '- "__config__::Registry.sources before __config__::A.items"' in explanation
+
+    snippetcompiler.setup_for_snippet(
+        model,
+        autostd=True,
+        relation_precedence_rules=[
+            RelationPrecedenceRule(
+                first_type="__config__::Registry",
+                first_relation_name="sources",
+                then_type="__config__::A",
+                then_relation_name="items",
+            )
+        ],
+    )
+    compiler.do_compile()
+
+
+def test_modified_after_freeze_speculative_self_cycle(snippetcompiler):
+    """
+    Verify that a relation that is only added to when a plugin call on that same relation allows it, which the compiler
+    breaks with a speculative freeze, is called an incorrect model.
+    """
+    model: str = MODEL_GATE_BASE + """
+entity A: end
+A.items [0:] -- Item
+implementation extra for A:
+    if std::count(self.items) > 0:
+        self.items += Item(name="extra")
+    end
+end
+implement A using extra
+a = A()
+a.items += Item(name="first")
+"""
+    snippetcompiler.setup_for_snippet(model, autostd=True)
+    with pytest.raises(AttributeException) as e:
+        compiler.do_compile()
+    explanation = ExplainerFactory().explain_and_format(e.value)
+    assert explanation is not None
+    line: int = model.split("\n").index("    if std::count(self.items) > 0:") + 1
+    location: str = f"{os.path.join(snippetcompiler.project_dir, 'main.cf')}:{line}"
+    assert (
+        "The compiler could not execute any statement until it considered the following relation complete:\n"
+        f"  - __config__::A.items (1 instance), needed by std::count(self.items) ({location})\n"
+    ) in explanation
+    assert f"  - if (std::count(self.items) > 0) ({location})\n" in explanation
+    assert "The model is incorrect" in explanation
+    assert "most likely correct" not in explanation
+
+
+def test_modified_after_freeze_loop_variable_attribute(snippetcompiler):
+    """
+    Verify that a plain attribute of a loop variable is not presented as a relation that has to be complete.
+    """
+    snippetcompiler.setup_for_snippet(
+        MODEL_GATE_BASE + """
+entity Host: end
+Item.host [0:1] -- Host.rules [0:]
+implement Host using std::none
+host = Host()
+Item(name="static", host=host)
+n = std::count(host.rules)
+registry = Registry()
+registry.sources += Item(name="one")
+registry.sources += Item(name="two")
+for source in registry.sources:
+    if std::length(source.name) > std::count(registry.sources):
+        Item(name=source.name, host=host)
+    end
+end
+""",
+        autostd=True,
+    )
+    with pytest.raises(AttributeException) as e:
+        compiler.do_compile()
+    explanation = ExplainerFactory().explain_and_format(e.value)
+    assert explanation is not None
+    assert "which needs relation registry.sources (__config__::Registry.sources) to be complete" in explanation
+    assert "relation source.name" not in explanation
+    assert "std::length(source.name) (" not in explanation
+
+
+def test_modified_after_freeze_consumers_of_other_instances(snippetcompiler):
+    """
+    Verify that statements that needed the relation complete on other instances than the one that got the late value are
+    not presented as needing that instance's relation.
+    """
+    snippetcompiler.setup_for_snippet(
+        MODEL_GATE_BASE + """
+entity Host: end
+Item.host [0:1] -- Host.rules [0:]
+implement Host using std::none
+h1 = Host()
+h2 = Host()
+h3 = Host()
+h4 = Host()
+Item(name="x", host=h4)
+c1 = std::count(h1.rules)
+c2 = std::count(h2.rules)
+c3 = std::count(h3.rules)
+c4 = std::key_sort(h4.rules, "name")
+registry = Registry()
+registry.sources += Item(name="one")
+registry.sources += Item(name="two")
+if std::count(registry.sources) > 0:
+    Item(name="late", host=h4)
+end
+""",
+        autostd=True,
+    )
+    with pytest.raises(AttributeException) as e:
+        compiler.do_compile()
+    explanation = ExplainerFactory().explain_and_format(e.value)
+    assert explanation is not None
+    assert "On other instances of this relation, the following statements needed it complete:\n" in explanation
+    assert "while the following statement" not in explanation
