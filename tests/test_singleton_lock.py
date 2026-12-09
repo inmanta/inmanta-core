@@ -29,13 +29,15 @@ from inmanta.server.services.databaseservice import DatabaseService, SingletonLo
 from inmanta.signals import ProcessShutdown
 
 
-def make_lock(postgres_db, database_name: str) -> SingletonLock:
+def make_lock(postgres_db, database_name: str, *, check_interval: float = 5, grace_period: float = 60) -> SingletonLock:
     return SingletonLock(
         host=postgres_db.host,
         port=postgres_db.port,
         username=postgres_db.user,
         password=postgres_db.password,
         database=database_name,
+        check_interval=check_interval,
+        grace_period=grace_period,
     )
 
 
@@ -92,17 +94,52 @@ async def test_singleton_lock_monitor_detects_loss(postgres_db, database_name):
     When the lock connection drops while the server runs, the monitor invokes the lock-lost callback so the
     server can fail fast.
     """
-    lock = make_lock(postgres_db, database_name)
+    lock = make_lock(postgres_db, database_name, check_interval=0.1, grace_period=0.1)
     lock_lost = asyncio.Event()
     try:
         await lock.acquire(wait_time=0)
-        lock.MONITOR_INTERVAL = 0.1  # speed up the test
         lock.start_monitor(on_lock_lost=lock_lost.set)
 
         # Simulate the dedicated connection dropping (e.g. a database failover).
         assert lock._connection is not None
         await lock._connection.close()
 
+        await asyncio.wait_for(lock_lost.wait(), timeout=5)
+    finally:
+        await lock.stop()
+
+
+async def test_singleton_lock_monitor_tolerates_slow_check(postgres_db, database_name, monkeypatch):
+    """
+    A lock check that gets no answer in time, e.g. because the event loop or the database is stalled, does not mean
+    the lock is lost. The monitor only gives up after the grace period.
+    """
+    lock = make_lock(postgres_db, database_name, check_interval=0.1, grace_period=1.0)
+    lock_lost = asyncio.Event()
+    try:
+        await lock.acquire(wait_time=0)
+        assert lock._connection is not None
+        stalled = True
+        connection_class = type(lock._connection)
+        fetchval = connection_class.fetchval
+
+        async def maybe_stalled_fetchval(self, *args: object, **kwargs: object) -> object:
+            if stalled:
+                await asyncio.sleep(10)
+            return await fetchval(self, *args, **kwargs)
+
+        # Connection objects have slots, so patch the class.
+        monkeypatch.setattr(connection_class, "fetchval", maybe_stalled_fetchval)
+        lock.start_monitor(on_lock_lost=lock_lost.set)
+
+        # Unanswered checks within the grace period keep the server running.
+        await asyncio.sleep(0.5)
+        stalled = False
+        await asyncio.sleep(0.5)
+        assert not lock_lost.is_set()
+
+        # Checks that stay unanswered past the grace period make the server give up on the lock.
+        stalled = True
         await asyncio.wait_for(lock_lost.wait(), timeout=5)
     finally:
         await lock.stop()
