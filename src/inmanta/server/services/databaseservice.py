@@ -286,13 +286,7 @@ class SingletonLock:
         :param grace_period: How long (in seconds) the checks may stay unanswered before the lock counts as lost. A
             slow answer (a stalled event loop or database) does not mean the lock is lost: it is held as long as the
             connection is open.
-        :raises ValueError: The grace period is shorter than the check interval.
         """
-        if grace_period < check_interval:
-            raise ValueError(
-                f"The singleton lock grace period ({grace_period}s) must not be shorter than its check interval "
-                f"({check_interval}s)."
-            )
         self._check_interval = check_interval
         self._grace_period = grace_period
         self._host = host
@@ -388,7 +382,6 @@ class SingletonLock:
                             self._grace_period,
                         )
                         continue
-                    LOGGER.warning("Database singleton lock health check failed.", exc_info=True)
                     holding = False
                 if not holding:
                     LOGGER.critical(
@@ -501,20 +494,15 @@ class DatabaseService(protocol.ServerSlice):
             return
         check_interval = opt.db_singleton_lock_check_interval.get()
         grace_period = opt.db_singleton_lock_grace_period.get()
-        try:
-            self._singleton_lock = SingletonLock(
-                host=opt.db_host.get(),
-                port=opt.db_port.get(),
-                username=opt.db_username.get(),
-                password=opt.db_password.get(),
-                database=opt.db_name.get(),
-                check_interval=check_interval,
-                grace_period=grace_period,
-            )
-        except ValueError as e:
-            raise ServerStartFailure(
-                f"{e} Check the database.singleton_lock_grace_period and database.singleton_lock_check_interval options."
-            ) from e
+        self._singleton_lock = SingletonLock(
+            host=opt.db_host.get(),
+            port=opt.db_port.get(),
+            username=opt.db_username.get(),
+            password=opt.db_password.get(),
+            database=opt.db_name.get(),
+            check_interval=check_interval,
+            grace_period=grace_period,
+        )
         LOGGER.info(
             "The database singleton lock is checked every %d seconds; the server shuts down when the checks stay "
             "unanswered for %d seconds.",

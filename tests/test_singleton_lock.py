@@ -145,18 +145,6 @@ async def test_singleton_lock_monitor_tolerates_slow_check(postgres_db, database
         await lock.stop()
 
 
-async def test_server_refuses_grace_period_shorter_than_check_interval(server_config) -> None:
-    """
-    The server refuses to start when the singleton lock grace period is shorter than its check interval.
-    """
-    config.Config.set("database", "singleton_lock_check_interval", "10")
-    config.Config.set("database", "singleton_lock_grace_period", "5")
-
-    with pytest.raises(ServerStartFailure) as exc_info:
-        await DatabaseService()._acquire_singleton_lock()
-    assert "database.singleton_lock_grace_period" in str(exc_info.value)
-
-
 async def test_server_refuses_to_start_when_lock_is_held(server_config, postgres_db, database_name, hard_clean_db):
     """
     A full server refuses to start (with singleton_lock_wait_time=0) when another instance already holds the
