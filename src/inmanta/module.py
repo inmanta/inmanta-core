@@ -40,8 +40,10 @@ from dataclasses import dataclass
 from enum import Enum
 from importlib.abc import Loader
 from importlib.metadata import PackageNotFoundError
-from io import TextIOWrapper
+from io import BytesIO, TextIOWrapper
 from itertools import chain
+from subprocess import CalledProcessError
+from tarfile import TarFile
 from time import time
 from typing import Annotated, ClassVar, Dict, Generic, List, NewType, Optional, TextIO, TypeVar, Union
 
@@ -318,6 +320,9 @@ class UntrackedFilesMode(Enum):
 
 
 class GitProvider:
+    def clone(self, src: str, dest: str) -> None:
+        pass
+
     def fetch(self, repo: str) -> None:
         pass
 
@@ -326,7 +331,19 @@ class GitProvider:
         pass
 
     @abstractmethod
+    def get_all_tags(self, repo: str) -> list[str]:
+        pass
+
+    @abstractmethod
     def get_version_tags(self, repo: str, only_return_stable_versions: bool = False) -> list[packaging.version.Version]:
+        pass
+
+    @abstractmethod
+    def get_file_for_version(self, repo: str, tag: str, file: str) -> str:
+        pass
+
+    @abstractmethod
+    def checkout_tag(self, repo: str, tag: str) -> None:
         pass
 
     @abstractmethod
@@ -344,6 +361,18 @@ class GitProvider:
         pass
 
     @abstractmethod
+    def push(self, repo: str) -> str:
+        pass
+
+    @abstractmethod
+    def pull(self, repo: str) -> str:
+        pass
+
+    @abstractmethod
+    def get_remote(self, repo: str) -> Optional[str]:
+        pass
+
+    @abstractmethod
     def is_git_repository(self, repo: str) -> bool:
         pass
 
@@ -355,6 +384,16 @@ class GitProvider:
 
 
 class CLIGitProvider(GitProvider):
+    def clone(self, src: str, dest: str) -> None:
+        process_env = os.environ.copy()
+        process_env["GIT_ASKPASS"] = "true"
+        cmd = ["git", "clone", src, dest]
+
+        return_code, _ = env.CommandRunner(LOGGER).run_command_and_stream_output(cmd, env_vars=process_env)
+
+        if return_code != 0:
+            raise Exception(f"An unexpected error occurred while cloning into {dest} from {src}.")
+
     def fetch(self, repo: str) -> None:
         env = os.environ.copy()
         env["GIT_ASKPASS"] = "true"
@@ -374,6 +413,9 @@ class CLIGitProvider(GitProvider):
             extra_args.append(f"--untracked-files={untracked_files_mode.value}")
         return subprocess.check_output(["git", "status", "--porcelain", *extra_args], cwd=repo).decode("utf-8")
 
+    def get_all_tags(self, repo: str) -> list[str]:
+        return subprocess.check_output(["git", "tag"], cwd=repo).decode("utf-8").splitlines()
+
     def get_version_tags(self, repo: str, only_return_stable_versions: bool = False) -> list[packaging.version.Version]:
         """
         Return the Git tags that represent version numbers as version.Version objects. Only PEP440 compliant
@@ -383,7 +425,7 @@ class CLIGitProvider(GitProvider):
         :param only_return_stable_versions: Return only version for stable releases.
         """
         result = []
-        all_tags: list[str] = sorted(subprocess.check_output(["git", "tag"], cwd=repo).decode("utf-8").splitlines())
+        all_tags: list[str] = sorted(self.get_all_tags(repo))
         for tag in all_tags:
             try:
                 parsed_version: packaging.version.Version = packaging.version.Version(tag)
@@ -392,6 +434,9 @@ class CLIGitProvider(GitProvider):
             if not only_return_stable_versions or not parsed_version.is_prerelease:
                 result.append(parsed_version)
         return sorted(result)
+
+    def checkout_tag(self, repo: str, tag: str) -> None:
+        subprocess.check_call(["git", "checkout", tag], cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def commit(
         self,
@@ -435,6 +480,35 @@ class CLIGitProvider(GitProvider):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+
+    def pull(self, repo: str) -> str:
+        return subprocess.check_output(["git", "pull"], cwd=repo, stderr=subprocess.DEVNULL).decode("utf-8")
+
+    def get_remote(self, repo: str) -> Optional[str]:
+        """
+        Returns the remote tracking repo given a local repo or None if the remote is not yet configured
+        """
+        try:
+            remote = subprocess.check_output(
+                ["git", "config", "--get", "remote.origin.url"], cwd=repo, stderr=subprocess.DEVNULL
+            ).decode("utf-8")
+        except CalledProcessError:
+            remote = None
+        return remote
+
+    def push(self, repo: str) -> str:
+        return subprocess.check_output(
+            ["git", "push", "--follow-tags", "--porcelain"], cwd=repo, stderr=subprocess.DEVNULL
+        ).decode("utf-8")
+
+    def get_file_for_version(self, repo: str, tag: str, file: str) -> str:
+        data = subprocess.check_output(["git", "archive", "--format=tar", tag, file], cwd=repo, stderr=subprocess.DEVNULL)
+        tf = TarFile(fileobj=BytesIO(data))
+        tfile = tf.next()
+        assert tfile is not None
+        b = tf.extractfile(tfile)
+        assert b is not None
+        return b.read().decode("utf-8")
 
     def is_git_repository(self, repo: str) -> bool:
         """

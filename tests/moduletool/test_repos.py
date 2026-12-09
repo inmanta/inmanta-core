@@ -100,3 +100,31 @@ def test_commit_raise_exc_when_nothing_to_commit(git_repo: str) -> None:
     assert "" != gitprovider.status(repo=git_repo)
     gitprovider.commit(repo=git_repo, message="test", commit_all=True, raise_exc_when_nothing_to_commit=False)
     assert "" != gitprovider.status(repo=git_repo)
+
+
+def test_gitprovider_clone_and_tags(git_repo: str, tmp_path: pathlib.Path) -> None:
+    """
+    Verify the methods of the gitprovider that clone a repository and read or check out its tags.
+    """
+    clone = str(tmp_path / "clone")
+    gitprovider.clone(git_repo, clone)
+    assert gitprovider.get_remote(clone).strip() == git_repo
+    assert sorted(gitprovider.get_all_tags(clone)) == ["3.2.1", "4.0.0", "4.0.0.dev0"]
+    assert gitprovider.get_file_for_version(clone, "3.2.1", "file") == "3.2.1"
+
+    gitprovider.checkout_tag(clone, "3.2.1")
+    with open(os.path.join(clone, "file"), encoding="utf-8") as fh:
+        assert fh.read() == "3.2.1"
+
+    # A new commit in the origin reaches the clone with a pull
+    gitprovider.checkout_tag(
+        clone, subprocess.check_output(["git", "branch", "--show-current"], cwd=git_repo, text=True).strip()
+    )
+    with open(os.path.join(git_repo, "file"), "w", encoding="utf-8") as fh:
+        fh.write("5.0.0")
+    gitprovider.commit(repo=git_repo, message="release version 5.0.0", add=["file"], commit_all=True)
+    gitprovider.pull(clone)
+    with open(os.path.join(clone, "file"), encoding="utf-8") as fh:
+        assert fh.read() == "5.0.0"
+
+    assert gitprovider.get_remote(git_repo) is None
