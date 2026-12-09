@@ -27,7 +27,7 @@ import pytest
 
 from inmanta import const, loader
 from inmanta.agent.code_manager import CodeManager
-from inmanta.db.models import InmantaModule
+from inmanta.db.repository.code import CodeRepository
 from inmanta.dto.code import InmantaModule as InmantaModuleDTO
 from inmanta.dto.code import ModuleFileMetadata
 
@@ -79,7 +79,7 @@ async def test_reregister_unchanged_module_after_upgrade(
     # Register the very same python files again, at the version the exporter registers them at. Their requirements are
     # declared in the setup.cfg, so the exporter doesn't register them separately.
     new_version = f"{loader.SOURCE_INSTALL_VERSION_PREFIX}{loader.CodeManager.get_module_version(files)}"
-    await InmantaModule.register_modules(
+    await CodeRepository(postgresql_client).register_modules(
         environment,
         {
             "std": InmantaModuleDTO(
@@ -90,7 +90,6 @@ async def test_reregister_unchanged_module_after_upgrade(
                 editable_install=True,
             )
         },
-        postgresql_client,
     )
 
     registrations = {

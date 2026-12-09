@@ -1,0 +1,13 @@
+---
+description: >-
+  The server no longer shuts down when a single database singleton lock check is slow. The new
+  `database.singleton_lock_check_interval` and `database.singleton_lock_grace_period` options set how often the lock is
+  checked and how long the checks may stay unanswered.
+change-type: minor
+destination-branches: [master, iso9]
+sections:
+  bugfix: "{{description}}"
+  upgrade-note: >-
+    With automated database failover, the server now takes up to about 70 seconds, instead of about 10, to shut down
+    when the database stops answering. Lower `database.singleton_lock_check_interval` and
+    `database.singleton_lock_grace_period` as described in the high availability guide.

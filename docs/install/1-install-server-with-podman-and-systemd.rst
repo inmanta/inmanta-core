@@ -236,6 +236,9 @@ The file ``inmanta-db.container`` defines the database container. The data is st
     Volume=/home/inmanta/mount/db:/var/lib/postgresql/data:z
     Exec=postgres -c jit=off
 
+    [Service]
+    Restart=on-failure
+
 
 Replace ``<db_username>`` and ``<db_password>`` with respectively the username and password you want to use to authenticate to the database server.
 
@@ -274,6 +277,9 @@ their respective directories in ``/home/inmanta/mount/orchestrator``.
         Volume=/home/inmanta/mount/orchestrator/log:/var/log/inmanta:z
         Volume=/home/inmanta/mount/orchestrator/config:/etc/inmanta:z
 
+        [Service]
+        Restart=on-failure
+
 .. only:: iso
 
     .. code-block:: systemd
@@ -300,7 +306,13 @@ their respective directories in ``/home/inmanta/mount/orchestrator``.
         Volume=/home/inmanta/mount/orchestrator/log:/var/log/inmanta:z
         Volume=/home/inmanta/mount/orchestrator/config:/etc/inmanta:z
 
+        [Service]
+        Restart=on-failure
+
 Replace ``<db_username>`` and ``<db_password>`` with the username and password chosen in the ``inmanta-db.container`` file.
+
+The ``Restart=on-failure`` setting in both files makes systemd restart the database or the orchestrator when it stops
+with an error, for example when the orchestrator shuts down because it lost the connection to its database.
 
 
 Step 2: Generate the systemd services
