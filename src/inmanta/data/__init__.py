@@ -442,9 +442,10 @@ class LowercaseStringColumn(ColumnType):
 
 class NaturalStringColumn(ColumnType):
     """
-    A string column that sorts case-insensitively: it orders on the lowercase form of the value first and on the value
-    itself second. Values that differ only in case get a fixed order. Every text column uses the C collation, so this
-    order is the same on every database.
+    A string column that sorts case-insensitively for ASCII letters: it orders on the lowercase form of the value first and
+    on the value itself second. Values that differ only in case get a fixed order. Every text column uses the C collation,
+    so this order is the same on every database. Under the C collation, lower() leaves letters outside a-z and A-Z
+    unchanged.
     """
 
     def __init__(self, nullable: bool, table_prefix: Optional[str] = None) -> None:
