@@ -432,7 +432,9 @@ class LowercaseStringColumn(ColumnType):
         return f"lower({super().get_accessor(column_name, table_prefix)})"
 
     def get_value_reference(self, reference: str) -> str:
-        return f"lower({reference})"
+        # lower() follows the collation of its argument. A query parameter has the database's default collation, which
+        # can lowercase more letters than C, the collation of every text column. Both sides must lowercase the same way.
+        return f'lower({reference} COLLATE "C")'
 
     def with_prefix(self, table_prefix: Optional[str]) -> "ColumnType":
         return LowercaseStringColumn(self.nullable, table_prefix)
