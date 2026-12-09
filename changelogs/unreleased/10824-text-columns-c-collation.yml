@@ -9,6 +9,9 @@ sections:
   upgrade-note: |
     - Lists sorted on a text field sort in the same order on every database. After the case-insensitive comparison,
       characters sort by their character code: `agent-a` sorts before `agent1`, and `agent1` before `agent_a`.
+    - Sorting and filtering on text ignore case for the letters `a` to `z` only. Other letters, such as `é` or `É`, keep
+      their case and sort after `z`: `École` and `école` don't sort next to each other, and the filter `école` on a name
+      doesn't match `École`.
     - The upgrade rebuilds every index on a text column of the database. This takes under a minute on most databases,
       and can take a few minutes on a very large one. The tables themselves are not rewritten.
     - If a unique index on a text column was already damaged by an earlier change of the collation, it may hold
