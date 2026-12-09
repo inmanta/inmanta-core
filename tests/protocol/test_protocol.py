@@ -1933,6 +1933,9 @@ async def test_method_nonstrict_allowed(async_finalizer, server_config) -> None:
         # An annotated dict behaves like the dict it annotates.
         (Annotated[dict[str, str], "metadata"], {"a": "b"}, "/api/v1/test/1/monty?filter.a=b"),
         (Optional[Annotated[dict[str, list[str]], "metadata"]], {"a": ["b"]}, "/api/v1/test/1/monty?filter.a=b"),
+        # Non-ASCII keys and values are sent as UTF-8
+        (dict[str, str], {"é": "École"}, "/api/v1/test/1/monty?filter.%C3%A9=%C3%89cole"),
+        (list[str], ["École", "ß"], "/api/v1/test/1/monty?filter=%C3%89cole&filter=%C3%9F"),
     ],
 )
 async def test_dict_list_get_roundtrip(server_config, async_finalizer, param_type, param_value, expected_url):
@@ -1964,6 +1967,36 @@ async def test_dict_list_get_roundtrip(server_config, async_finalizer, param_typ
     response: Result = await client.test_method(1, "monty", filter=param_value)
     assert response.code == 200
     assert response.result["data"] == param_value
+
+
+async def test_query_string_invalid_utf8(server_config, async_finalizer) -> None:
+    """
+    Verify that a query parameter that isn't valid UTF-8 is rejected with a 400 that names the parameter.
+    """
+
+    class ProjectServer(ServerSlice):
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test", operation="GET", client_types=[const.ClientType.api])
+        def test_method(name: str) -> str:  # NOQA
+            pass
+
+        @protocol.handle(test_method)
+        async def test_method(self, name: str) -> str:  # NOQA
+            return name
+
+    rs = Server()
+    server = ProjectServer(name="projectserver")
+    rs.add_slice(server)
+    await rs.start()
+    async_finalizer.add(server.stop)
+    async_finalizer.add(rs.stop)
+
+    # "École" encoded as Latin-1 instead of UTF-8
+    response = await AsyncHTTPClient().fetch(
+        f"http://localhost:{server_bind_port.get()}/api/v1/test?name=%C9cole", raise_error=False
+    )
+    assert response.code == 400
+    assert json.loads(response.body)["message"] == "Invalid request: query parameter name is not valid UTF-8"
 
 
 async def test_annotated_dict_query_string_post(server_config, async_finalizer):
