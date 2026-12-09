@@ -73,7 +73,7 @@ def raises_wrapped(
 
 def round_trip_resource(resource):
     serialized = resource.serialize()
-    data = json.dumps(serialized, default=util.to_json_default)
+    data = json.dumps(serialized, default=util.to_jsonable)
     r = resources.Resource.deserialize(json.loads(data))
 
     # Test cloning includes caches
@@ -95,7 +95,7 @@ def round_trip_resource(resource):
 
 def round_trip_ref(reference: Reference):
     serialized = reference.serialize()
-    data = json.dumps(serialized, default=util.to_json_default)
+    data = json.dumps(serialized, default=util.to_jsonable)
     intermediate = references.ReferenceModel(**json.loads(data))
     references.reference.get_class(intermediate.type).deserialize(intermediate, None, logging.getLogger("test.refs"))
 
@@ -148,7 +148,7 @@ def test_references_in_model(
     assert_id(serialized["references"], "core::AttributeReference", "8eafdfaf-9734-3d72-85dd-423df232c28e")
     assert_id(serialized["references"], "refs::String", "a8ed8c4f-204a-3f7e-a630-e21cb20e9209")
 
-    data = json.dumps(serialized, default=util.to_json_default)
+    data = json.dumps(serialized, default=util.to_jsonable)
 
     resource = resources.Resource.deserialize(json.loads(data))
     resource.resolve_all_references(PythonLogger(logging.getLogger("test.refs")))
@@ -184,7 +184,7 @@ def test_reference_id(snippetcompiler: "SnippetCompilationTest", modules_v2_dir:
     )
     _, res_dict = snippetcompiler.do_export()
     serialized = res_dict.popitem()[1].serialize()
-    resource = resources.Resource.deserialize(json.loads(json.dumps(serialized, default=util.to_json_default)))
+    resource = resources.Resource.deserialize(json.loads(json.dumps(serialized, default=util.to_jsonable)))
     logger = PythonLogger(logging.getLogger("test.refs"))
     resource.resolve_all_references(logger)
 

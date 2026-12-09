@@ -16,5 +16,5 @@ Contact: code@inmanta.com
 #
 # One module per topic. This file stays empty, so that importing one repository does not load the others.
 #
-# A repository runs its statements on a session it gets from the caller. The caller owns the transaction: a repository
-# never commits.
+# A repository runs its statements on the session or the asyncpg connection it gets from the caller, so that they are
+# part of the transaction of the caller. The caller owns that transaction: a repository never commits a session.
