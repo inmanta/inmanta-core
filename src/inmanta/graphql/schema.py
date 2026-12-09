@@ -545,7 +545,8 @@ class StrawberryFilter:
 
 def is_text_column(column: object) -> bool:
     """
-    Return whether the given column or expression holds text. Enums are stored as text, but are not text to sort.
+    Return whether the given column or expression holds text to sort case-insensitively. SQLAlchemy's Enum is a String
+    subtype, but it doesn't count: an enum sorts in the order of its values, and PostgreSQL has no lower() for enum types.
     """
     return (
         isinstance(column, (ColumnElement, QueryableAttribute))
