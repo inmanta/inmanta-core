@@ -164,7 +164,7 @@ def make_resource_minimal(environment_mock):
         attributes["requires"] = requires
         character = json.dumps(
             {k: v for k, v in attributes.items() if k not in ["requires", "provides", "version"]},
-            default=util.to_json_default,
+            default=util.to_jsonable,
             sort_keys=True,  # sort the keys for stable hashes when using dicts, see #5306
         )
         m = hashlib.md5()
