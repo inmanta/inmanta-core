@@ -608,7 +608,7 @@ def test_to_json() -> None:
     assert parse_timestamp("2026-01-01T14:00:00.000005+02:00") == plus_two
 
     # json.dumps keeps writing the text, only the values it can not encode go through to_json
-    assert json.dumps({"b": {1, 2}, "a": utc}, default=util.to_json_default, sort_keys=True) == (
+    assert json.dumps({"b": {1, 2}, "a": utc}, default=util.to_jsonable, sort_keys=True) == (
         '{"a": "2026-01-01T12:00:00Z", "b": [1, 2]}'
     )
 

@@ -702,10 +702,11 @@ def to_json(value: object) -> bytes:
 
 
 @stable_api
-def to_json_default(o: object) -> object:
+def to_jsonable(o: object) -> object:
     """
-    A json.dumps default hook that encodes o like to_json does. For text that must stay byte for byte stable, e.g. a hash:
-    json.dumps keeps writing the separators and the plain values, only the other values go through to_json.
+    Convert o into a value json can encode, like to_json does. Use it as a json.dumps default hook. For text that must stay
+    byte for byte stable, e.g. a hash: json.dumps keeps writing the separators and the plain values, only the other values
+    go through to_json.
     """
     return json.loads(to_json(o))
 
@@ -716,7 +717,7 @@ def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> object:
     """
     Deprecated json.dumps default hook: encodes o like to_json does, tz_aware is ignored.
     """
-    return to_json_default(o)
+    return to_jsonable(o)
 
 
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:
@@ -1232,7 +1233,7 @@ def make_attribute_hash(resource_id: "ResourceId", attributes: Mapping[str, obje
     """
     character = json.dumps(
         {k: v for k, v in attributes.items() if k not in ["id", "requires", "provides", "version"]},
-        default=to_json_default,
+        default=to_jsonable,
         sort_keys=True,  # sort the keys for stable hashes when using dicts, see #5306
     )
     m = hashlib.md5()
