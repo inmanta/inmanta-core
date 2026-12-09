@@ -28,7 +28,8 @@ import pytest
 import utils
 from inmanta import const, data, util
 from inmanta.agent import executor
-from inmanta.deploy import persistence, state
+from inmanta.deploy import persistence
+from inmanta.dto import resource_state as dto_resource_state
 from inmanta.protocol.common import Result
 from inmanta.resources import Id
 from inmanta.types import ResourceIdStr
@@ -1766,10 +1767,10 @@ async def test_put_partial_with_resource_state_set(server, client, environment, 
             changes={},
             change=const.Change.nochange,
         ),
-        state=state.ResourceState(
-            compliance=state.Compliance.COMPLIANT,
-            last_handler_run=state.HandlerResult.SUCCESSFUL,
-            blocked=state.Blocked.NOT_BLOCKED,
+        state=dto_resource_state.ResourceState(
+            compliance=dto_resource_state.Compliance.COMPLIANT,
+            last_handler_run=dto_resource_state.HandlerResult.SUCCESSFUL,
+            blocked=dto_resource_state.Blocked.NOT_BLOCKED,
             last_deployed=datetime.datetime.now().astimezone(),
             last_handler_run_compliant=True,
         ),
@@ -1830,7 +1831,7 @@ async def test_put_partial_with_resource_state_set(server, client, environment, 
 
     # Simulate the scheduler fixing the state after the release_version
     rps = await data.ResourcePersistentState.get_one(environment=environment, resource_id="test::Resource[agent1,key=key5]")
-    await rps.update(is_undefined=False, blocked=state.Blocked.NOT_BLOCKED)
+    await rps.update(is_undefined=False, blocked=dto_resource_state.Blocked.NOT_BLOCKED)
 
     result = await client.resource_list(tid=environment)
     assert result.code == 200

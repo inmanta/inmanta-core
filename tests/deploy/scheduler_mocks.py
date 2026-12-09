@@ -37,6 +37,7 @@ from inmanta.deploy import state
 from inmanta.deploy.persistence import StateUpdateManager
 from inmanta.deploy.scheduler import ModelVersion, ResourceScheduler
 from inmanta.deploy.timers import TimerManager
+from inmanta.dto import resource_state as dto_resource_state
 from inmanta.dto.diff import AttributeStateChange, ResourceDiffStatus
 from inmanta.protocol import Client
 from inmanta.resources import Id
@@ -220,18 +221,24 @@ class DummyManager(executor.ExecutorManager[executor.Executor]):
         pass
 
 
-state_translation_table: dict[const.ResourceState, tuple[state.HandlerResult, state.Blocked, state.Compliance]] = {
+state_translation_table: dict[
+    const.ResourceState, tuple[dto_resource_state.HandlerResult, dto_resource_state.Blocked, dto_resource_state.Compliance]
+] = {
     # A table to translate the old states into the new states
     # None means don't care, mostly used for values we can't derive from the old state
-    const.ResourceState.unavailable: (None, state.Blocked.NOT_BLOCKED, state.Compliance.NON_COMPLIANT),
-    const.ResourceState.skipped: (state.HandlerResult.SKIPPED, None, None),
+    const.ResourceState.unavailable: (
+        None,
+        dto_resource_state.Blocked.NOT_BLOCKED,
+        dto_resource_state.Compliance.NON_COMPLIANT,
+    ),
+    const.ResourceState.skipped: (dto_resource_state.HandlerResult.SKIPPED, None, None),
     const.ResourceState.dry: (None, None, None),  # don't care
-    const.ResourceState.deployed: (state.HandlerResult.SUCCESSFUL, state.Blocked.NOT_BLOCKED, None),
-    const.ResourceState.failed: (state.HandlerResult.FAILED, state.Blocked.NOT_BLOCKED, None),
-    const.ResourceState.deploying: (None, state.Blocked.NOT_BLOCKED, None),
-    const.ResourceState.available: (None, state.Blocked.NOT_BLOCKED, state.Compliance.HAS_UPDATE),
-    const.ResourceState.undefined: (None, state.Blocked.BLOCKED, state.Compliance.UNDEFINED),
-    const.ResourceState.skipped_for_undefined: (None, state.Blocked.BLOCKED, None),
+    const.ResourceState.deployed: (dto_resource_state.HandlerResult.SUCCESSFUL, dto_resource_state.Blocked.NOT_BLOCKED, None),
+    const.ResourceState.failed: (dto_resource_state.HandlerResult.FAILED, dto_resource_state.Blocked.NOT_BLOCKED, None),
+    const.ResourceState.deploying: (None, dto_resource_state.Blocked.NOT_BLOCKED, None),
+    const.ResourceState.available: (None, dto_resource_state.Blocked.NOT_BLOCKED, dto_resource_state.Compliance.HAS_UPDATE),
+    const.ResourceState.undefined: (None, dto_resource_state.Blocked.BLOCKED, dto_resource_state.Compliance.UNDEFINED),
+    const.ResourceState.skipped_for_undefined: (None, dto_resource_state.Blocked.BLOCKED, None),
 }
 
 
@@ -241,7 +248,7 @@ class DummyTimerManager(TimerManager):
     ) -> None:
         pass
 
-    def update_timer(self, resource: ResourceIdStr, *, state: state.ResourceState) -> None:
+    def update_timer(self, resource: ResourceIdStr, *, state: dto_resource_state.ResourceState) -> None:
         pass
 
     def stop_timer(self, resource: ResourceIdStr) -> None:
@@ -270,7 +277,7 @@ class DummyStateManager(StateUpdateManager):
         self,
         attribute_hash: str,
         result: DeployReport,
-        state: state.ResourceState,
+        state: dto_resource_state.ResourceState,
         *,
         started: datetime.datetime,
         finished: datetime.datetime,
@@ -304,7 +311,7 @@ class DummyStateManager(StateUpdateManager):
     async def update_resource_intent(
         self,
         environment: UUID,
-        intent: dict[ResourceIdStr, tuple[state.ResourceState, state.ResourceIntent]],
+        intent: dict[ResourceIdStr, tuple[dto_resource_state.ResourceState, state.ResourceIntent]],
         update_blocked_state: bool,
         connection: Optional[Connection] = None,
     ) -> None:

@@ -24,8 +24,9 @@ import pytest
 
 from inmanta import const, data
 from inmanta.agent import executor
-from inmanta.deploy import persistence, state
+from inmanta.deploy import persistence
 from inmanta.dto.log import LogLine
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult, ResourceState
 from inmanta.resources import Id
 from inmanta.util import make_attribute_hash
 from utils import get_resource
@@ -397,10 +398,10 @@ async def test_list_actionlog(server, environment, client, cli, null_agent, clie
             changes={},
             change=const.Change.nochange,
         ),
-        state=state.ResourceState(
-            compliance=state.Compliance.NON_COMPLIANT,
-            last_handler_run=state.HandlerResult.FAILED,
-            blocked=state.Blocked.NOT_BLOCKED,
+        state=ResourceState(
+            compliance=Compliance.NON_COMPLIANT,
+            last_handler_run=HandlerResult.FAILED,
+            blocked=Blocked.NOT_BLOCKED,
             last_deployed=now,
             last_handler_run_compliant=False,
         ),
@@ -424,10 +425,10 @@ async def test_list_actionlog(server, environment, client, cli, null_agent, clie
             changes={},
             change=const.Change.nochange,
         ),
-        state=state.ResourceState(
-            compliance=state.Compliance.COMPLIANT,
-            last_handler_run=state.HandlerResult.SUCCESSFUL,
-            blocked=state.Blocked.NOT_BLOCKED,
+        state=ResourceState(
+            compliance=Compliance.COMPLIANT,
+            last_handler_run=HandlerResult.SUCCESSFUL,
+            blocked=Blocked.NOT_BLOCKED,
             last_deployed=now,
             last_handler_run_compliant=True,
         ),
@@ -490,10 +491,10 @@ async def test_show_messages_actionlog(server, environment, client, cli, null_ag
             changes={},
             change=const.Change.nochange,
         ),
-        state=state.ResourceState(
-            compliance=state.Compliance.COMPLIANT,
-            last_handler_run=state.HandlerResult.SUCCESSFUL,
-            blocked=state.Blocked.NOT_BLOCKED,
+        state=ResourceState(
+            compliance=Compliance.COMPLIANT,
+            last_handler_run=HandlerResult.SUCCESSFUL,
+            blocked=Blocked.NOT_BLOCKED,
             last_deployed=now,
             last_handler_run_compliant=True,
         ),
