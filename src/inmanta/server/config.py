@@ -105,8 +105,8 @@ db_singleton_lock_grace_period = Option(
     "may stay unanswered, e.g. because the server or the database is stalled, before the server shuts down. A "
     "closed connection or a read-only database shuts the server down right away. Must not be shorter than "
     ":inmanta.config:option:`database.singleton-lock-check-interval`. In an active/standby setup with automated "
-    "database failover, the grace period, the check interval and the shutdown time (up to 15 seconds) together must "
-    "be shorter than the time the standby server needs to acquire the lock after a failover.",
+    "database failover, the grace period, twice the check interval and the shutdown time (up to 15 seconds) together "
+    "must be shorter than the time the standby server needs to acquire the lock after a failover.",
     is_time,
 )
 

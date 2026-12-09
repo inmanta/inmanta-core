@@ -317,8 +317,9 @@ when the checks stay unanswered for :inmanta.config:option:`database.singleton-l
 
 After an automated database failover, the lock on the old master node has no effect on the new master node: the
 standby orchestrator can acquire the lock there as soon as the new master node is up. To make sure the old orchestrator
-has stopped by then, keep the sum of the grace period, the check interval and the shutdown time (up to 15 seconds)
-below the time the failover takes. For example, when the failover takes 30 seconds:
+has stopped by then, keep the sum of the grace period, twice the check interval and the shutdown time (up to 15
+seconds) below the time the failover takes: the last check before the server gives up can take a full interval to wait
+and another one to time out. For example, when the failover takes 30 seconds (10 + 2 x 2 + 15 = 29):
 
 .. code-block:: ini
 
