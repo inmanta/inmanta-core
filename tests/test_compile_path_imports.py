@@ -18,6 +18,7 @@ Contact: code@inmanta.com
 
 import subprocess
 import sys
+from collections.abc import Sequence
 
 import pytest
 
@@ -42,7 +43,20 @@ FORBIDDEN_ON_COMPILE_PATH = (
 )
 
 
-def forbidden_modules_loaded_by(entry_point: str) -> list[str]:
+# Packages that importing the CLI entry point must not load on top of the ones above. An executor does load them, when it
+# creates its client.
+#
+# inmanta.protocol.methods      the API method definitions, only needed once a client is created
+# inmanta.protocol.methods_v2   same, and it drags the graphql library with it
+# graphql                       only reachable through inmanta.protocol.methods_v2
+FORBIDDEN_ON_CLI_IMPORT = (
+    "inmanta.protocol.methods",
+    "inmanta.protocol.methods_v2",
+    "graphql",
+)
+
+
+def forbidden_modules_loaded_by(entry_point: str, forbidden: Sequence[str] = FORBIDDEN_ON_COMPILE_PATH) -> list[str]:
     """
     Import entry_point in a subprocess and return the forbidden packages that this loaded.
 
@@ -56,11 +70,7 @@ def forbidden_modules_loaded_by(entry_point: str) -> list[str]:
     )
     loaded: set[str] = set(result.stdout.split())
     assert entry_point in loaded, f"the subprocess did not import {entry_point}: {result.stderr}"
-    return [
-        package
-        for package in FORBIDDEN_ON_COMPILE_PATH
-        if any(module == package or module.startswith(f"{package}.") for module in loaded)
-    ]
+    return [package for package in forbidden if any(module == package or module.startswith(f"{package}.") for module in loaded)]
 
 
 @pytest.mark.parametrize("entry_point", ["inmanta.app", "inmanta.agent.forking_executor"])
@@ -78,3 +88,27 @@ def test_entry_point_does_not_load_the_database_or_the_server(entry_point: str) 
         " Something gained a module scope import of it; move that import into the function that needs it,"
         f" or under TYPE_CHECKING if it is only an annotation. See {__file__} for why each entry is listed."
     )
+
+
+def test_cli_entry_point_does_not_load_the_api_methods() -> None:
+    """
+    Importing the CLI entry point must not load the API method definitions: a client loads them when it is created.
+    """
+    found = forbidden_modules_loaded_by("inmanta.app", FORBIDDEN_ON_CLI_IMPORT)
+    assert not found, (
+        f"{', '.join(found)} is loaded by importing inmanta.app."
+        " Something gained a module scope import of it; move that import into the function that needs it."
+    )
+
+
+def test_client_loads_the_api_methods() -> None:
+    """
+    A client created in a process that only imported the CLI entry point can call the API methods of core.
+    """
+    script = (
+        "import inmanta.app; from inmanta import protocol;"
+        " client = protocol.Client('compiler');"
+        " assert callable(client.get_param) and callable(client.environment_list);"
+        " assert protocol.methods.get_param and protocol.methods_v2.environment_list"
+    )
+    subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)

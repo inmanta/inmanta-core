@@ -392,6 +392,16 @@ class VersionMatch(str, Enum):
     """
 
 
+def load_api_methods() -> None:
+    """
+    Register the API methods of core in MethodProperties.methods.
+
+    Not done when the protocol package is imported: the method definitions are expensive to import and a compile that
+    never talks to the server does not need them.
+    """
+    from inmanta.protocol import methods, methods_v2  # noqa: F401
+
+
 class MethodProperties(Generic[R]):
     """
     This class stores the information from a method definition

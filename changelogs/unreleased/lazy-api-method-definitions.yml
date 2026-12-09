@@ -1,0 +1,4 @@
+description: Speed up the start of the compiler by loading the API method definitions only when a client is created.
+change-type: patch
+destination-branches:
+  - master

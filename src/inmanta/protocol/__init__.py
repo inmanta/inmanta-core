@@ -53,12 +53,29 @@ The rest package contains all the code related to REST transport with Tornado, t
 
 # flake8: noqa: F401, F403
 
-from inmanta.protocol import methods, methods_v2
+import importlib
+from types import ModuleType
+from typing import TYPE_CHECKING
+
 from inmanta.protocol.auth.auth import decode_token, encode_token
 from inmanta.protocol.common import Response, Result, VersionMatch, gzipped_json, json_encode
 from inmanta.protocol.decorators import handle, method, typedmethod
 from inmanta.protocol.endpoints import Client, SyncClient, TypedClient
 from inmanta.protocol.websocket import Session, SessionEndpoint, SessionListener
+
+if TYPE_CHECKING:
+    from inmanta.protocol import methods, methods_v2
+
+# The modules with the API method definitions. They are expensive to import and a compile that never talks to the
+# server does not need them, so they are only imported on first use.
+_API_METHOD_MODULES = ("methods", "methods_v2")
+
+
+def __getattr__(name: str) -> ModuleType:
+    if name in _API_METHOD_MODULES:
+        return importlib.import_module(f"{__name__}.{name}")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "Response",

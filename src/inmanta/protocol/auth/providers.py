@@ -20,7 +20,7 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Mapping
 
 from inmanta import const
-from inmanta.protocol import common, exceptions, methods_v2
+from inmanta.protocol import common, exceptions
 from inmanta.protocol.auth import auth, policy_engine
 from inmanta.server import config as server_config
 
@@ -182,6 +182,9 @@ class PolicyEngineAuthorizationProvider(AuthorizationProvider):
         metadata: dict[str, object],
         call_args_dct: dict[str, object],
     ) -> None:
+        # Imported here to keep the API method definitions off the import path of the compiler.
+        from inmanta.protocol import methods_v2
+
         if method_properties.function == methods_v2.login:
             # On a login call the authorization is done using the provided username and password.
             # No need to authorize the token.

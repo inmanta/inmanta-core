@@ -1036,6 +1036,7 @@ def policy_engine_config_parser(parser: ArgumentParser, parent_parsers: abc.Sequ
 
 @command("policy-engine", help_msg="Policy-engine related operations", parser_config=policy_engine_config_parser)
 def policy_engine(options: argparse.Namespace) -> None:
+    common.load_api_methods()
     open_policy_agent_data = common.MethodProperties.get_open_policy_agent_data()
     print(json.dumps(open_policy_agent_data, indent=4, sort_keys=True))
 
