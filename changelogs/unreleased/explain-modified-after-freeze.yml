@@ -1,0 +1,5 @@
+description: "The `List modified after freeze` compiler error now explains why it happened and suggests how to fix the model."
+change-type: minor
+destination-branches: [master, iso9]
+sections:
+  feature: "{{description}}"
