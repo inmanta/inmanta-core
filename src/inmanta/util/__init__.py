@@ -640,13 +640,11 @@ def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnT
 
 
 @stable_api
-def protocol_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
+def to_jsonable(o: object) -> object:
     """
-    The API boundary encoder, extended with the values a compile produces: an Unknown is written as its marker string and
-    a reference is rejected. Use it as json.dumps default where the output must stay stable, e.g. for a hash with
-    sort_keys. Use to_json for anything else.
-
-    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
+    Convert o into a value json can encode. Use it as a json.dumps default hook. Covers the values that cross the API and
+    the values a compile produces: an Unknown is written as its marker string and a reference is rejected. A naive datetime
+    is taken to be UTC.
     """
     # Not at module scope: inmanta.references imports this module
     from inmanta.references import Reference
@@ -658,7 +656,7 @@ def protocol_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes
         # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
         raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
 
-    return api_boundary_json_encoder(o, tz_aware)
+    return api_boundary_json_encoder(o)
 
 
 _ANY_ADAPTER: pydantic.TypeAdapter[object] = pydantic.TypeAdapter(object)
@@ -1250,7 +1248,7 @@ def make_attribute_hash(resource_id: "ResourceId", attributes: Mapping[str, obje
     """
     character = json.dumps(
         {k: v for k, v in attributes.items() if k not in ["id", "requires", "provides", "version"]},
-        default=protocol_json_encoder,
+        default=to_jsonable,
         sort_keys=True,  # sort the keys for stable hashes when using dicts, see #5306
     )
     m = hashlib.md5()

@@ -1,0 +1,5 @@
+description: Add `inmanta.util.to_json` and `inmanta.util.to_jsonable`, so modules can move to them now. The other json encoders are deprecated in ISO10.
+change-type: minor
+destination-branches: [master, iso9]
+sections:
+  minor-improvement: "{{description}}"
