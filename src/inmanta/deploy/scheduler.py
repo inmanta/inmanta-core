@@ -38,12 +38,14 @@ from inmanta.agent import executor
 from inmanta.agent.code_manager import CodeManager
 from inmanta.const import HandlerResourceState
 from inmanta.data import Environment
-from inmanta.data.model import Discrepancy, ResourceDiffStatus, SchedulerStatusReport
 from inmanta.deploy import timers, work
 from inmanta.deploy.persistence import ToDbUpdateManager
 from inmanta.deploy.state import AgentStatus, Blocked, Compliance, HandlerResult, ModelState, ResourceIntent, ResourceState
 from inmanta.deploy.tasks import Deploy, DryRun, RefreshFact, Task
 from inmanta.deploy.work import TaskPriority
+from inmanta.dto.diff import ResourceDiffStatus
+from inmanta.dto.log import LogLine
+from inmanta.dto.scheduler import Discrepancy, SchedulerStatusReport
 from inmanta.protocol import Client
 from inmanta.resources import Id
 from inmanta.server.extensions import BoolFeature
@@ -1410,7 +1412,7 @@ class ResourceScheduler(TaskManager):
         if not self._compliance_reporting_feature_enabled and report.status is const.ResourceState.non_compliant:
             report.resource_state = const.HandlerResourceState.failed
             report.messages.append(
-                data.LogLine.log(
+                LogLine.log(
                     level=const.LogLevel.ERROR,
                     msg=(
                         "The handler reported the non_compliant state, but the compliance_reporting feature"
@@ -1539,7 +1541,7 @@ class ResourceScheduler(TaskManager):
                     # incorrect assumptions. If this happens, we mark it as unblocked and we trigger a warning.
                     state.blocked = Blocked.NOT_BLOCKED
 
-                    log_line: data.LogLine = self._get_temporarily_blocked_warning(deploy_intent)
+                    log_line: LogLine = self._get_temporarily_blocked_warning(deploy_intent)
                     # write to resource action (and scheduler) log
                     log_line.write_to_logger_for_resource(
                         agent=deploy_intent.intent.id.agent_name,
@@ -1633,7 +1635,7 @@ class ResourceScheduler(TaskManager):
                 force_deploy=True,
             )
 
-    def _get_temporarily_blocked_warning(self, deploy_intent: DeployIntent) -> data.LogLine:
+    def _get_temporarily_blocked_warning(self, deploy_intent: DeployIntent) -> LogLine:
         """
         Warn the user about a resource that was marked as TEMPORARILY_BLOCKED that deployed successfully. Does not actually log
         anything, only returns a log line object for the resource action log.
@@ -1649,7 +1651,7 @@ class ResourceScheduler(TaskManager):
             if dependency_state != const.ResourceState.deployed
         }
         if bad_dependencies:
-            return data.LogLine.log(
+            return LogLine.log(
                 logging.WARNING,
                 (
                     "Resource %(resource)s was expected to skip for dependencies but it deployed successfully."
@@ -1669,7 +1671,7 @@ class ResourceScheduler(TaskManager):
                 dependencies=", ".join(f"{r}: {state.name}" for r, state in bad_dependencies.items()),
             )
         else:
-            return data.LogLine.log(
+            return LogLine.log(
                 logging.WARNING,
                 (
                     "Inconsistent internal state for resource %(resource)s. The inmanta resource scheduler"

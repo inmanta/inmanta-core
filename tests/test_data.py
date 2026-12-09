@@ -32,9 +32,10 @@ from asyncpg import Connection, Pool
 import utils
 from inmanta import const, data
 from inmanta.const import AgentStatus, LogLevel
-from inmanta.data import model  # noqa
 from inmanta.data import ArgumentCollector, QueryType
 from inmanta.deploy import state
+from inmanta.dto import diff as dto_diff
+from inmanta.dto.log import LogLine
 from inmanta.resources import Id
 from inmanta.types import ResourceIdStr, ResourceVersionIdStr
 
@@ -1438,7 +1439,7 @@ async def test_resource_action_get_logs(init_dataclasses_and_load_schema):
             started=datetime.datetime.now().astimezone(),
         )
         await resource_action.insert()
-        resource_action.add_logs([data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=i)])
+        resource_action.add_logs([LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=i)])
         await resource_action.save()
 
     action_id = uuid.uuid4()
@@ -1453,7 +1454,7 @@ async def test_resource_action_get_logs(init_dataclasses_and_load_schema):
     )
     await resource_action.insert()
     times = datetime.datetime.now().astimezone()
-    resource_action.add_logs([data.LogLine.log(logging.WARNING, "warning version %(version)d", version=100, timestamp=times)])
+    resource_action.add_logs([LogLine.log(logging.WARNING, "warning version %(version)d", version=100, timestamp=times)])
     await resource_action.save()
 
     resource_actions = await data.ResourceAction.get_log(env.id, rv_id)
@@ -1529,7 +1530,7 @@ async def test_data_document_recursion(init_dataclasses_and_load_schema):
         action=const.ResourceAction.store,
         started=now,
         finished=now,
-        messages=[data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=2)],
+        messages=[LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=2)],
     )
     await ra.insert()
 
@@ -1668,7 +1669,7 @@ async def test_dryrun(init_dataclasses_and_load_schema):
         [
             data.DryRunResult(resource_id=resource_id, changes={"name": {"current": "a", "desired": "b"}}),
             data.DryRunResult(resource_id=other_resource_id, changes={"name": {"current": "c", "desired": "d"}}),
-            data.DryRunResult(resource_id=undefined_resource_id, changes={}, diff_status=model.ResourceDiffStatus.undefined),
+            data.DryRunResult(resource_id=undefined_resource_id, changes={}, diff_status=dto_diff.ResourceDiffStatus.undefined),
         ],
     )
     dryrun_summary = await data.DryRun.get_dryrun(env.id, dryrun.id)
@@ -1677,7 +1678,7 @@ async def test_dryrun(init_dataclasses_and_load_schema):
     assert await data.DryRun.get_results(dryrun.id) == [
         data.DryRunResult(resource_id=other_resource_id, changes={"name": {"current": "c", "desired": "d"}}),
         data.DryRunResult(resource_id=resource_id, changes={}),
-        data.DryRunResult(resource_id=undefined_resource_id, changes={}, diff_status=model.ResourceDiffStatus.undefined),
+        data.DryRunResult(resource_id=undefined_resource_id, changes={}, diff_status=dto_diff.ResourceDiffStatus.undefined),
     ]
 
     # Deleting a dry run deletes its results, and results that arrive after the delete are dropped
@@ -1951,7 +1952,7 @@ async def test_purge_log_and_diff(postgresql_client, init_dataclasses_and_load_s
 
         # ResourceAction 1
 
-        log_line_ra1 = data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=1)
+        log_line_ra1 = LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=1)
         action_id = uuid.uuid4()
         ra1 = data.ResourceAction(
             environment=env.id,
@@ -1975,7 +1976,7 @@ async def test_purge_log_and_diff(postgresql_client, init_dataclasses_and_load_s
         await res2.insert()
 
         # ResourceAction 2
-        log_line_ra2 = data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=2)
+        log_line_ra2 = LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=2)
         action_id = uuid.uuid4()
         ra2 = data.ResourceAction(
             environment=env.id,
@@ -2175,7 +2176,7 @@ async def test_query_resource_actions_simple(init_dataclasses_and_load_schema):
             started=motd_first_start_time + datetime.timedelta(minutes=offset),
         )
         await resource_action.insert()
-        resource_action.add_logs([data.LogLine.log(log_level, "Successfully stored version %(version)d", version=i)])
+        resource_action.add_logs([LogLine.log(log_level, "Successfully stored version %(version)d", version=i)])
         await resource_action.save()
 
     await make_file_resourceaction(version, log_level=LogLevel.WARNING)
@@ -2379,7 +2380,7 @@ async def test_query_resource_actions_non_unique_timestamps(init_dataclasses_and
         started=motd_first_start_time - datetime.timedelta(minutes=1),
     )
     await resource_action.insert()
-    resource_action.add_logs([data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=1)])
+    resource_action.add_logs([LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=1)])
     await resource_action.save()
 
     action_ids_with_the_same_timestamp = []
@@ -2395,7 +2396,7 @@ async def test_query_resource_actions_non_unique_timestamps(init_dataclasses_and
             started=motd_first_start_time,
         )
         await resource_action.insert()
-        resource_action.add_logs([data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=i)])
+        resource_action.add_logs([LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=i)])
         await resource_action.save()
     action_ids_with_the_same_timestamp = sorted(action_ids_with_the_same_timestamp, reverse=True)
     action_ids_with_increasing_timestamps = []
@@ -2411,7 +2412,7 @@ async def test_query_resource_actions_non_unique_timestamps(init_dataclasses_and
             started=motd_first_start_time + datetime.timedelta(minutes=i),
         )
         await resource_action.insert()
-        resource_action.add_logs([data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=i)])
+        resource_action.add_logs([LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=i)])
         await resource_action.save()
     action_ids_with_increasing_timestamps = action_ids_with_increasing_timestamps[::-1]
 

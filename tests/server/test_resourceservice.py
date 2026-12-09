@@ -25,8 +25,8 @@ import pytest
 import utils
 from inmanta import const, data, resources, util
 from inmanta.agent import executor
-from inmanta.data import model
 from inmanta.deploy import persistence, state
+from inmanta.dto import resource as dto_resource
 from inmanta.server import SLICE_RESOURCE
 from inmanta.types import ResourceIdStr, ResourceVersionIdStr
 
@@ -648,7 +648,9 @@ async def test_compliance_reporting_feature(
 
     resource_details = await client.resource_details(tid=environment, rid=rid_r1).value()
     expected_resource_state = (
-        model.ReleasedResourceState.non_compliant if compliance_reporting_enabled else model.ReleasedResourceState.failed
+        dto_resource.ReleasedResourceState.non_compliant
+        if compliance_reporting_enabled
+        else dto_resource.ReleasedResourceState.failed
     )
     assert resource_details.status is expected_resource_state
 

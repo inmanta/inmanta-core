@@ -16,6 +16,15 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import os
+
+if os.getenv("LOGFIRE_TOKEN") is None:
+    # Logfire registers a pydantic entry point plugin, which pydantic autoloads on the first BaseModel subclass. That
+    # pulls in logfire, opentelemetry and rich on every interpreter start, including every subprocess the tests spawn.
+    # Without a token none of it does anything, so disable that one plugin by its entry point name: other pydantic plugins
+    # still load. Must happen before the first pydantic model is created.
+    os.environ.setdefault("PYDANTIC_DISABLE_PLUGINS", "logfire-plugin")
+
 import asyncio
 import concurrent
 import copy
@@ -24,7 +33,6 @@ import datetime
 import json
 import logging
 import logging.config
-import os
 import pathlib
 import queue
 import random
@@ -86,11 +94,13 @@ from inmanta.agent.write_barier_executor import WriteBarierExecutorManager
 from inmanta.ast import CompilerException
 from inmanta.config import log_dir
 from inmanta.const import ResourceState
-from inmanta.data.model import AuthMethod, EnvSettingType, PipConfig
 from inmanta.data.schema import SCHEMA_VERSION_TABLE
 from inmanta.db import util as db_util
 from inmanta.db.util import PGRestore
 from inmanta.deploy import scheduler
+from inmanta.dto.auth import AuthMethod
+from inmanta.dto.environment import EnvSettingType
+from inmanta.dto.install import PipConfig
 from inmanta.env import ActiveEnv, LocalPackagePath, VirtualEnv, process_env, store_venv, swap_process_env
 from inmanta.export import ResourceDict, cfg_env, unknown_parameters
 from inmanta.logging import InmantaLoggerConfig
@@ -539,13 +549,11 @@ def get_type_of_column(postgresql_client) -> Callable[[], Awaitable[Optional[str
 @pytest.fixture(scope="function")
 def deactive_venv() -> ActiveEnv:
     snapshot = env.store_venv()
-    old_available_extensions = (
-        dict(InmantaBootloader.AVAILABLE_EXTENSIONS) if InmantaBootloader.AVAILABLE_EXTENSIONS is not None else None
-    )
     yield process_env
     snapshot.restore()
     loader.PluginModuleFinder.reset()
-    InmantaBootloader.AVAILABLE_EXTENSIONS = old_available_extensions
+    # The venv is back to what it was, so discovery will find the same extensions again.
+    inmanta.util.reset_available_extensions_cache()
 
 
 def reset_metrics():
@@ -585,7 +593,7 @@ def reset_all_objects():
     handler.Commander.reset()
     Project._project = None
     unknown_parameters.clear()
-    InmantaBootloader.AVAILABLE_EXTENSIONS = None
+    inmanta.util.reset_available_extensions_cache()
     V2ModuleBuilder.DISABLE_DEFAULT_ISOLATED_ENV_CACHED = False
     compiler.Finalizers.reset_finalizers()
     auth.AuthJWTConfig.reset()

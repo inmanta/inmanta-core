@@ -28,7 +28,7 @@ from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 from inmanta import data
 from inmanta.agent.config import agent_reconnect_delay, server_timeout
 from inmanta.data import ConfigurationModel, Scheduler
-from inmanta.data.model import DesiredStateLabel
+from inmanta.dto.desiredstate import DesiredStateLabel
 from inmanta.protocol import SessionEndpoint, methods
 from inmanta.server import SLICE_AGENT_MANAGER, config, protocol
 from inmanta.types import Apireturn

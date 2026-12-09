@@ -32,8 +32,9 @@ from inmanta.agent import executor
 from inmanta.agent.agent_new import Agent
 from inmanta.agent.code_manager import CodeManager, CouldNotResolveCode
 from inmanta.agent.in_process_executor import InProcessExecutorManager
-from inmanta.data import AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles, PipConfig
-from inmanta.data.model import InmantaModule as InmantaModuleDTO
+from inmanta.db.models import AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles
+from inmanta.dto.code import InmantaModule as InmantaModuleDTO
+from inmanta.dto.install import PipConfig
 from inmanta.protocol import Client
 from inmanta.server import SLICE_AGENT_MANAGER
 from inmanta.server.server import Server

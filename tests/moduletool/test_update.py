@@ -23,7 +23,7 @@ import pytest
 
 import inmanta.util
 from inmanta import env
-from inmanta.data.model import PipConfig
+from inmanta.dto.install import PipConfig
 from inmanta.env import LocalPackagePath
 from inmanta.module import InmantaModuleRequirement, ModuleV2Source
 from inmanta.moduletool import ProjectTool

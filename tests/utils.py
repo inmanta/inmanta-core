@@ -56,17 +56,13 @@ from inmanta import config, const, data, env, loader, module, protocol, util
 from inmanta.agent import config as cfg
 from inmanta.agent.code_manager import CodeManager
 from inmanta.agent.executor import EditableModuleInstall, ExecutorBlueprint, InmantaModuleInstallSpec
-from inmanta.data.model import (
-    LEGACY_PIP_DEFAULT,
-    AuthMethod,
-    InmantaModule,
-    ModuleFileMetadata,
-    PipConfig,
-    SchedulerStatusReport,
-)
 from inmanta.deploy import state
 from inmanta.deploy.scheduler import ResourceScheduler
 from inmanta.deploy.state import ResourceIntent
+from inmanta.dto.auth import AuthMethod
+from inmanta.dto.code import InmantaModule, ModuleFileMetadata
+from inmanta.dto.install import LEGACY_PIP_DEFAULT, PipConfig
+from inmanta.dto.scheduler import SchedulerStatusReport
 from inmanta.env import CommandRunner
 from inmanta.moduletool import BUILD_FILE_IGNORE_PATTERN, ModuleTool
 from inmanta.protocol import Client, SessionEndpoint, methods, methods_v2

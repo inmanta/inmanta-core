@@ -30,7 +30,7 @@ import pytest
 import inmanta.util
 from inmanta import compiler, const, env, loader, plugins, resources
 from inmanta.const import CF_CACHE_DIR
-from inmanta.data.model import PipConfig
+from inmanta.dto.install import PipConfig
 from inmanta.env import ConflictingRequirements, LocalPackagePath, PackageNotFound
 from inmanta.module import (
     DummyProject,

@@ -25,7 +25,7 @@ import pytest
 import inmanta.util
 from inmanta import env
 from inmanta.command import CLIException
-from inmanta.data.model import PipConfig
+from inmanta.dto.install import PipConfig
 from inmanta.module import ModuleV2, ModuleV2Source, Project, ProjectMetadata
 from inmanta.moduletool import ModuleTool
 from packaging.version import Version

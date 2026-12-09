@@ -32,8 +32,9 @@ import inmanta.protocol
 import inmanta.types
 from inmanta import const, data
 from inmanta.agent.agent_new import Agent
-from inmanta.data import CORE_SCHEMA_NAME, PACKAGE_WITH_UPDATE_FILES, model
+from inmanta.data import CORE_SCHEMA_NAME, PACKAGE_WITH_UPDATE_FILES
 from inmanta.data.schema import DBSchema
+from inmanta.dto import discovery as dto_discovery
 from inmanta.protocol import methods
 from inmanta.server import SLICE_COMPILER, SLICE_RESOURCE, SLICE_SERVER
 from inmanta.server.services.compilerservice import CompilerService
@@ -493,7 +494,7 @@ async def test_dump_db(
     await server.get_slice(SLICE_RESOURCE).discovered_resources_create_batch(
         env=env1,
         discovered_resources=[
-            model.DiscoveredResourceInput(
+            dto_discovery.DiscoveredResourceInput(
                 discovered_resource_id=inmanta.types.ResourceIdStr(rid),
                 values={},
                 discovery_resource_id="discovery::Discovery[discovery,name=discoverer]",
