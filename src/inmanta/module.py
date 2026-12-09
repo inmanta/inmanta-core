@@ -1843,8 +1843,8 @@ class Project(ModuleLike[ProjectMetadata]):
         LOGGER.info("The following modules are currently installed:")
         for mod in self.sorted_modules():
             assert isinstance(mod, ModuleV2)
-            path = f" ({mod.path})" if mod._is_editable_install else ""
-            LOGGER.info(f"  {mod.name}: {mod.version}{path}")
+            path = f" ({mod.path})" if mod.is_editable() else ""
+            LOGGER.info("  %s: %s%s", mod.name, mod.version, path)
 
     def add_module_requirement_persistent(self, requirement: InmantaModuleRequirement) -> None:
         # Update requirements.txt file

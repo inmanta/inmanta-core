@@ -8,6 +8,5 @@ destination-branches: [master]
 sections:
   upgrade-note: >-
     The `inmanta module v1tov2`, `inmanta module freeze`, `inmanta module status`, `inmanta module push` and
-    `inmanta module create --v1` commands are removed. To convert a V1 module to a V2 module, run
-    `inmanta module v1tov2` with inmanta-core 20 or older. Python code that calls `ModuleTool.create` must pass
+    `inmanta module create --v1` commands are removed. Python code that calls `ModuleTool.create` must pass
     `no_input` as a keyword argument.
