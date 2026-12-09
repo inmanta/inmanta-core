@@ -23,6 +23,7 @@ import gzip
 import importlib
 import inspect
 import io
+import json
 import logging
 import re
 import time
@@ -32,6 +33,7 @@ from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from datetime import datetime
 from enum import Enum
+from functools import partial
 from inspect import Parameter
 from typing import TYPE_CHECKING, Any, Generic, Iterator, Optional, Protocol, TypeVar, Union, cast, get_type_hints
 from urllib import parse
@@ -55,10 +57,6 @@ from inmanta.types import ArgumentTypes, BaseModel, DateTimeNormalizerModel, Han
 if TYPE_CHECKING:
     from inmanta.protocol.rest.client import RESTClient
 
-
-# Deprecated, use inmanta.util.to_json. Kept importable here because that is where they have always been part of the API.
-custom_json_encoder = util.protocol_json_encoder
-json_encode = util.json_encode
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -1165,6 +1163,17 @@ class UrlMethod:
 
 
 # Util functions
+def custom_json_encoder(o: object, tz_aware: bool = True) -> object:
+    """
+    A json.dumps default hook that encodes o like inmanta.util.to_json does.
+
+    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
+    """
+    if isinstance(o, datetime):
+        return util.datetime_iso_format(o, tz_aware=tz_aware)
+    return util.to_jsonable(o)
+
+
 def attach_warnings(code: int, value: Optional[JsonType], warnings: Optional[list[str]]) -> tuple[int, JsonType]:
     if value is None:
         value = {}
@@ -1173,6 +1182,12 @@ def attach_warnings(code: int, value: Optional[JsonType], warnings: Optional[lis
         warns = meta.setdefault("warnings", [])
         warns.extend(warnings)
     return code, value
+
+
+def json_encode(value: object, tz_aware: bool = True) -> str:
+    """Our json encode is able to also serialize other types than a dict."""
+    # see json_encode in tornado.escape
+    return json.dumps(value, default=partial(custom_json_encoder, tz_aware=tz_aware)).replace("</", "<\\/")
 
 
 def gzipped_json(value: JsonType) -> tuple[bool, bytes]:
