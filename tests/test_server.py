@@ -27,6 +27,7 @@ from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta, timezone
 from functools import partial
 
+import asyncpg
 import pytest
 from dateutil import parser
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
@@ -48,7 +49,7 @@ from inmanta.server import SLICE_AGENT_MANAGER, SLICE_ORCHESTRATION, SLICE_SERVE
 from inmanta.server import config as opt
 from inmanta.server.bootloader import InmantaBootloader
 from inmanta.server.protocol import ServerStartFailure
-from inmanta.server.services.databaseservice import PostgreSQLVersion
+from inmanta.server.services.databaseservice import DatabaseStatusChecker, PostgreSQLVersion
 from inmanta.types import ResourceIdStr, ResourceVersionIdStr
 from sqlalchemy import func, select
 from utils import insert_with_link_to_configuration_model, log_contains, log_doesnt_contain, make_inmanta_module, retry_limited
@@ -918,6 +919,82 @@ async def test_bootloader_connect_running_db(
 
     finally:
         await ibl.stop(timeout=20)
+
+
+async def test_collation_version_check(server_config, postgres_db, postgresql_client, caplog) -> None:
+    """
+    Verify that the database check before server start fails when the sort rules of the database's collation changed and
+    an index depends on them, and that it records the new version when no index does.
+
+    The database under test uses an ICU collation, because ICU is part of the PostgreSQL build, while a libc collation
+    such as en_US.UTF-8 requires that locale to be installed on the database server.
+    """
+    db_name = "inmanta_collation_check"
+    role = "inmanta_collation_check_user"
+    checker = DatabaseStatusChecker()
+
+    async def get_recorded_version() -> str:
+        return await postgresql_client.fetchval("SELECT datcollversion FROM pg_database WHERE datname = $1", db_name)
+
+    async def set_recorded_version(collation_version: str) -> None:
+        """
+        Pretend that the indexes were built with the given version of the collation.
+        """
+        await postgresql_client.execute(
+            "UPDATE pg_database SET datcollversion = $1 WHERE datname = $2", collation_version, db_name
+        )
+
+    await postgresql_client.execute(
+        f"CREATE DATABASE {db_name} LOCALE_PROVIDER icu ICU_LOCALE 'und' LOCALE 'C' TEMPLATE template0"
+    )
+    db_conn = await asyncpg.connect(
+        host=postgres_db.host, port=postgres_db.port, user=postgres_db.user, password=postgres_db.password, database=db_name
+    )
+    try:
+        config.Config.set("database", "name", db_name)
+        actual_version = await get_recorded_version()
+        assert actual_version is not None
+        await db_conn.execute("""
+            CREATE TABLE public.tab (c_key varchar COLLATE "C", key varchar, number integer);
+            CREATE INDEX tab_c_key_index ON public.tab (c_key);
+            CREATE INDEX tab_number_index ON public.tab (number);
+            CREATE INDEX tab_key_index ON public.tab (number, key);
+            """)
+
+        # Versions match
+        await checker.check_database_before_server_start()
+
+        # An index depends on the default collation
+        await set_recorded_version("0.1")
+        with pytest.raises(ServerStartFailure) as exc_info:
+            await checker.check_database_before_server_start()
+        message = str(exc_info.value)
+        assert f"The sort rules of the collation of database {db_name} changed from version 0.1 to {actual_version}" in message
+        assert "may no longer find some of their rows: public.tab_key_index." in message
+        assert f"`ALTER DATABASE {db_name} REFRESH COLLATION VERSION;`" in message
+        assert await get_recorded_version() == "0.1"
+
+        # Only indexes that compare bytewise or don't index text: a user that doesn't own the database can't record the
+        # new version
+        await db_conn.execute("DROP INDEX public.tab_key_index")
+        await postgresql_client.execute(f"CREATE ROLE {role} LOGIN PASSWORD 'pw'")
+        config.Config.set("database", "username", role)
+        config.Config.set("database", "password", "pw")
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            await checker.check_database_before_server_start()
+        assert f"user {role} can't record the new version" in caplog.text
+        assert await get_recorded_version() == "0.1"
+
+        # The owner records the new version
+        config.Config.set("database", "username", postgres_db.user)
+        config.Config.set("database", "password", postgres_db.password or "")
+        await checker.check_database_before_server_start()
+        assert await get_recorded_version() == actual_version
+    finally:
+        await db_conn.close()
+        await postgresql_client.execute(f"DROP DATABASE IF EXISTS {db_name}")
+        await postgresql_client.execute(f"DROP ROLE IF EXISTS {role}")
 
 
 async def test_bootloader_start_invalid_compatibility_file(tmp_path, server_config, postgres_db, caplog):
