@@ -274,6 +274,9 @@ their respective directories in ``/home/inmanta/mount/orchestrator``.
         Volume=/home/inmanta/mount/orchestrator/log:/var/log/inmanta:z
         Volume=/home/inmanta/mount/orchestrator/config:/etc/inmanta:z
 
+        [Service]
+        Restart=on-failure
+
 .. only:: iso
 
     .. code-block:: systemd
@@ -300,7 +303,13 @@ their respective directories in ``/home/inmanta/mount/orchestrator``.
         Volume=/home/inmanta/mount/orchestrator/log:/var/log/inmanta:z
         Volume=/home/inmanta/mount/orchestrator/config:/etc/inmanta:z
 
+        [Service]
+        Restart=on-failure
+
 Replace ``<db_username>`` and ``<db_password>`` with the username and password chosen in the ``inmanta-db.container`` file.
+
+The ``Restart=on-failure`` setting makes systemd restart the orchestrator when it stops with an error, for example when it
+shuts down because it lost the connection to its database.
 
 
 Step 2: Generate the systemd services
