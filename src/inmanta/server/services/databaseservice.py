@@ -272,6 +272,9 @@ class SingletonLock:
 
     # How often (in seconds) to verify the lock is still held while the server is running.
     MONITOR_INTERVAL: float = 5.0
+    # How long (in seconds) the lock check may go unanswered before the server gives up on the lock. A slow answer
+    # (a stalled event loop or database) does not mean the lock is lost: it is held as long as the connection is open.
+    UNANSWERED_GRACE_PERIOD: float = 60.0
 
     def __init__(self, *, host: str, port: int, username: str, password: Optional[str], database: str) -> None:
         self._host = host
@@ -349,14 +352,32 @@ class SingletonLock:
         self._monitor_task = asyncio.ensure_future(self._monitor())
 
     async def _monitor(self) -> None:
+        loop = asyncio.get_running_loop()
+        last_answer = loop.time()
         try:
             while True:
                 await asyncio.sleep(self.MONITOR_INTERVAL)
-                if not await self._still_holding_lock():
+                try:
+                    holding = await self._still_holding_lock()
+                    last_answer = loop.time()
+                except TimeoutError:
+                    unanswered = loop.time() - last_answer
+                    if unanswered < self.UNANSWERED_GRACE_PERIOD:
+                        LOGGER.warning(
+                            "The database singleton lock check got no answer for %.0f seconds. The server shuts down "
+                            "if it gets no answer for %.0f seconds.",
+                            unanswered,
+                            self.UNANSWERED_GRACE_PERIOD,
+                        )
+                        continue
+                    LOGGER.warning("Database singleton lock health check failed.", exc_info=True)
+                    holding = False
+                if not holding:
                     LOGGER.critical(
-                        "Lost the database singleton lock: the connection to the database dropped or the "
-                        "database became read-only. Another server may become active, so this server must "
-                        "shut down to avoid corrupting the database."
+                        "Lost the database singleton lock: the connection to the database dropped, the database "
+                        "became read-only or it did not answer for %.0f seconds. Another server may become active, "
+                        "so this server must shut down to avoid corrupting the database.",
+                        self.UNANSWERED_GRACE_PERIOD,
                     )
                     self._signal_lock_lost()
                     return
@@ -371,6 +392,8 @@ class SingletonLock:
         """
         A session-level advisory lock cannot be stolen, so as long as our connection is alive, on the
         primary, we still hold it.
+
+        :raises TimeoutError: The database did not answer in time, so it is unknown whether the lock is still held.
         """
         connection = self._connection
         if connection is None or connection.is_closed():
@@ -380,6 +403,8 @@ class SingletonLock:
                 connection.fetchval("SELECT pg_is_in_recovery()"), timeout=self.MONITOR_INTERVAL
             )
             return not in_recovery
+        except TimeoutError:
+            raise
         except Exception:
             LOGGER.warning("Database singleton lock health check failed.", exc_info=True)
             return False

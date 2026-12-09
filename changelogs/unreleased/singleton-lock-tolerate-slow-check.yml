@@ -1,0 +1,6 @@
+---
+description: The server no longer shuts down when a single database singleton lock check is slow.
+change-type: patch
+destination-branches: [master, iso9]
+sections:
+  bugfix: "{{description}}"

@@ -108,6 +108,44 @@ async def test_singleton_lock_monitor_detects_loss(postgres_db, database_name):
         await lock.stop()
 
 
+async def test_singleton_lock_monitor_tolerates_slow_check(postgres_db, database_name, monkeypatch):
+    """
+    A lock check that gets no answer in time, e.g. because the event loop or the database is stalled, does not mean
+    the lock is lost. The monitor only gives up after the grace period.
+    """
+    lock = make_lock(postgres_db, database_name)
+    lock_lost = asyncio.Event()
+    try:
+        await lock.acquire(wait_time=0)
+        assert lock._connection is not None
+        monkeypatch.setattr(lock, "MONITOR_INTERVAL", 0.1)
+        monkeypatch.setattr(lock, "UNANSWERED_GRACE_PERIOD", 1.0)
+        stalled = True
+        connection_class = type(lock._connection)
+        fetchval = connection_class.fetchval
+
+        async def maybe_stalled_fetchval(self, *args: object, **kwargs: object) -> object:
+            if stalled:
+                await asyncio.sleep(10)
+            return await fetchval(self, *args, **kwargs)
+
+        # Connection objects have slots, so patch the class.
+        monkeypatch.setattr(connection_class, "fetchval", maybe_stalled_fetchval)
+        lock.start_monitor(on_lock_lost=lock_lost.set)
+
+        # Unanswered checks within the grace period keep the server running.
+        await asyncio.sleep(0.5)
+        stalled = False
+        await asyncio.sleep(0.5)
+        assert not lock_lost.is_set()
+
+        # Checks that stay unanswered past the grace period make the server give up on the lock.
+        stalled = True
+        await asyncio.wait_for(lock_lost.wait(), timeout=5)
+    finally:
+        await lock.stop()
+
+
 async def test_server_refuses_to_start_when_lock_is_held(server_config, postgres_db, database_name, hard_clean_db):
     """
     A full server refuses to start (with singleton_lock_wait_time=0) when another instance already holds the
