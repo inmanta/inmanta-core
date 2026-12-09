@@ -123,7 +123,7 @@ class LogLine(BaseModel):
         # represent but pickle cannot, such as a type from handler code that is only imported on one side of the wire,
         # survive the round trip.
         # The json is carried inside a dict because pydantic types __getstate__ as returning one.
-        return {"json": util.json_encode(self.to_dict())}
+        return {"json": util.to_json(self.to_dict()).decode()}
 
     def __setstate__(self, state: Mapping[str, object]) -> None:
         encoded = state["json"]
