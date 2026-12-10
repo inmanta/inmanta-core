@@ -150,7 +150,11 @@ class Session:
         return _SessionClient(self.websocket_protocol)
 
     def get_typed_client(self) -> endpoints.TypedClient:
-        """Get a typed client to communicate with the endpoint on the other side of the session."""
+        """
+        Get a typed client to communicate with the endpoint on the other side of the session.
+
+        Deprecated: use get_client and `client.method_call().value()` instead.
+        """
         return _TypedSessionClient(self.websocket_protocol)
 
     async def close_connection(self) -> None:
