@@ -16,4 +16,15 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
-from .services.compilerservice import *  # noqa: F401, F403
+from typing import TYPE_CHECKING
+
+from inmanta.warnings import deprecated_import_location
+
+if TYPE_CHECKING:
+    from inmanta.server.services.compilerservice import *  # noqa: F401, F403
+else:
+    __getattr__ = deprecated_import_location(
+        __name__,
+        {},
+        moved_module="inmanta.server.services.compilerservice",
+    )

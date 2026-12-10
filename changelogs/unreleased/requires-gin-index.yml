@@ -1,0 +1,5 @@
+---
+description: "Add a GIN index on the requires relationships of the resources, so that the check for dangling requires relationships in a partial export no longer reads the requires relationships of every resource in the model."
+change-type: patch
+destination-branches: [master, iso9]
+sections: {}

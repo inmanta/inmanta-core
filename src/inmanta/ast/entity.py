@@ -44,7 +44,8 @@ from inmanta.ast import (
 from inmanta.ast.statements.generator import SubConstructor
 from inmanta.ast.type import Any as inm_Any
 from inmanta.ast.type import Float, NamedType, NullableType, Type
-from inmanta.execute.runtime import Instance, QueueScheduler, Resolver, ResultVariable, dataflow
+from inmanta.execute import dataflow
+from inmanta.execute.runtime import Instance, QueueScheduler, Resolver, ResultVariable
 from inmanta.execute.util import AnyType, NoneValue, Unknown
 from inmanta.references import AttributeReference, PrimitiveTypes, Reference
 from inmanta.types import DataclassProtocol

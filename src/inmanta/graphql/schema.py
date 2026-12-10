@@ -28,8 +28,8 @@ import inmanta.db.models as models
 import strawberry
 from inmanta import data
 from inmanta.data import get_session, get_session_factory
-from inmanta.deploy import state
 from inmanta.dto import environment as dto_environment
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult
 from sqlakeyset import Marker, Page, unserialize_bookmark
 from sqlakeyset.asyncio import select_page
 from sqlalchemy import Boolean, Row, Select, SQLColumnExpression, UnaryExpression, and_, func, not_, select, true
@@ -778,9 +778,9 @@ class CoreResourceFilter(ResourceFilterABC):
     resource_id_value: StrFilter | None = strawberry.UNSET
     agent: StrFilter | None = strawberry.UNSET
     purged: bool | None = strawberry.UNSET
-    blocked: EnumFilter[state.Blocked] | None = strawberry.UNSET
-    compliance: EnumFilter[state.Compliance] | None = strawberry.UNSET
-    last_handler_run: EnumFilter[state.HandlerResult] | None = strawberry.UNSET
+    blocked: EnumFilter[Blocked] | None = strawberry.UNSET
+    compliance: EnumFilter[Compliance] | None = strawberry.UNSET
+    last_handler_run: EnumFilter[HandlerResult] | None = strawberry.UNSET
     is_deploying: bool | None = strawberry.UNSET
     model_version: int | None = strawberry.UNSET
 

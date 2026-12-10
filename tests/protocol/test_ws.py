@@ -23,7 +23,7 @@ import uuid
 
 from inmanta import config as inmanta_config_mod
 from inmanta import const
-from inmanta.protocol import SessionEndpoint, handle, typedmethod, websocket
+from inmanta.protocol import SessionEndpoint, common, handle, typedmethod, websocket
 from inmanta.protocol.auth.decorators import auth
 from inmanta.server.config import AuthorizationProviderName
 from inmanta.server.protocol import Server, ServerSlice
@@ -401,7 +401,7 @@ async def test_ws_pending_futures_resolved_on_disconnect(inmanta_config: object,
         # to call the agent. The agent has pending futures on its decoder.
         # Instead, let's directly put a pending future in the agent's _replies dict
         # to simulate an in-flight RPC call.
-        pending_future: asyncio.Future[websocket.common.Result] = asyncio.Future()
+        pending_future: asyncio.Future[common.Result] = asyncio.Future()
         fake_reply_id = uuid.uuid4()
         agent._replies[fake_reply_id] = pending_future
 
@@ -503,7 +503,7 @@ async def test_ws_old_session_closed_on_reconnect(inmanta_config: object, server
         assert not old_session.is_closed()
 
         # Also inject a pending future to verify it gets cleaned up (D2 interaction with D4)
-        pending_future: asyncio.Future[websocket.common.Result] = asyncio.Future()
+        pending_future: asyncio.Future[common.Result] = asyncio.Future()
         agent._replies[uuid.uuid4()] = pending_future
 
         agent.events.clear()
