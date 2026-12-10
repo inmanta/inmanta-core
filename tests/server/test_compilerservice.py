@@ -53,7 +53,8 @@ from inmanta.env import PythonEnvironment, VirtualEnv
 from inmanta.export import cfg_env
 from inmanta.protocol.auth import auth
 from inmanta.protocol.common import Result
-from inmanta.server import SLICE_COMPILER, SLICE_SERVER, protocol
+from inmanta.protocol.endpoints import Client
+from inmanta.server import SLICE_COMPILER, SLICE_SERVER
 from inmanta.server.bootloader import InmantaBootloader
 from inmanta.server.protocol import Server
 from inmanta.server.services.compilerservice import CompilerService, CompileRun, CompileStateListener
@@ -620,7 +621,7 @@ def unauthenticated_git_repo() -> abc.Iterator[str]:
 @pytest.mark.slowtest
 @pytest.mark.parametrize("no_agent", [True])
 async def test_compile_runner_clone_auth_failure(
-    server: Server, client: protocol.Client, tmpdir: py.path.local, unauthenticated_git_repo: str
+    server: Server, client: Client, tmpdir: py.path.local, unauthenticated_git_repo: str
 ) -> None:
     """
     When cloning a repository that requires authentication and no credentials are available, git must
@@ -723,7 +724,7 @@ def netrc_authenticated_git_repo(tmp_path_factory) -> abc.Iterator[tuple[str, st
 @pytest.mark.parametrize("no_agent", [True])
 async def test_compile_runner_clone_with_netrc(
     server: Server,
-    client: protocol.Client,
+    client: Client,
     tmpdir: py.path.local,
     monkeypatch: pytest.MonkeyPatch,
     netrc_authenticated_git_repo: tuple[str, str],
@@ -1715,7 +1716,7 @@ async def server_with_frequent_cleanups(server_pre_start, server_config, async_f
 
 @pytest.fixture(scope="function")
 def client_for_cleanup(server_with_frequent_cleanups):
-    client = protocol.Client("client")
+    client = Client("client")
     yield client
 
 

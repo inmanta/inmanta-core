@@ -25,16 +25,17 @@ from dataclasses import is_dataclass
 from types import TracebackType
 from typing import TYPE_CHECKING, Callable, ContextManager, Optional, Self, Union
 
-# Keep UnsetException and UnknownException in place for backward compat with <iso8
-from inmanta import references
-from inmanta.ast import UnsetException  # noqa F401
-from inmanta.ast import Location, NotFoundException, RuntimeException, UnexpectedReference, UnknownException
+from inmanta import ast, references
+from inmanta.ast import Location, NotFoundException, RuntimeException, UnexpectedReference
 from inmanta.execute.util import NoneValue, Unknown
 from inmanta.stable_api import stable_api
 from inmanta.types import PrimitiveTypes
 from inmanta.util import JSONSerializable
+from inmanta.warnings import deprecated_import_location
 
 if TYPE_CHECKING:
+    from inmanta.ast import UnknownException as UnknownException  # noqa: F401
+    from inmanta.ast import UnsetException as UnsetException  # noqa: F401
     from inmanta.ast.entity import Entity
     from inmanta.ast.type import Type as inm_Type
     from inmanta.execute.runtime import Instance, QueueScheduler, Resolver
@@ -42,6 +43,13 @@ if TYPE_CHECKING:
     TypeResolver = Callable[[type[object]], inm_Type]
 else:
     TypeResolver = object
+    __getattr__ = deprecated_import_location(
+        __name__,
+        {
+            "UnknownException": "inmanta.ast",
+            "UnsetException": "inmanta.ast",
+        },
+    )
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -288,7 +296,7 @@ class DynamicProxy:
             return None
 
         if isinstance(value, Unknown):
-            raise UnknownException(value)
+            raise ast.UnknownException(value)
 
         if isinstance(value, (str, tuple, int, float, bool)):
             return value

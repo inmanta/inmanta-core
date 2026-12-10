@@ -30,7 +30,7 @@ from collections import defaultdict
 from collections.abc import Set
 from concurrent import futures
 from re import Pattern
-from typing import Optional, cast
+from typing import TYPE_CHECKING, Optional, cast
 
 import asyncpg
 from asyncpg import StringDataRightTruncationError
@@ -67,12 +67,21 @@ from inmanta.server import (
 from inmanta.server import config as server_config
 from inmanta.server import protocol
 from inmanta.server.server import Server
-from inmanta.server.services import orchestrationservice, resourceservice
-from inmanta.server.services.environmentlistener import (  # These were moved from this module, important to keep them in place
-    EnvironmentAction,
-    EnvironmentListener,
-)
+from inmanta.server.services import environmentlistener, orchestrationservice, resourceservice
 from inmanta.types import Apireturn, JsonType, Warnings
+from inmanta.warnings import deprecated_import_location
+
+if TYPE_CHECKING:
+    from inmanta.server.services.environmentlistener import EnvironmentAction as EnvironmentAction  # noqa: F401
+    from inmanta.server.services.environmentlistener import EnvironmentListener as EnvironmentListener  # noqa: F401
+else:
+    __getattr__ = deprecated_import_location(
+        __name__,
+        {
+            "EnvironmentAction": "inmanta.server.services.environmentlistener",
+            "EnvironmentListener": "inmanta.server.services.environmentlistener",
+        },
+    )
 
 LOGGER = logging.getLogger(__name__)
 
@@ -92,7 +101,7 @@ class EnvironmentService(protocol.ServerSlice):
     autostarted_agent_manager: "agentmanager.AutostartedAgentManager"
     orchestration_service: "orchestrationservice.OrchestrationService"
     resource_service: "resourceservice.ResourceService"
-    listeners: dict[EnvironmentAction, list[EnvironmentListener]]
+    listeners: dict[environmentlistener.EnvironmentAction, list[environmentlistener.EnvironmentListener]]
     # environment_state_operation_lock is to prevent concurrent execution of
     # operations that modify the state of an environment, such as halting, resuming, or deleting.
     # This lock helps prevent race conditions and ensures that state changes are carried out in a safe and
@@ -133,7 +142,8 @@ class EnvironmentService(protocol.ServerSlice):
         # Register the compiler service here to the environment service listener. Registering it within the compiler service
         # would result in a circular dependency between the environment slice and the compiler service slice.
         self.register_listener_for_multiple_actions(
-            self.server_slice.compiler, {EnvironmentAction.cleared, EnvironmentAction.deleted}
+            self.server_slice.compiler,
+            {environmentlistener.EnvironmentAction.cleared, environmentlistener.EnvironmentAction.deleted},
         )
 
     async def start(self) -> None:
@@ -321,7 +331,7 @@ class EnvironmentService(protocol.ServerSlice):
             original_env = env.to_dto()
             await env.set(key, value)
             warnings = await self._setting_change(env, key)
-            await self.notify_listeners(EnvironmentAction.updated, env.to_dto(), original_env)
+            await self.notify_listeners(environmentlistener.EnvironmentAction.updated, env.to_dto(), original_env)
             return attach_warnings(200, None, warnings)
         except KeyError:
             raise NotFound()
@@ -344,7 +354,7 @@ class EnvironmentService(protocol.ServerSlice):
             original_env = env.to_dto()
             await env.unset(key)
             warnings = await self._setting_change(env, key)
-            await self.notify_listeners(EnvironmentAction.updated, env.to_dto(), original_env)
+            await self.notify_listeners(environmentlistener.EnvironmentAction.updated, env.to_dto(), original_env)
             return attach_warnings(200, None, warnings)
         except KeyError:
             raise NotFound()
@@ -401,7 +411,7 @@ class EnvironmentService(protocol.ServerSlice):
             await env.insert()
         except StringDataRightTruncationError:
             raise BadRequest("Maximum size of the icon data url or the description exceeded")
-        await self.notify_listeners(EnvironmentAction.created, env.to_dto())
+        await self.notify_listeners(environmentlistener.EnvironmentAction.created, env.to_dto())
         await self._enable_schedules(env)
         return env.to_dto()
 
@@ -467,7 +477,7 @@ class EnvironmentService(protocol.ServerSlice):
             await env.update_fields(connection=None, **fields)
         except StringDataRightTruncationError:
             raise BadRequest("Maximum size of the icon data url or the description exceeded")
-        await self.notify_listeners(EnvironmentAction.updated, env.to_dto(), original_env)
+        await self.notify_listeners(environmentlistener.EnvironmentAction.updated, env.to_dto(), original_env)
         return env.to_dto()
 
     @handle(methods_v2.environment_get, environment_id="id", api_version=2)
@@ -517,7 +527,7 @@ class EnvironmentService(protocol.ServerSlice):
                 await self._delete_environment_dir(environment_id)
                 await env.delete_cascade(connection=connection)
 
-            await self.notify_listeners(EnvironmentAction.deleted, env.to_dto())
+            await self.notify_listeners(environmentlistener.EnvironmentAction.deleted, env.to_dto())
 
     @handle(methods_v2.environment_clear, env="id")
     async def environment_clear(self, env: data.Environment) -> None:
@@ -547,7 +557,7 @@ class EnvironmentService(protocol.ServerSlice):
                 await self._delete_environment_dir(env.id)
                 await env.clear(connection=connection)
 
-                await self.notify_listeners(EnvironmentAction.cleared, env.to_dto())
+                await self.notify_listeners(environmentlistener.EnvironmentAction.cleared, env.to_dto())
 
                 if not initial_halted_state:
                     # Make sure to restore the environment to its initial state
@@ -665,7 +675,7 @@ class EnvironmentService(protocol.ServerSlice):
             result: ReturnValue[None] = ReturnValue(response=None)
             if warnings:
                 result.add_warnings(warnings)
-            await self.notify_listeners(EnvironmentAction.updated, env.to_dto(), original_env)
+            await self.notify_listeners(environmentlistener.EnvironmentAction.updated, env.to_dto(), original_env)
             return result
         except KeyError:
             raise NotFound()
@@ -698,7 +708,7 @@ class EnvironmentService(protocol.ServerSlice):
             result: ReturnValue[None] = ReturnValue(response=None)
             if warnings:
                 result.add_warnings(warnings)
-            await self.notify_listeners(EnvironmentAction.updated, env.to_dto(), original_env)
+            await self.notify_listeners(environmentlistener.EnvironmentAction.updated, env.to_dto(), original_env)
             return result
         except KeyError:
             raise NotFound()
@@ -710,7 +720,7 @@ class EnvironmentService(protocol.ServerSlice):
         await env.set_protected_environment_settings(protected_settings=settings, protected_by=protected_by)
 
     def register_listener_for_multiple_actions(
-        self, current_listener: EnvironmentListener, actions: Set[EnvironmentAction]
+        self, current_listener: environmentlistener.EnvironmentListener, actions: Set[environmentlistener.EnvironmentAction]
     ) -> None:
         """
             Should only be called during pre-start
@@ -720,7 +730,9 @@ class EnvironmentService(protocol.ServerSlice):
         for action in actions:
             self.register_listener(current_listener, action)
 
-    def register_listener(self, current_listener: EnvironmentListener, action: EnvironmentAction) -> None:
+    def register_listener(
+        self, current_listener: environmentlistener.EnvironmentListener, action: environmentlistener.EnvironmentAction
+    ) -> None:
         """
             Should only be called during pre-start
         :param current_listener: The listener to register
@@ -728,7 +740,9 @@ class EnvironmentService(protocol.ServerSlice):
         """
         self.listeners[action].append(current_listener)
 
-    def remove_listener(self, action: EnvironmentAction, current_listener: EnvironmentListener) -> None:
+    def remove_listener(
+        self, action: environmentlistener.EnvironmentAction, current_listener: environmentlistener.EnvironmentListener
+    ) -> None:
         self.listeners[action].remove(current_listener)
 
     async def _delete_environment_dir(self, environment_id: uuid.UUID) -> None:
@@ -762,19 +776,19 @@ class EnvironmentService(protocol.ServerSlice):
 
     async def notify_listeners(
         self,
-        action: EnvironmentAction,
+        action: environmentlistener.EnvironmentAction,
         updated_env: Environment,
         original_env: Optional[Environment] = None,
     ) -> None:
         for current_listener in self.listeners[action]:
             try:
-                if action == EnvironmentAction.created:
+                if action == environmentlistener.EnvironmentAction.created:
                     await current_listener.environment_action_created(updated_env)
-                if action == EnvironmentAction.deleted:
+                if action == environmentlistener.EnvironmentAction.deleted:
                     await current_listener.environment_action_deleted(updated_env)
-                if action == EnvironmentAction.cleared:
+                if action == environmentlistener.EnvironmentAction.cleared:
                     await current_listener.environment_action_cleared(updated_env)
-                if action == EnvironmentAction.updated and original_env:
+                if action == environmentlistener.EnvironmentAction.updated and original_env:
                     await current_listener.environment_action_updated(updated_env, original_env)
             except Exception:
                 LOGGER.warning("Notifying listener of %s failed with the following exception", action.value, exc_info=True)

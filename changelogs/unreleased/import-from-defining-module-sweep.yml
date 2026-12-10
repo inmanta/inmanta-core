@@ -1,0 +1,4 @@
+description: Import names from the module that defines them throughout core and its tests, and declare the public names of inmanta.vendor.pyformance.
+change-type: patch
+destination-branches:
+  - master
