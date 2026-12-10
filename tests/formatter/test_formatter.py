@@ -427,3 +427,35 @@ def test_config_from_pyproject(tmp_path) -> None:
     pyproject.write_text("[tool.inmanta-format]\nline-lenght = 80\n")
     with pytest.raises(pydantic.ValidationError):
         FormatConfig.from_pyproject(str(pyproject))
+
+
+def test_list_comprehension_with_expanded_element():
+    """A comprehension whose element is expanded puts the brackets and the for clause on their own lines."""
+    source = (
+        "demotrunk = [\n"
+        "    fs::File(\n"
+        "        host=self.host,\n"
+        '        path=f"/etc/NetworkManager/system-connections/{name}.nmconnection",\n'
+        "        purged=true,\n"
+        "    )\n"
+        '    for name in ["br-demotrunk", "bond0.200"]\n'
+        "]\n"
+    )
+    assert format_string(source) == source
+
+
+def test_list_comprehension_short_stays_compact():
+    source = "x = [\n    a.name\n    for a in b\n]\n"
+    assert format_string(source) == "x = [a.name for a in b]\n"
+
+
+def test_list_comprehension_too_long_is_split():
+    source = "x = [std::replace(item.name, 'a', 'b') for item in self.some_relation if item.enabled and item.name != 'x']\n"
+    expected = (
+        "x = [\n"
+        '    std::replace(item.name, "a", "b")\n'
+        "    for item in self.some_relation\n"
+        '    if item.enabled and item.name != "x"\n'
+        "]\n"
+    )
+    assert format_string(source, config=FormatConfig(line_length=60)) == expected

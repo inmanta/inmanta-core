@@ -1221,6 +1221,7 @@ class CSTPrinter:
             "function_call",
             "function_call_err_dot",
             "list_def",
+            "list_comprehension",
             "map_def",
             "primary",
             "in_expr",
@@ -1229,7 +1230,10 @@ class CSTPrinter:
     )
 
     def _should_force_expand(self, node: Tree[Token]) -> bool:
-        """Check if a magic trailing comma forces multi-line expansion."""
+        """Check if a magic trailing comma forces multi-line expansion.
+
+        A comprehension expands when its element does, so its brackets and clauses get their own lines.
+        """
         if node.data == "constructor":
             param_tree = self._subtrees(node)[1]
             return self._has_trailing_comma(param_tree) and bool(self._subtrees(param_tree))
@@ -1242,6 +1246,9 @@ class CSTPrinter:
         if node.data == "map_def":
             pair_list = self._subtrees(node)[0]
             return self._has_trailing_comma(pair_list) and bool(self._subtrees(pair_list))
+        if node.data == "list_comprehension":
+            element = self._subtrees(node)[0]
+            return element.data in self._EXPANDABLE and self._should_force_expand(element)
         return False
 
     def _try_expand(self, node: Tree[Token], indent_level: int) -> str | None:
@@ -1425,6 +1432,27 @@ class CSTPrinter:
             lines.append(f"{inner}{elem},{tc}")
             prev_end = item_end or prev_end
         lines.append(f"{close}]")
+        return "\n".join(lines)
+
+    def _expand_list_comprehension(self, tree: Tree[Token], indent_level: int) -> str:
+        """Expand a comprehension: the element and each for and if clause on their own line."""
+        element, *clauses = self._subtrees(tree)
+        inner = self._indent_str(indent_level + 1)
+        elem = self._format_expr_compact(element)
+        if isinstance(element, Tree) and (
+            self._should_force_expand(element) or len(inner) + len(elem) > self._config.line_length
+        ):
+            expanded = self._try_expand(element, indent_level + 1)
+            if expanded is not None:
+                elem = expanded
+        lines = ["[", f"{inner}{elem}"]
+        for clause in clauses:
+            clause_expr = self._format_expr_compact(self._subtrees(clause)[0])
+            if clause.data == "for_clause":
+                lines.append(f"{inner}for {self._require_token(clause, 'ID')} in {clause_expr}")
+            else:
+                lines.append(f"{inner}if {clause_expr}")
+        lines.append(f"{self._indent_str(indent_level)}]")
         return "\n".join(lines)
 
     def _expand_map_def(self, tree: Tree[Token], indent_level: int) -> str:
