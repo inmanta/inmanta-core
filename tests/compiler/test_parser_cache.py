@@ -238,3 +238,41 @@ def test_cache_filename_includes_backend(tmp_path):
     assert ply_path != lark_path
     assert ".ply." in os.path.basename(ply_path)
     assert ".lark." in os.path.basename(lark_path)
+
+
+def test_grammar_cache_location(tmp_path, monkeypatch):
+    """The grammar cache lives next to the parser module, or in the project when that directory is read-only."""
+    from inmanta.parser import lark_parser
+
+    module_dir = tmp_path / "module"
+    module_dir.mkdir()
+    monkeypatch.setattr(lark_parser, "_MODULE_GRAMMAR_CACHE", str(module_dir / "lark_grammar.cache"))
+    (tmp_path / "project").mkdir()
+    lark_parser.attach_to_project(str(tmp_path / "project"))
+    try:
+        assert lark_parser._grammar_cache_file() == str(module_dir / "lark_grammar.cache")
+        module_dir.chmod(0o500)
+        assert lark_parser._grammar_cache_file() == str(tmp_path / "project" / ".cfcache" / "lark_grammar.cache")
+    finally:
+        module_dir.chmod(0o700)
+        lark_parser.detach_from_project()
+    module_dir.chmod(0o500)
+    try:
+        assert lark_parser._grammar_cache_file() is None
+    finally:
+        module_dir.chmod(0o700)
+
+
+def test_grammar_cache_roundtrip(tmp_path, monkeypatch):
+    """The first parser writes the grammar cache, the next one loads it and parses the same."""
+    from inmanta.parser import lark_parser
+
+    cache_file = tmp_path / "lark_grammar.cache"
+    monkeypatch.setattr(lark_parser, "_MODULE_GRAMMAR_CACHE", str(cache_file))
+    ns = make_namespace("test")
+    results: list[str] = []
+    for _ in range(2):
+        monkeypatch.setattr(lark_parser, "_parser", None)
+        results.append(repr(lark_parser.base_parse(ns, "test.cf", "entity A:\n  string x = 'a'\nend\nx = A(x='b')")))
+        assert cache_file.exists()
+    assert results[0] == results[1]
