@@ -330,7 +330,7 @@ async def test_resource_update(postgresql_client, client, clienthelper, server, 
     )
     assert res.code == 200
 
-    result = await client.release_version(environment, version, False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Start the deploy
@@ -1037,7 +1037,7 @@ async def test_get_resource_actions(postgresql_client, client, clienthelper, ser
     )
     assert res.code == 200
 
-    result = await client.release_version(environment, version, False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     resource_ids_nochange = [x["id"] for x in resources[0:-1]]
@@ -1928,9 +1928,7 @@ async def test_delete_active_version(client, clienthelper, server, environment, 
 
     await clienthelper.put_version_simple(resources, version)
 
-    result = await client.release_version(
-        environment, version, push=False, agent_trigger_method=const.AgentTriggerMethod.push_full_deploy
-    )
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Remove version 1

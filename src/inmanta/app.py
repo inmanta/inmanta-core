@@ -618,8 +618,7 @@ def export(options: argparse.Namespace) -> None:
             conn = protocol.SyncClient("compiler")
             LOGGER.info("Triggering deploy for version %d" % version)
             tid = cfg_env.get()
-            agent_trigger_method = const.AgentTriggerMethod.get_agent_trigger_method(options.full_deploy)
-            conn.release_version(tid, version, True, agent_trigger_method)
+            conn.release_version(tid, version)
 
     LOGGER.debug("The entire export command took %0.03f seconds", time.time() - t1)
     summary_reporter.print_summary_and_exit(show_stack_traces=options.errors)

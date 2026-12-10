@@ -42,7 +42,7 @@ async def test_deploy_trigger(server, client, clienthelper, resource_container, 
 
     await clienthelper.put_version_simple(resources, version)
 
-    result = await client.release_version(environment, version, False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await clienthelper.wait_for_deployed(version)
@@ -156,9 +156,7 @@ async def test_spontaneous_repair(server, client, agent, resource_container, env
     await clienthelper.put_version_simple(resources, version)
 
     # do a deploy
-    result = await client.release_version(
-        tid=env_id, id=version, agent_trigger_method=const.AgentTriggerMethod.push_full_deploy
-    )
+    result = await client.release_version(tid=env_id, id=version)
     assert result.code == 200
     assert result.result["model"]["released"]
 
@@ -203,7 +201,7 @@ async def test_deploy_filtered(server, client, clienthelper, resource_container,
         get_resource(version, key="key2", agent="agent2"),
     ]
     await clienthelper.put_version_simple(resources, version)
-    result = await client.release_version(environment, version, True)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     await clienthelper.wait_for_deployed(version)
 
@@ -336,14 +334,14 @@ async def test_deploy_filtered_excludes_orphans(server, client, clienthelper, re
     await clienthelper.put_version_simple(
         [get_resource(version, key="key1", agent="agent1"), get_resource(version, key="key2", agent="agent1")], version
     )
-    result = await client.release_version(environment, version, True)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     await clienthelper.wait_for_deployed(version)
 
     # version 2 drops key2, which makes it an orphan once the scheduler has processed the new version
     version = await clienthelper.get_version()
     await clienthelper.put_version_simple([get_resource(version, key="key1", agent="agent1")], version)
-    result = await client.release_version(environment, version, True)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     await clienthelper.wait_for_deployed(version)
 
@@ -366,7 +364,7 @@ async def test_deploy_filtered_no_match(server, client, clienthelper, resource_c
     """
     version = await clienthelper.get_version()
     await clienthelper.put_version_simple([get_resource(version, key="key1", agent="agent1")], version)
-    result = await client.release_version(environment, version, True)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     await clienthelper.wait_for_deployed(version)
 

@@ -107,7 +107,7 @@ pycmod::Test(name=pycmod::variant(), agent="agent1", path="{deployed_file}")
     )
     version, resources_by_id = await snippetcompiler.do_export_and_deploy()
     (compiler_variant,) = [resource_id.attribute_value for resource_id in resources_by_id]
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     await wait_for_resources_in_state(client, uuid.UUID(environment), nr_of_resources=1, state=const.ResourceState.deployed)
 

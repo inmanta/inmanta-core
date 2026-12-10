@@ -102,7 +102,7 @@ async def test_logging_error(resource_container, environment, client, agent, cli
 
     await clienthelper.put_version_simple(resources, version)
 
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     result = await client.get_version(environment, version)
@@ -143,7 +143,7 @@ async def test_formatting_exception_messages(
     ]
 
     await clienthelper.put_version_simple(resources, version)
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     await wait_until_deployment_finishes(client, environment)
 
@@ -189,7 +189,7 @@ async def test_format_token_in_logline(server, agent, client, environment, resou
 
     # do a deploy
     with caplog.at_level("INFO"):
-        result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+        result = await client.release_version(environment, version)
         assert result.code == 200
         assert result.result["model"]["released"]
 
@@ -225,7 +225,7 @@ async def test_deploy_handler_method(server, client, environment, agent, clienth
             },
         ]
 
-        await _deploy_resources(client, environment, resources, version, push=True)
+        await _deploy_resources(client, environment, resources, version)
         await clienthelper.wait_for_released(version)
         await wait_until_deployment_finishes(client, environment)
 

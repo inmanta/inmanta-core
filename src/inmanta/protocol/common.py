@@ -467,6 +467,8 @@ class MethodProperties(Generic[R]):
         document_in_service_swagger: bool = False,
         include_response_in_docs_swagger: bool = True,
         allow_env_scoped_tokens: bool = False,
+        deprecated: Optional[str] = None,
+        deprecated_arguments: Sequence[str] = (),
     ) -> None:
         """
         Decorator to identify a method as a RPC call. The arguments of the decorator are used by each transport to build
@@ -502,6 +504,8 @@ class MethodProperties(Generic[R]):
         :param allow_env_scoped_tokens: If the API endpoint is not scoped to a specific environment and the legacy authorization
                                        provider is used, indicates whether the API call should be allowed for environment-scoped
                                        tokens.
+        :param deprecated: Set to deprecate the method: the sentence that tells what to use instead.
+        :param deprecated_arguments: The names of the arguments of the method that are deprecated and ignored.
         """
         if api is None:
             api = not server_agent and not agent_server
@@ -550,6 +554,33 @@ class MethodProperties(Generic[R]):
 
         self.authorization_metadata: AuthorizationMetadata | None = None
         self.allow_env_scoped_tokens: bool = allow_env_scoped_tokens
+
+        unknown_arguments = set(deprecated_arguments) - set(inspect.signature(function).parameters)
+        if unknown_arguments:
+            raise InvalidMethodDefinition(f"Deprecated arguments {sorted(unknown_arguments)} are no arguments of {function}")
+        self.deprecated: Optional[str] = deprecated
+        self.deprecated_arguments: Sequence[str] = deprecated_arguments
+
+    def get_deprecation_notices(self, arguments: Mapping[str, object]) -> list[str]:
+        """
+        Returns a notice for each deprecated element a call uses: the method itself and each deprecated argument
+        that has a value.
+
+        :param arguments: The arguments of the call, by name.
+        """
+        notices: list[str] = []
+        if self.deprecated is not None:
+            notices.append(
+                f"The {self.function_name} API method is deprecated and will be removed in the next major version."
+                f" {self.deprecated}"
+            )
+        notices.extend(
+            f"The {name} argument of the {self.function_name} API method is deprecated and will be removed in the next"
+            " major version: it is ignored."
+            for name in self.deprecated_arguments
+            if arguments.get(name) is not None
+        )
+        return notices
 
     @classmethod
     def get_open_policy_agent_data(cls) -> dict[str, object]:

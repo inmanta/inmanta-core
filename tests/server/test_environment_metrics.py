@@ -678,7 +678,7 @@ async def test_resource_count_metric_released(client, server, agent, clienthelpe
     rcmc = ResourceCountMetricsCollector()
     metrics_service.register_metric_collector(metrics_collector=rcmc)
 
-    result = await client.release_version(environment, version1, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version1)
     assert result.code == 200
 
     await clienthelper.wait_for_deployed(version1)

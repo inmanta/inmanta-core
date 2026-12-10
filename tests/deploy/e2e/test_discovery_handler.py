@@ -131,7 +131,7 @@ async def test_discovery_resource_handler_basic_test(
     assert not resources_in_dryrun[resource_version_id]["changes"], resources_in_dryrun
 
     # Ensure that the deployment of the DiscoveryResource results in discovered resources.
-    result = await client.release_version(environment, version, push=True)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await wait_for_n_deployed_resources(client, environment, version, n=1)
@@ -261,7 +261,7 @@ async def test_discovery_resource_requires_provides(
     )
     assert result.code == 200, result.result
 
-    result = await client.release_version(environment, version, push=True)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await wait_until_deployment_finishes(client, environment)

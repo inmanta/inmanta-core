@@ -55,7 +55,7 @@ async def test_get_facts(resource_container, client, clienthelper, environment, 
 
     await clienthelper.put_version_simple(resources, version)
 
-    result = await client.release_version(env_id, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(env_id, version)
     assert result.code == 200
 
     # A fact request for a resource the scheduler doesn't know about yet is silently dropped, and the server then
@@ -92,7 +92,7 @@ async def test_purged_facts(resource_container, client, clienthelper, agent, env
 
     await clienthelper.put_version_simple(resources, version)
 
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # A fact request for a resource the scheduler doesn't know about yet is silently dropped, and the server then
@@ -126,7 +126,7 @@ async def test_purged_facts(resource_container, client, clienthelper, agent, env
         module_version_info={},
     )
     assert result.code == 200
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     result = await client.get_version(environment, version)
@@ -286,7 +286,7 @@ async def test_get_facts_extended(server, client, agent, clienthelper, resource_
     # assert f6.result["parameter"]["value"] == "None"
     # assert f7.result["parameter"]["value"] == ""
 
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200, result.result
 
     await wait_until_deployment_finishes(client, environment)
@@ -328,7 +328,7 @@ async def test_purged_resources(resource_container, client, clienthelper, server
 
     await clienthelper.put_version_simple(resources, version)
 
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await wait_until_deployment_finishes(client, environment)
@@ -368,7 +368,7 @@ async def test_purged_resources(resource_container, client, clienthelper, server
 
     await clienthelper.put_version_simple(resources, version)
 
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Remove version 1
@@ -391,12 +391,7 @@ async def test_purged_resources(resource_container, client, clienthelper, server
 
     await clienthelper.put_version_simple([], version)
 
-    result = await client.release_version(
-        environment,
-        version,
-        push=False,
-        agent_trigger_method=const.AgentTriggerMethod.push_full_deploy,
-    )
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await clienthelper.wait_for_released(version)
@@ -432,7 +427,7 @@ async def test_get_fact_no_code(resource_container, client, clienthelper, enviro
         [{"key": "key", "value": "value", "id": resource_id, "requires": [], "purged": False, "send_event": False}], version
     )
 
-    response = await client.release_version(env_id, version, True, const.AgentTriggerMethod.push_full_deploy)
+    response = await client.release_version(env_id, version)
     assert response.code == 200
 
     await wait_until_deployment_finishes(client, environment)
@@ -484,7 +479,7 @@ async def test_bad_post_get_facts(resource_container, server, client, agent, cli
 
     caplog.clear()
 
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await wait_until_deployment_finishes(client, environment)
@@ -563,7 +558,7 @@ async def test_set_fact_in_handler(server, client, environment, agent, clienthel
     resources = get_resources(version, [param1, param2])
 
     # Ensure that facts are pushed when ctx.set_fact() is called during resource deployment
-    await _deploy_resources(client, environment, resources, version, push=True)
+    await _deploy_resources(client, environment, resources, version)
     await wait_for_n_deployed_resources(client, environment, version, n=2)
 
     params = await data.Parameter.get_list()
@@ -674,7 +669,7 @@ async def test_set_non_expiring_fact_in_handler_6560(server, client, environment
     resources = get_resources(version, [param1, param2])
 
     # Ensure that facts are pushed when ctx.set_fact() is called during resource deployment
-    await _deploy_resources(client, environment, resources, version, push=True)
+    await _deploy_resources(client, environment, resources, version)
     await wait_for_n_deployed_resources(client, environment, version, n=2, timeout=10)
 
     params = await data.Parameter.get_list()

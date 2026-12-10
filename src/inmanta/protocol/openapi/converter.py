@@ -348,7 +348,13 @@ class FunctionParameterHandler:
             type_description = self.type_converter.get_openapi_type_of_parameter(parameter_type)
             param_description = self.method_properties.get_description_for_param(parameter_name)
             parameters.append(
-                Parameter(name=parameter_name, in_=ParameterType.query, schema_=type_description, description=param_description)
+                Parameter(
+                    name=parameter_name,
+                    in_=ParameterType.query,
+                    schema_=type_description,
+                    description=param_description,
+                    deprecated=True if parameter_name in self.method_properties.deprecated_arguments else None,
+                )
             )
         return parameters
 
@@ -362,6 +368,8 @@ class FunctionParameterHandler:
         properties = {}
         for parameter_name, parameter_type in self.non_path_and_non_header_params.items():
             type_description = self.type_converter.get_openapi_type_of_parameter(parameter_type)
+            if parameter_name in self.method_properties.deprecated_arguments:
+                type_description.deprecated = True
             properties[parameter_name] = type_description
         return properties
 
@@ -418,6 +426,7 @@ class OperationHandler:
             summary=url_method.short_method_description,
             description=url_method.long_method_description,
             tags=tags,
+            deprecated=True if url_method.properties.deprecated is not None else None,
             **extra_params,
         )
 
