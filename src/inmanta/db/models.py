@@ -28,8 +28,8 @@ import uuid
 from typing import Any, Callable, Optional
 
 from inmanta.const import ClientType
-from inmanta.deploy import state
 from inmanta.dto.auth import Token as TokenDTO
+from inmanta.dto.resource_state import Compliance, get_compliance_status
 from sqlalchemy import (
     ARRAY,
     Boolean,
@@ -792,11 +792,11 @@ class ResourcePersistentState(Base):
         )
 
     @hybrid_property
-    def compliance(self) -> state.Compliance | None:
+    def compliance(self) -> Compliance | None:
         """
         Compliance status of this resource
         """
-        return state.get_compliance_status(
+        return get_compliance_status(
             self.orphaned_after,
             self.is_undefined,
             self.last_deployed_attribute_hash,
@@ -809,16 +809,16 @@ class ResourcePersistentState(Base):
     def _compliance_expression(cls) -> Case[Any]:
         return case(
             (cls.orphaned_after.is_not(None), None),
-            (cls.is_undefined, state.Compliance.UNDEFINED.name),
+            (cls.is_undefined, Compliance.UNDEFINED.name),
             (
                 or_(
                     cls.last_deployed_attribute_hash.is_(None),
                     cls.current_intent_attribute_hash.is_distinct_from(cls.last_deployed_attribute_hash),
                 ),
-                state.Compliance.HAS_UPDATE.name,
+                Compliance.HAS_UPDATE.name,
             ),
-            (cls.last_handler_run_compliant.is_(True), state.Compliance.COMPLIANT.name),
-            else_=state.Compliance.NON_COMPLIANT.name,
+            (cls.last_handler_run_compliant.is_(True), Compliance.COMPLIANT.name),
+            else_=Compliance.NON_COMPLIANT.name,
         )
 
 
@@ -976,6 +976,7 @@ class Resource(Base):
         Index(
             "resource_attributes_index", "attributes", postgresql_using="gin", postgresql_ops={"attributes": "jsonb_path_ops"}
         ),
+        Index("resource_requires_index", text("(attributes->'requires')"), postgresql_using="gin"),
         Index("resource_env_attr_hash_index", "environment", "attribute_hash"),
         Index("resource_environment_agent_idx", "environment", "agent"),
         Index("resource_environment_resource_id_index", "environment", "resource_id"),

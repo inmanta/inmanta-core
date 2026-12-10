@@ -56,7 +56,8 @@ from inmanta.stable_api import stable_api
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from inmanta.ast import BasicBlock, Statement  # noqa: F401
+    from inmanta.ast import BasicBlock  # noqa: F401
+    from inmanta.ast.statements import Statement  # noqa: F401
 
 # gen1/gen2 thresholds applied for the duration of a compile, see relaxed_gc_thresholds().
 # Not configurable: these carry most of the speed-up and cost no memory on any model measured.

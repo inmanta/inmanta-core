@@ -646,7 +646,7 @@ def test_module_install_extra_on_project_level_v2_dep(
         },
         publish_index=index,
     )
-    package_with_extra: inmanta.inmanta.util.CanonicalRequirement = InmantaModuleRequirement.parse(
+    package_with_extra: inmanta.util.CanonicalRequirement = InmantaModuleRequirement.parse(
         "mymod[myfeature]"
     ).get_python_package_requirement()
     package_name: str = f"{ModuleV2.PKG_NAME_PREFIX}mymod"
@@ -752,10 +752,10 @@ def test_module_install_extra_on_project_level_v2_dep_update_scenario(
         },
         publish_index=index,
     )
-    package_without_extra: inmanta.inmanta.util.CanonicalRequirement = InmantaModuleRequirement.parse(
+    package_without_extra: inmanta.util.CanonicalRequirement = InmantaModuleRequirement.parse(
         "mymod"
     ).get_python_package_requirement()
-    package_with_extra: inmanta.inmanta.util.CanonicalRequirement = InmantaModuleRequirement.parse(
+    package_with_extra: inmanta.util.CanonicalRequirement = InmantaModuleRequirement.parse(
         "mymod[myfeature]"
     ).get_python_package_requirement()
     package_name: str = str(package_without_extra)
@@ -826,10 +826,10 @@ def test_module_install_extra_on_dep_of_v2_module_update_scenario(
         },
         publish_index=index,
     )
-    package_without_extra: inmanta.inmanta.util.CanonicalRequirement = InmantaModuleRequirement.parse(
+    package_without_extra: inmanta.util.CanonicalRequirement = InmantaModuleRequirement.parse(
         "depmod"
     ).get_python_package_requirement()
-    package_with_extra: inmanta.inmanta.util.CanonicalRequirement = InmantaModuleRequirement.parse(
+    package_with_extra: inmanta.util.CanonicalRequirement = InmantaModuleRequirement.parse(
         "depmod[myfeature]"
     ).get_python_package_requirement()
     package_name: str = str(package_without_extra)

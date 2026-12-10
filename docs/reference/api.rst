@@ -340,12 +340,12 @@ Data
     :undoc-members:
     :show-inheritance:
 
-.. autoclass:: inmanta.data.model.BaseModel
+.. autoclass:: inmanta.types.BaseModel
     :show-inheritance:
 
-.. autodata:: inmanta.data.model.ResourceIdStr
+.. autodata:: inmanta.types.ResourceIdStr
 
-.. autodata:: inmanta.data.model.ResourceVersionIdStr
+.. autodata:: inmanta.types.ResourceVersionIdStr
 
 .. autoclass:: inmanta.db.util.PGRestore
     :show-inheritance:

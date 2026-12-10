@@ -27,10 +27,10 @@ import pytest
 from inmanta import config, const, data, execute
 from inmanta.config import Config
 from inmanta.data import SERVER_COMPILE
-from inmanta.deploy.state import Blocked, Compliance, HandlerResult, ResourceState
 from inmanta.deploy.work import TaskPriority
 from inmanta.dto.diff import AttributeStateChange, ResourceComplianceDiff
 from inmanta.dto.resource import ReleasedResourceState
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult, ResourceState
 from inmanta.dto.scheduler import SchedulerStatusReport
 from inmanta.protocol.exceptions import NotFound
 from inmanta.resources import Id

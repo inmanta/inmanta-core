@@ -24,7 +24,7 @@ import asyncpg
 import pytest
 
 from inmanta import data
-from inmanta.deploy.state import HandlerResult
+from inmanta.dto.resource_state import HandlerResult
 
 file_name_regex = re.compile("test_v([0-9]{9})_to_v[0-9]{9}")
 part = file_name_regex.match(__name__)[1]
