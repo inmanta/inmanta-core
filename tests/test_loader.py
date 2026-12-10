@@ -37,11 +37,11 @@ from pytest import fixture
 
 import packaging.requirements
 import utils
-from inmanta import compiler, const, env, loader
+from inmanta import const, env, loader
 from inmanta.dto.code import InmantaModule, ModuleFileMetadata, ModuleSource, ModuleSourceMetadata
 from inmanta.dto.install import PipConfig
 from inmanta.loader import SourceNotFoundException
-from inmanta.module import ModuleV2, Project
+from inmanta.module import ModuleV2, ModuleV2Source, Project
 from inmanta.resources import Id
 
 
@@ -283,56 +283,6 @@ lorem[not-an-inmanta-module]
     assert module_version_info["multiple_plugin_files"].extras == []
 
 
-def test_code_manager_v1_module(snippetcompiler) -> None:
-    """
-    A V1 module is not distributed as a python package, so the agent can not install it with pip. Its source always has to
-    be transported, like the source of a V2 module installed in editable mode.
-    """
-    snippetcompiler.setup_for_snippet(
-        """
-        import successhandlermodule
-        import minimalv1module
-
-        successhandlermodule::SuccessResource(name="test", agent="agent1")
-        """,
-        autostd=True,
-    )
-    compiler.do_compile()
-
-    import inmanta_plugins.successhandlermodule as v1_module
-
-    resources = [
-        Id("successhandlermodule::SuccessResource", "agent1", "name", "test"),
-        # No code of successhandlermodule is registered for this type, so agent2 doesn't have to load it
-        Id("std::testing::NullResource", "agent2", "name", "other"),
-    ]
-    mgr = loader.CodeManager(resources=resources)
-    mgr.register_code("successhandlermodule::SuccessResource", v1_module.SuccessResourceHandler)
-    mgr.register_modules()
-
-    module_info = mgr.get_module_version_info()["successhandlermodule"]
-    assert module_info.editable_install
-    # The source of the module is transported along with the packaging files composed for it. Its python requirements
-    # are not registered separately: the composed setup.cfg declares them (see
-    # test_module_v1_code_for_transport_packaging_files).
-    assert module_info.files_in_module
-    assert ModuleV2.MODULE_FILE in {file.path for file in module_info.files_in_module}
-
-    # agent2 does not manage a resource type of this module, so it does not load it. The server derives from
-    # editable_install that the source still has to be installed on it.
-    assert sorted(module_info.load_module_on_agents) == ["agent1"]
-
-    # A V1 module is registered even when none of its code is.
-    mgr = loader.CodeManager(resources=resources)
-    mgr.register_modules()
-    module_info = mgr.get_module_version_info()["successhandlermodule"]
-    assert module_info.editable_install
-    assert module_info.load_module_on_agents == []
-    # A V1 module without a plugins directory has no python files, so nothing can import it: it is not registered.
-    assert "minimalv1module" in Project.get().modules
-    assert "minimalv1module" not in mgr.get_module_version_info()
-
-
 def test_code_loader(tmp_path, caplog):
     """
     Test code loader capabilities:
@@ -498,8 +448,8 @@ def test():
 @fixture(scope="function")
 def module_path(tmpdir):
     """
-    Remark: Don't use this fixture in combination with instances of the Project class
-            or the CodeLoader class as it would reset the config of the PluginModuleFinder.
+    Remark: Don't use this fixture in combination with instances of the CodeLoader class as it would reset the config of
+            the PluginModuleFinder.
     """
     loader.PluginModuleFinder.configure_module_finder(modulepaths=[str(tmpdir)])
     yield str(tmpdir)
@@ -599,7 +549,7 @@ def test_code_loader_configures_the_finder_once(tmpdir: py.path.local, deactive_
     """
     A code loader configures the finder once, not once per source it installs. Configuring is not idempotent: it
     replaces the module paths of a finder that is already in sys.meta_path. A loader that reconfigured it per source
-    would keep resetting the paths of a finder another component of the same process set up, e.g. the compiler's.
+    would keep resetting the paths of a finder another code loader of the same process set up.
     """
     loader.PluginModuleFinder.reset()
 
@@ -661,13 +611,11 @@ def test_venv_path(tmpdir: py.path.local, projects_dir: str, deactive_venv):
         assert os.path.exists(os.path.join(p, "bin", "python"))
 
 
-def test_module_loader(module_path: str, capsys, modules_dir: str):
+def test_module_loader(module_path: str, capsys, projects_dir: str):
     """
     Verify that the loader.PluginModuleFinder and loader.PluginModuleLoader load modules correctly.
     """
-    origin_mod_dir = os.path.join(modules_dir, "submodule")
-    mod_dir = os.path.join(module_path, os.path.basename(origin_mod_dir))
-    shutil.copytree(origin_mod_dir, mod_dir)
+    shutil.copytree(os.path.join(projects_dir, "plugin_module_finder", "submodule"), os.path.join(module_path, "submodule"))
 
     capsys.readouterr()  # Clear buffers
 
@@ -702,27 +650,46 @@ def test_module_loader(module_path: str, capsys, modules_dir: str):
         from inmanta_plugins.tests import doesnotexist  # NOQA
 
 
-def test_module_unload(module_path: str, modules_dir: str) -> None:
+def test_module_v2_source_path_for_finder_module(module_path: str, projects_dir: str) -> None:
+    """
+    Verify that ModuleV2Source.path_for leaves out a package that the PluginModuleFinder serves: it is not an installed
+    module.
+    """
+    shutil.copytree(os.path.join(projects_dir, "plugin_module_finder", "submodule"), os.path.join(module_path, "submodule"))
+
+    module_info: Optional[tuple[Optional[str], importlib.abc.Loader]] = env.process_env.get_module_file(
+        "inmanta_plugins.submodule"
+    )
+    assert module_info is not None
+    path, module_loader = module_info
+    assert path is not None
+    assert isinstance(module_loader, loader.PluginModuleLoader)
+
+    assert ModuleV2Source().path_for("submodule") is None
+
+
+def test_module_unload(module_path: str, projects_dir: str) -> None:
     """
     Verify that the unload_inmanta_plugins function correctly unloads modules.
     """
-    for mod in ["submodule", "elaboratev1module"]:
-        origin_mod_dir = os.path.join(modules_dir, mod)
-        mod_dir = os.path.join(module_path, os.path.basename(origin_mod_dir))
-        shutil.copytree(origin_mod_dir, mod_dir)
+    shutil.copytree(os.path.join(projects_dir, "plugin_module_finder", "submodule"), os.path.join(module_path, "submodule"))
+    other_plugins_dir = os.path.join(module_path, "othermodule", "plugins")
+    os.makedirs(other_plugins_dir)
+    with open(os.path.join(other_plugins_dir, "__init__.py"), "w") as fh:
+        fh.write("")
 
-    import inmanta_plugins.elaboratev1module  # noqa: F401
+    import inmanta_plugins.othermodule  # noqa: F401
     import inmanta_plugins.submodule.submod  # noqa: F401
 
     assert "inmanta_plugins" in sys.modules
-    assert "inmanta_plugins.elaboratev1module" in sys.modules
+    assert "inmanta_plugins.othermodule" in sys.modules
     assert "inmanta_plugins.submodule" in sys.modules
     assert "inmanta_plugins.submodule.submod" in sys.modules
 
     loader.unload_inmanta_plugins("submodule")
 
     assert "inmanta_plugins" in sys.modules
-    assert "inmanta_plugins.elaboratev1module" in sys.modules
+    assert "inmanta_plugins.othermodule" in sys.modules
 
     assert "inmanta_plugins.submodule" not in sys.modules
     assert "inmanta_plugins.submodule.submod" not in sys.modules
@@ -731,63 +698,12 @@ def test_module_unload(module_path: str, modules_dir: str) -> None:
     loader.unload_inmanta_plugins("doesnotexist")
 
     assert "inmanta_plugins" in sys.modules
-    assert "inmanta_plugins.elaboratev1module" in sys.modules
+    assert "inmanta_plugins.othermodule" in sys.modules
 
     loader.unload_inmanta_plugins()
 
     assert "inmanta_plugins" not in sys.modules
-    assert "inmanta_plugins.elaboratev1module" not in sys.modules
-
-
-def test_plugin_loading_on_project_load(tmpdir, capsys, deactive_venv):
-    """
-    Load all plugins via the Project.load() method call and verify that no
-    module is loaded twice when an import statement is used.
-    """
-    main_cf = tmpdir.join("main.cf")
-    main_cf.write("import submodule")
-
-    project_yml = tmpdir.join("project.yml")
-    project_yml.write("""
-name: test
-modulepath: libs
-downloadpath: libs
-repo: https://github.com/inmanta/inmanta.git
-install_mode: master
-    """)
-
-    tmpdir.mkdir("libs")
-    origin_mod_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "modules", "submodule")
-    mod_dir = tmpdir.join("libs", os.path.basename(origin_mod_dir))
-    shutil.copytree(origin_mod_dir, mod_dir)
-
-    project = Project(tmpdir, autostd=False, venv_path=os.path.join(tmpdir, ".env"))
-    Project.set(project)
-    project.load()
-
-    stdout, stderr = capsys.readouterr()
-    assert stdout.count("#loading inmanta_plugins.submodule#") == 1
-    assert stdout.count("#loading inmanta_plugins.submodule.submod#") == 1
-    assert stdout.count("#loading inmanta_plugins.submodule.pkg#") == 1
-    assert stdout.count("#loading inmanta_plugins.submodule.pkg.submod2#") == 1
-
-    from inmanta_plugins.submodule import test
-
-    assert test() == "test"
-    stdout, stderr = capsys.readouterr()
-    assert "#loading" not in stdout
-
-    from inmanta_plugins.submodule.submod import test_submod
-
-    assert test_submod() == "test_submod"
-    stdout, stderr = capsys.readouterr()
-    assert "#loading" not in stdout
-
-    from inmanta_plugins.submodule.pkg import test_pkg
-
-    assert test_pkg() == "test_pkg -- test_submod2"
-    stdout, stderr = capsys.readouterr()
-    assert "#loading" not in stdout
+    assert "inmanta_plugins.othermodule" not in sys.modules
 
 
 def test_plugin_loading_old_format(tmpdir, capsys):
@@ -983,8 +899,8 @@ def test_deploy_and_load_from_venv(plugins_project: Project, tmp_path) -> None:
         config=PipConfig(use_system_config=True),
     )
 
-    # The legacy PluginModuleFinder plays no part in this load path. Reset the one the project configured, so that any
-    # attempt to configure it during the load stands out. The deactive_venv fixture resets it again on teardown.
+    # The legacy PluginModuleFinder plays no part in this load path. Reset it, so that any attempt to configure it during
+    # the load stands out. The deactive_venv fixture resets it again on teardown.
     loader.PluginModuleFinder.reset()
 
     cl = loader.CodeLoader(tmp_path)

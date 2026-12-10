@@ -179,7 +179,7 @@ Modules that you want to work on, have to be added to your Inmanta project using
 
 .. code-block:: bash
 
-    inmanta module add --v2 <module-name>
+    inmanta module add <module-name>
 
 When starting to work on an existing module, it is recommended to check the ``readme.md`` file that comes with the module to see the instructions on how to install and use them.
 
