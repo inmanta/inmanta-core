@@ -108,6 +108,10 @@ class ResourcePurged(Exception):
     """
 
 
+# Default of a deprecated parameter, to tell that the caller did not pass it.
+_NOT_PASSED: object = object()
+
+
 class InvalidOperation(Exception):
     """
     This exception is raised by the context or handler methods when an invalid operation is performed.
@@ -549,11 +553,13 @@ class HandlerAPI(ABC, Generic[TResource]):
     New handlers are registered with the :func:`~inmanta.agent.handler.provider` decorator.
     """
 
-    def __init__(self, agent: "inmanta.agent.executor.AgentInstance", io: object = None) -> None:
+    def __init__(self, agent: "inmanta.agent.executor.AgentInstance", io: object = _NOT_PASSED) -> None:
         """
         :param agent: The agent that is executing this handler.
-        :param io: Parameter for backwards compatibility. It is not used by the handler.
+        :param io: Deprecated, ignored.
         """
+        if io is not _NOT_PASSED:
+            warn_deprecated_parameter("the handler constructor", "io")
         self._agent = agent
         self._client: Optional[protocol.Client] = None
 

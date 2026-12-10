@@ -20,9 +20,9 @@ from typing import Callable
 
 import pytest
 
-from inmanta import compiler, module, util
+from inmanta import compiler, env, module, util
 from inmanta.agent.cache import AgentCache
-from inmanta.agent.handler import cache
+from inmanta.agent.handler import HandlerAPI, cache
 
 
 @pytest.mark.parametrize(
@@ -124,3 +124,43 @@ async def test_deprecated_int_schedule() -> None:
         assert record[0].filename == __file__
     finally:
         await scheduler.stop()
+
+
+class Agent:
+    eventloop = None
+
+
+class HandlerWithoutIo(HandlerAPI):
+    def execute(self, ctx: object, resource: object, dry_run: bool = False) -> None:
+        pass
+
+    def check_facts(self, ctx: object, resource: object) -> dict[str, object]:
+        return {}
+
+
+class HandlerWithIo(HandlerWithoutIo):
+    def __init__(self, agent: object, io: object = None) -> None:
+        super().__init__(agent, io)
+
+
+def test_deprecated_handler_io(recwarn: pytest.WarningsRecorder) -> None:
+    """
+    Passing io to the handler constructor raises a deprecation warning, also when it is None.
+    """
+    HandlerWithoutIo(Agent())
+    assert not [warning for warning in recwarn.list if issubclass(warning.category, DeprecationWarning)]
+
+    with pytest.warns(DeprecationWarning, match="The io parameter of the handler constructor is deprecated") as record:
+        HandlerWithIo(Agent())
+    assert record[0].filename == __file__
+
+
+@pytest.mark.parametrize("method, arguments", [("install_from_index", [[]]), ("install_from_list", [[]])])
+def test_deprecated_env_install_methods(method: str, arguments: list[object]) -> None:
+    """
+    The ISO6 install methods raise a deprecation warning. Without requirements they fail before installing anything.
+    """
+    with pytest.warns(DeprecationWarning, match=f"{method} is deprecated.*use install_for_config instead") as record:
+        with pytest.raises(Exception, match="requires at least one requirement"):
+            getattr(env.process_env, method)(*arguments)
+    assert record[0].filename == __file__
