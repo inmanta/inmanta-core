@@ -23,7 +23,7 @@ from asyncpg import Connection
 
 from inmanta import data
 from inmanta.dto.status import ReportedStatus
-from inmanta.server import SLICE_AGENT_MANAGER
+from inmanta.server import SLICE_AGENT_MANAGER, SLICE_DATABASE
 from inmanta.server import config as opt
 from inmanta.server.services import databaseservice
 from utils import log_contains, retry_limited
@@ -79,7 +79,7 @@ async def test_pool_exhaustion_watcher(set_pool_size_to_one, server, caplog):
         return n_events > 0
 
     with caplog.at_level(logging.WARNING, "inmanta.server.services.databaseservice"):
-        database_slice = server.get_slice(databaseservice.SLICE_DATABASE)
+        database_slice = server.get_slice(SLICE_DATABASE)
 
         pool = database_slice._pool
         assert pool is not None
@@ -106,7 +106,7 @@ async def test_database_service_status(monkeypatch, server, client):
     Test the status of the database service and if it changes with the reduction of the connection pool
     or if we are not connected to the database.
     """
-    database_slice = server.get_slice(databaseservice.SLICE_DATABASE)
+    database_slice = server.get_slice(SLICE_DATABASE)
     status = await database_slice.get_slice_status()
     assert status.reported_status == ReportedStatus.OK
 

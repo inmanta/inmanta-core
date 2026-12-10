@@ -62,7 +62,7 @@ from inmanta.graphql.rest_filter import ResourceFilterArg
 from inmanta.graphql.result import GraphQLResult
 from inmanta.protocol import methods
 from inmanta.protocol.auth.decorators import auth
-from inmanta.protocol.common import ReturnValue
+from inmanta.protocol.common import ArgOption, ReturnValue
 from inmanta.protocol.decorators import typedmethod
 from inmanta.protocol.openapi.model import OpenAPI
 from inmanta.types import PrimitiveTypes, ResourceIdStr
@@ -267,7 +267,7 @@ def environment_list(details: bool = False) -> list[Environment]:
     path="/environment/<id>",
     operation="GET",
     client_types=[ClientType.api],
-    arg_options={"id": methods.ArgOption(getter=methods.add_env)},
+    arg_options={"id": ArgOption(getter=methods.add_env)},
     api_version=2,
 )
 def environment_get(id: uuid.UUID, details: bool = False) -> Environment:
@@ -322,7 +322,7 @@ def resume_environment(tid: uuid.UUID) -> None:
 @typedmethod(
     path="/decommission/<id>",
     operation="DELETE",
-    arg_options={"id": methods.ArgOption(getter=methods.convert_environment)},
+    arg_options={"id": ArgOption(getter=methods.convert_environment)},
     client_types=[ClientType.api],
     api_version=2,
 )

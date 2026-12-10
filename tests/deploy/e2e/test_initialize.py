@@ -28,7 +28,7 @@ import inmanta.server
 import utils
 from inmanta import config, const, data
 from inmanta.agent.agent_new import Agent
-from inmanta.deploy.state import Blocked, Compliance, HandlerResult, ResourceState
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult, ResourceState
 
 
 @pytest.fixture
