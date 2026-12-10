@@ -40,11 +40,12 @@ from inmanta.const import HandlerResourceState
 from inmanta.data import Environment
 from inmanta.deploy import timers, work
 from inmanta.deploy.persistence import ToDbUpdateManager
-from inmanta.deploy.state import AgentStatus, Blocked, Compliance, HandlerResult, ModelState, ResourceIntent, ResourceState
+from inmanta.deploy.state import ModelState, ResourceIntent
 from inmanta.deploy.tasks import Deploy, DryRun, RefreshFact, Task
 from inmanta.deploy.work import TaskPriority
 from inmanta.dto.diff import ResourceDiffStatus
 from inmanta.dto.log import LogLine
+from inmanta.dto.resource_state import AgentStatus, Blocked, Compliance, HandlerResult, ResourceState
 from inmanta.dto.scheduler import Discrepancy, SchedulerStatusReport
 from inmanta.protocol import Client
 from inmanta.resources import Id

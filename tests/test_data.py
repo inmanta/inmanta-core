@@ -33,9 +33,9 @@ import utils
 from inmanta import const, data
 from inmanta.const import AgentStatus, LogLevel
 from inmanta.data import ArgumentCollector, QueryType
-from inmanta.deploy import state
 from inmanta.dto import diff as dto_diff
 from inmanta.dto.log import LogLine
+from inmanta.dto.resource_state import Blocked, HandlerResult
 from inmanta.resources import Id
 from inmanta.types import ResourceIdStr, ResourceVersionIdStr
 
@@ -124,7 +124,7 @@ async def test_db_schema_enum_consistency(init_dataclasses_and_load_schema) -> N
     all_db_document_classes: abc.Set[type[data.BaseDocument]] = utils.get_all_subclasses(data.BaseDocument) - {
         data.BaseDocument
     }
-    exclude_enums = [state.HandlerResult, state.Blocked]  # These enums are modelled in the db using a varchar
+    exclude_enums = [HandlerResult, Blocked]  # These enums are modelled in the db using a varchar
     for cls in all_db_document_classes:
         enums: abc.Mapping[str, data.Field] = {
             name: field
@@ -1078,7 +1078,7 @@ async def test_model_get_resources_for_version(init_dataclasses_and_load_schema)
     # Make skipped for undefined
     rps_su = await data.ResourcePersistentState.get_one(environment=env.id, resource_id=su.resource_str())
     assert rps_su
-    await rps_su.update_fields(blocked=state.Blocked.BLOCKED)
+    await rps_su.update_fields(blocked=Blocked.BLOCKED)
 
     # Assert state of resources
 

@@ -36,7 +36,7 @@ from configparser import RawConfigParser
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from itertools import chain
 from re import Pattern
-from typing import Generic, NewType, Optional, TypeVar, Union, cast, overload
+from typing import TYPE_CHECKING, Generic, NewType, Optional, TypeVar, Union, cast, overload
 from uuid import UUID
 
 import asyncpg
@@ -70,7 +70,7 @@ from inmanta.dto import notification as dto_notification
 from inmanta.dto import paging as dto_paging
 from inmanta.dto import parameter as dto_parameter
 from inmanta.dto import resource as dto_resource
-from inmanta.dto.log import LogLine as LogLine  # noqa: F401  kept importable as data.LogLine
+from inmanta.dto import resource_state as dto_resource_state
 from inmanta.protocol.exceptions import BadRequest, NotFound
 from inmanta.server import config
 from inmanta.stable_api import stable_api
@@ -84,6 +84,7 @@ from inmanta.types import (
     api_boundary_datetime_normalizer,
 )
 from inmanta.vendor import pyformance
+from inmanta.warnings import deprecated_import_location
 from sqlalchemy import URL, AdaptedConnection, NullPool
 from sqlalchemy.dialects import registry
 from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
@@ -108,6 +109,11 @@ SESSION_FACTORY: async_sessionmaker[AsyncSession] | None = None
 
 
 LOGGER = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from inmanta.dto.log import LogLine as LogLine  # noqa: F401
+else:
+    __getattr__ = deprecated_import_location(__name__, {"LogLine": "inmanta.dto.log"})
 
 DBLIMIT = 100000
 APILIMIT = 1000
@@ -4540,12 +4546,12 @@ class ResourcePersistentState(BaseDocument):
     # Set to true when a version starts its deployment, set to false when it finishes
     is_deploying: bool
     # Written at deploy time (except for NEW -> no race condition possible with deploy path)
-    last_handler_run: state.HandlerResult
+    last_handler_run: dto_resource_state.HandlerResult
     # Was the last run compliant, used for recovering scheduler state
     last_handler_run_compliant: Optional[bool] = None
     # Written both when processing a new version and at deploy time. As such, this should be updated
     # under the scheduler lock to prevent race conditions with the deploy time updates.
-    blocked: state.Blocked
+    blocked: dto_resource_state.Blocked
 
     # Written at deploy time (Exception for initial record creation  -> no race condition possible with deploy path)
     last_non_deploying_status: const.NonDeployingResourceState = const.NonDeployingResourceState.available
@@ -4577,7 +4583,7 @@ class ResourcePersistentState(BaseDocument):
     async def update_resource_intent(
         cls,
         environment: uuid.UUID,
-        intent: dict[ResourceIdStr, tuple[state.ResourceState, state.ResourceIntent]],
+        intent: dict[ResourceIdStr, tuple[dto_resource_state.ResourceState, state.ResourceIntent]],
         update_blocked_state: bool,
         connection: Optional[Connection] = None,
     ) -> None:
@@ -4593,7 +4599,7 @@ class ResourcePersistentState(BaseDocument):
                 environment,
                 resource_id,
                 resource_details.attribute_hash,
-                resource_state.compliance is state.Compliance.UNDEFINED,
+                resource_state.compliance is dto_resource_state.Compliance.UNDEFINED,
                 *([resource_state.blocked.db_value().name] if update_blocked_state else []),
             )
             for resource_id, (resource_state, resource_details) in intent.items()
@@ -4768,8 +4774,8 @@ class ResourcePersistentState(BaseDocument):
         non_compliant_diff: Optional[uuid.UUID] = None,
         cleanup_non_compliant_diff: Optional[bool] = False,
         connection: Optional[asyncpg.connection.Connection] = None,
-        # TODO[#8541]: accept state.ResourceState and write blocked status as well
-        last_handler_run: Optional[state.HandlerResult] = None,
+        # TODO[#8541]: accept dto_resource_state.ResourceState and write blocked status as well
+        last_handler_run: Optional[dto_resource_state.HandlerResult] = None,
     ) -> None:
         """Update the data in the resource_persistent_state table"""
         args = ArgumentCollector(2)
@@ -4803,11 +4809,11 @@ class ResourcePersistentState(BaseDocument):
                 f"for resource with id {resource_id} in environment {environment}"
             )
 
-    def get_compliance_status(self) -> Optional[state.Compliance]:
+    def get_compliance_status(self) -> Optional[dto_resource_state.Compliance]:
         """
         Return the Compliance associated with this resource_persistent_state. Returns None for orphaned resources.
         """
-        return state.get_compliance_status(
+        return dto_resource_state.get_compliance_status(
             self.orphaned_after,
             self.is_undefined,
             self.last_deployed_attribute_hash,
@@ -4855,7 +4861,7 @@ class ResourcePersistentState(BaseDocument):
                 raise NotFound(f"Unable to find the following resource ids in the active version: {missing_rids}")
             diff: dict[ResourceIdStr, dto_diff.ResourceComplianceDiff] = {}
             for record in result:
-                compliance_status = state.get_compliance_status(
+                compliance_status = dto_resource_state.get_compliance_status(
                     orphaned_after=None,  # We filter out orphan resources in the query
                     is_undefined=cast(bool, record["is_undefined"]),
                     last_deployed_attribute_hash=cast(str | None, record["last_deployed_attribute_hash"]),
@@ -4866,11 +4872,11 @@ class ResourcePersistentState(BaseDocument):
                     report_only=cast(bool, record["report_only"]),
                     attribute_diff=(
                         cast(dict[str, dto_diff.AttributeStateChange] | None, record["diff"])
-                        if compliance_status is state.Compliance.NON_COMPLIANT
+                        if compliance_status is dto_resource_state.Compliance.NON_COMPLIANT
                         else None
                     ),
                     compliance=compliance_status,
-                    last_handler_run=state.HandlerResult(str(record["last_handler_run"]).lower()),
+                    last_handler_run=dto_resource_state.HandlerResult(str(record["last_handler_run"]).lower()),
                     last_handler_run_at=cast(datetime.datetime | None, record["last_handler_run_at"]),
                 )
             return diff
@@ -5366,20 +5372,21 @@ class ResourceSet(BaseDocument):
             WHERE r.environment=$1
                 AND r.resource_set=ANY($4::uuid[])
         """
-        # The removed resources are passed as an array parameter, so that the membership test is a hashed filter on each
-        # requires relationship. A join is not used, because the planner can't estimate the size of the new version.
+        # The resources that require a removed resource are looked up through the resource_requires_index, so that the
+        # query doesn't read the requires relationships of every resource in the new version. The index returns these
+        # resources for every version that contains them, so the join with resource_set_configuration_model keeps the
+        # ones of the new version.
         requires_to_deleted_resources_query = """
             SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
-            FROM public.resource_set_configuration_model AS rscm
-            INNER JOIN public.resource AS r
-                ON r.environment=rscm.environment
-                AND r.resource_set=rscm.resource_set
-            CROSS JOIN LATERAL jsonb_array_elements_text(
-                COALESCE(r.attributes->'requires', '[]'::jsonb)
-            ) AS req(resource_id_dependency)
-            WHERE rscm.environment=$1
+            FROM public.resource AS r
+            INNER JOIN public.resource_set_configuration_model AS rscm
+                ON rscm.environment=r.environment
+                AND rscm.resource_set=r.resource_set
                 AND rscm.model=$2
-                AND rscm.resource_set <> ALL($3::uuid[])
+            CROSS JOIN LATERAL jsonb_array_elements_text(r.attributes->'requires') AS req(resource_id_dependency)
+            WHERE r.environment=$1
+                AND r.attributes->'requires' ?| $4::text[]
+                AND r.resource_set <> ALL($3::uuid[])
                 AND req.resource_id_dependency = ANY($4::text[])
         """
         with pyformance.timer("sql.get_requires_on_removed_resources").time():

@@ -32,7 +32,7 @@ import yaml
 import inmanta.logging
 import inmanta.server
 import inmanta_ext
-from inmanta.config import feature_file_config
+from inmanta.config import Config, feature_file_config
 from inmanta.logging import Options
 from inmanta.server import SLICE_AGENT_MANAGER, SLICE_AUTOSTARTED_AGENT_MANAGER, SLICE_SERVER, SLICE_TRANSPORT, config
 from inmanta.server.agentmanager import AgentManager, AutostartedAgentManager
@@ -240,20 +240,20 @@ async def test_custom_feature_manager(
         # Config.set() always expects a string value
         pg_password = "" if postgres_db.password is None else postgres_db.password
 
-        config.Config.set("database", "name", database_name)
-        config.Config.set("database", "host", postgres_db.host)
-        config.Config.set("database", "port", str(postgres_db.port))
-        config.Config.set("database", "username", postgres_db.user)
-        config.Config.set("database", "password", pg_password)
-        config.Config.set("database", "db_connection_timeout", str(1))
-        config.Config.set("config", "state-dir", state_dir)
-        config.Config.set("config", "log-dir", os.path.join(state_dir, "logs"))
-        config.Config.set("agent_rest_transport", "port", port)
-        config.Config.set("compiler_rest_transport", "port", port)
-        config.Config.set("client_rest_transport", "port", port)
-        config.Config.set("cmdline_rest_transport", "port", port)
-        config.Config.set("server", "bind-port", port)
-        config.Config.set("server", "bind-address", "127.0.0.1")
+        Config.set("database", "name", database_name)
+        Config.set("database", "host", postgres_db.host)
+        Config.set("database", "port", str(postgres_db.port))
+        Config.set("database", "username", postgres_db.user)
+        Config.set("database", "password", pg_password)
+        Config.set("database", "db_connection_timeout", str(1))
+        Config.set("config", "state-dir", state_dir)
+        Config.set("config", "log-dir", os.path.join(state_dir, "logs"))
+        Config.set("agent_rest_transport", "port", port)
+        Config.set("compiler_rest_transport", "port", port)
+        Config.set("client_rest_transport", "port", port)
+        Config.set("cmdline_rest_transport", "port", port)
+        Config.set("server", "bind-port", port)
+        Config.set("server", "bind-address", "127.0.0.1")
         config.server_enabled_extensions.set("testfm")
 
         ibl = InmantaBootloader(configure_logging=True)

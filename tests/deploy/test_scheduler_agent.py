@@ -41,9 +41,9 @@ from inmanta.agent.executor import InmantaModuleInstallSpec, ResourceDetails
 from inmanta.config import Config
 from inmanta.deploy import state, tasks
 from inmanta.deploy.scheduler import ModelVersion, ResourceScheduler
-from inmanta.deploy.state import Blocked, Compliance, HandlerResult
 from inmanta.deploy.work import ScheduledWork, TaskPriority
 from inmanta.dto.diff import ResourceDiffStatus
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult, ResourceState
 from inmanta.protocol.common import custom_json_encoder
 from inmanta.resources import Id
 from inmanta.types import ResourceIdStr
@@ -664,9 +664,9 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
     agent.executor_manager.reset_executor_counters()
 
     # assert pre resource state
-    assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
-        compliance=state.Compliance.COMPLIANT,
-        last_handler_run=state.HandlerResult.SUCCESSFUL,
+    assert agent.scheduler._state.resource_state[rid1] == ResourceState(
+        compliance=Compliance.COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
         blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore
         last_handler_run_compliant=True,
@@ -680,9 +680,9 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
     resources = make_resources(version=18, r1_value=7, r2_value=9, r3_value=2)
     await agent.scheduler._new_version([model_version(version=18, resources=resources)])
     # assert resource state after releasing changes
-    assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
-        compliance=state.Compliance.HAS_UPDATE,
-        last_handler_run=state.HandlerResult.SUCCESSFUL,
+    assert agent.scheduler._state.resource_state[rid1] == ResourceState(
+        compliance=Compliance.HAS_UPDATE,
+        last_handler_run=HandlerResult.SUCCESSFUL,
         blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore
         last_handler_run_compliant=True,
@@ -694,9 +694,9 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
     await retry_limited_fast(lambda: agent.executor_manager.executors["agent1"].execute_count == 1)
     await retry_limited_fast(lambda: rid1 in executor1.deploys)
     # verify that state remained the same
-    assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
-        compliance=state.Compliance.HAS_UPDATE,
-        last_handler_run=state.HandlerResult.SUCCESSFUL,
+    assert agent.scheduler._state.resource_state[rid1] == ResourceState(
+        compliance=Compliance.HAS_UPDATE,
+        last_handler_run=HandlerResult.SUCCESSFUL,
         blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore
         last_handler_run_compliant=True,
@@ -722,9 +722,9 @@ async def test_deploy_scheduled_set(agent: TestAgent, make_resource_minimal) -> 
     assert len(agent.scheduler._work._waiting) == 0
     assert len(agent.scheduler._work.agent_queues.queued()) == 0
     assert len(agent.scheduler._work.agent_queues._in_progress) == 0
-    assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
-        compliance=state.Compliance.COMPLIANT,
-        last_handler_run=state.HandlerResult.SUCCESSFUL,
+    assert agent.scheduler._state.resource_state[rid1] == ResourceState(
+        compliance=Compliance.COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
         blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore
         last_handler_run_compliant=True,
@@ -1358,10 +1358,10 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
     assert agent.executor_manager.executors["agent1"].execute_count == 0
     assert agent.executor_manager.executors["agent2"].execute_count == 1
     assert agent.executor_manager.executors["agent3"].execute_count == 0
-    assert agent.scheduler._state.resource_state[rid2] == state.ResourceState(
-        compliance=state.Compliance.COMPLIANT,
-        last_handler_run=state.HandlerResult.SUCCESSFUL,
-        blocked=state.Blocked.NOT_BLOCKED,
+    assert agent.scheduler._state.resource_state[rid2] == ResourceState(
+        compliance=Compliance.COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid2].last_deployed,  # ignore
         last_handler_run_compliant=True,
     )
@@ -1373,10 +1373,10 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
     await retry_limited_fast(lambda: rid2 in executor2.deploys)
 
     # verify that r2 is still in an assumed good state, even though we're deploying it
-    assert agent.scheduler._state.resource_state[rid2] == state.ResourceState(
-        compliance=state.Compliance.COMPLIANT,
-        last_handler_run=state.HandlerResult.SUCCESSFUL,
-        blocked=state.Blocked.NOT_BLOCKED,
+    assert agent.scheduler._state.resource_state[rid2] == ResourceState(
+        compliance=Compliance.COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid2].last_deployed,  # ignore
         last_handler_run_compliant=True,
     )
@@ -1391,11 +1391,11 @@ async def test_deploy_event_propagation(agent: TestAgent, make_resource_minimal)
     assert agent.executor_manager.executors["agent2"].execute_count == 2
     assert agent.executor_manager.executors["agent3"].execute_count == 0
     # verify that r2 is considered dirty now, as it is skipped
-    assert agent.scheduler._state.resource_state[rid2] == state.ResourceState(
+    assert agent.scheduler._state.resource_state[rid2] == ResourceState(
         # We are skipped, so not compliant
-        compliance=state.Compliance.NON_COMPLIANT,
-        last_handler_run=state.HandlerResult.SKIPPED,
-        blocked=state.Blocked.NOT_BLOCKED,
+        compliance=Compliance.NON_COMPLIANT,
+        last_handler_run=HandlerResult.SKIPPED,
+        blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid2].last_deployed,  # ignore
         last_handler_run_compliant=False,
     )
@@ -1544,19 +1544,19 @@ async def test_skipped_for_dependencies_with_normal_event_propagation_disabled(a
     assert len(agent.scheduler._work._waiting) == 0
     assert len(agent.scheduler._work.agent_queues.queued()) == 0
 
-    assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
-        compliance=state.Compliance.NON_COMPLIANT,
-        last_handler_run=state.HandlerResult.FAILED,
-        blocked=state.Blocked.NOT_BLOCKED,
+    assert agent.scheduler._state.resource_state[rid1] == ResourceState(
+        compliance=Compliance.NON_COMPLIANT,
+        last_handler_run=HandlerResult.FAILED,
+        blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore this one
         last_handler_run_compliant=False,
     )
 
-    assert agent.scheduler._state.resource_state[rid2] == state.ResourceState(
+    assert agent.scheduler._state.resource_state[rid2] == ResourceState(
         # We are skipped, so not compliant
-        compliance=state.Compliance.NON_COMPLIANT,
-        last_handler_run=state.HandlerResult.SKIPPED,
-        blocked=state.Blocked.TEMPORARILY_BLOCKED,
+        compliance=Compliance.NON_COMPLIANT,
+        last_handler_run=HandlerResult.SKIPPED,
+        blocked=Blocked.TEMPORARILY_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid2].last_deployed,  # ignore this one
         last_handler_run_compliant=False,
     )
@@ -1573,18 +1573,18 @@ async def test_skipped_for_dependencies_with_normal_event_propagation_disabled(a
     assert len(agent.scheduler._work._waiting) == 0
     assert len(agent.scheduler._work.agent_queues.queued()) == 0
 
-    assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
-        compliance=state.Compliance.COMPLIANT,
-        last_handler_run=state.HandlerResult.SUCCESSFUL,
-        blocked=state.Blocked.NOT_BLOCKED,
+    assert agent.scheduler._state.resource_state[rid1] == ResourceState(
+        compliance=Compliance.COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore this one
         last_handler_run_compliant=True,
     )
 
-    assert agent.scheduler._state.resource_state[rid2] == state.ResourceState(
-        compliance=state.Compliance.COMPLIANT,
-        last_handler_run=state.HandlerResult.SUCCESSFUL,
-        blocked=state.Blocked.NOT_BLOCKED,
+    assert agent.scheduler._state.resource_state[rid2] == ResourceState(
+        compliance=Compliance.COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid2].last_deployed,  # ignore this one
         last_handler_run_compliant=True,
     )
@@ -1919,9 +1919,9 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
 
     def assert_resource_state(
         resource: ResourceIdStr,
-        compliance: state.Compliance,
-        deploy_result: state.HandlerResult,
-        blocked_status: state.Blocked,
+        compliance: Compliance,
+        deploy_result: HandlerResult,
+        blocked_status: Blocked,
         attribute_hash: str,
     ) -> None:
         """
@@ -1982,51 +1982,51 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
     # rid7: deployed
     assert_resource_state(
         rid1,
-        state.Compliance.HAS_UPDATE,
-        state.HandlerResult.NEW,
-        state.Blocked.BLOCKED,
+        Compliance.HAS_UPDATE,
+        HandlerResult.NEW,
+        Blocked.BLOCKED,
         resources[rid1].attribute_hash,
     )
     assert_resource_state(
         rid2,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.NOT_BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.NOT_BLOCKED,
         resources[rid2].attribute_hash,
     )
     assert_resource_state(
         rid3,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.NOT_BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.NOT_BLOCKED,
         resources[rid3].attribute_hash,
     )
     assert_resource_state(
         rid4,
-        state.Compliance.UNDEFINED,
-        state.HandlerResult.NEW,
-        state.Blocked.BLOCKED,
+        Compliance.UNDEFINED,
+        HandlerResult.NEW,
+        Blocked.BLOCKED,
         resources[rid4].attribute_hash,
     )
     assert_resource_state(
         rid5,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.NOT_BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.NOT_BLOCKED,
         resources[rid5].attribute_hash,
     )
     assert_resource_state(
         rid6,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.NOT_BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.NOT_BLOCKED,
         resources[rid6].attribute_hash,
     )
     assert_resource_state(
         rid7,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.NOT_BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.NOT_BLOCKED,
         resources[rid7].attribute_hash,
     )
 
@@ -2059,51 +2059,51 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
     # rid7: deployed
     assert_resource_state(
         rid1,
-        state.Compliance.HAS_UPDATE,
-        state.HandlerResult.NEW,
-        state.Blocked.BLOCKED,
+        Compliance.HAS_UPDATE,
+        HandlerResult.NEW,
+        Blocked.BLOCKED,
         resources[rid1].attribute_hash,
     )
     assert_resource_state(
         rid2,
-        state.Compliance.HAS_UPDATE,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.BLOCKED,
+        Compliance.HAS_UPDATE,
+        HandlerResult.SUCCESSFUL,
+        Blocked.BLOCKED,
         resources[rid2].attribute_hash,
     )
     assert_resource_state(
         rid3,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.BLOCKED,
         resources[rid3].attribute_hash,
     )
     assert_resource_state(
         rid4,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.NOT_BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.NOT_BLOCKED,
         resources[rid4].attribute_hash,
     )
     assert_resource_state(
         rid5,
-        state.Compliance.UNDEFINED,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.BLOCKED,
+        Compliance.UNDEFINED,
+        HandlerResult.SUCCESSFUL,
+        Blocked.BLOCKED,
         resources[rid5].attribute_hash,
     )
     assert_resource_state(
         rid6,
-        state.Compliance.UNDEFINED,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.BLOCKED,
+        Compliance.UNDEFINED,
+        HandlerResult.SUCCESSFUL,
+        Blocked.BLOCKED,
         resources[rid6].attribute_hash,
     )
     assert_resource_state(
         rid7,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.NOT_BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.NOT_BLOCKED,
         resources[rid7].attribute_hash,
     )
 
@@ -2131,51 +2131,51 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
     # rid7: deployed
     assert_resource_state(
         rid1,
-        state.Compliance.HAS_UPDATE,
-        state.HandlerResult.NEW,
-        state.Blocked.BLOCKED,
+        Compliance.HAS_UPDATE,
+        HandlerResult.NEW,
+        Blocked.BLOCKED,
         resources[rid1].attribute_hash,
     )
     assert_resource_state(
         rid2,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.NOT_BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.NOT_BLOCKED,
         resources[rid2].attribute_hash,
     )
     assert_resource_state(
         rid3,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.BLOCKED,
         resources[rid3].attribute_hash,
     )
     assert_resource_state(
         rid4,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.NOT_BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.NOT_BLOCKED,
         resources[rid4].attribute_hash,
     )
     assert_resource_state(
         rid5,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.NOT_BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.NOT_BLOCKED,
         resources[rid5].attribute_hash,
     )
     assert_resource_state(
         rid6,
-        state.Compliance.UNDEFINED,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.BLOCKED,
+        Compliance.UNDEFINED,
+        HandlerResult.SUCCESSFUL,
+        Blocked.BLOCKED,
         resources[rid6].attribute_hash,
     )
     assert_resource_state(
         rid7,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.NOT_BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.NOT_BLOCKED,
         resources[rid7].attribute_hash,
     )
 
@@ -2201,16 +2201,16 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
 
     assert_resource_state(
         rid8,
-        state.Compliance.UNDEFINED,
-        state.HandlerResult.NEW,
-        state.Blocked.BLOCKED,
+        Compliance.UNDEFINED,
+        HandlerResult.NEW,
+        Blocked.BLOCKED,
         resources[rid8].attribute_hash,
     )
     assert_resource_state(
         rid9,
-        state.Compliance.UNDEFINED,
-        state.HandlerResult.NEW,
-        state.Blocked.BLOCKED,
+        Compliance.UNDEFINED,
+        HandlerResult.NEW,
+        Blocked.BLOCKED,
         resources[rid9].attribute_hash,
     )
 
@@ -2232,16 +2232,16 @@ async def test_unknowns(agent: TestAgent, make_resource_minimal) -> None:
 
     assert_resource_state(
         rid8,
-        state.Compliance.COMPLIANT,
-        state.HandlerResult.SUCCESSFUL,
-        state.Blocked.NOT_BLOCKED,
+        Compliance.COMPLIANT,
+        HandlerResult.SUCCESSFUL,
+        Blocked.NOT_BLOCKED,
         resources[rid8].attribute_hash,
     )
     assert_resource_state(
         rid9,
-        state.Compliance.UNDEFINED,
-        state.HandlerResult.NEW,
-        state.Blocked.BLOCKED,
+        Compliance.UNDEFINED,
+        HandlerResult.NEW,
+        Blocked.BLOCKED,
         resources[rid9].attribute_hash,
     )
 
@@ -2734,11 +2734,11 @@ async def test_state_of_skipped_resources_for_dependencies(agent: TestAgent, mak
     executor2.deploys[rid2].set_result(const.HandlerResourceState.skipped_for_dependency)
     await retry_limited_fast(utils.is_agent_done, scheduler=agent.scheduler, agent_name="agent2")
 
-    assert agent.scheduler._state.resource_state[rid2] == state.ResourceState(
+    assert agent.scheduler._state.resource_state[rid2] == ResourceState(
         # We are skipped, so not compliant
-        compliance=state.Compliance.NON_COMPLIANT,
-        last_handler_run=state.HandlerResult.SKIPPED,
-        blocked=state.Blocked.TEMPORARILY_BLOCKED,
+        compliance=Compliance.NON_COMPLIANT,
+        last_handler_run=HandlerResult.SKIPPED,
+        blocked=Blocked.TEMPORARILY_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid2].last_deployed,  # ignore
         last_handler_run_compliant=False,
     )
@@ -3168,10 +3168,10 @@ async def test_deploy_orphaned(agent: TestAgent, make_resource_minimal) -> None:
 
     # verify that the the resource is still considered undeployed, because it is considered new, i.e.
     # not the same as the one that just finished deploying
-    assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
-        compliance=state.Compliance.HAS_UPDATE,
-        last_handler_run=state.HandlerResult.NEW,
-        blocked=state.Blocked.NOT_BLOCKED,
+    assert agent.scheduler._state.resource_state[rid1] == ResourceState(
+        compliance=Compliance.HAS_UPDATE,
+        last_handler_run=HandlerResult.NEW,
+        blocked=Blocked.NOT_BLOCKED,
         last_deployed=None,
         last_handler_run_compliant=None,
     )
@@ -3180,10 +3180,10 @@ async def test_deploy_orphaned(agent: TestAgent, make_resource_minimal) -> None:
     await retry_limited_fast(lambda: rid1 in executor1.deploys)
     executor1.deploys[rid1].set_result(const.HandlerResourceState.deployed)
     await retry_limited_fast(lambda: agent.executor_manager.executors["agent1"].execute_count == 2)
-    assert agent.scheduler._state.resource_state[rid1] == state.ResourceState(
-        compliance=state.Compliance.COMPLIANT,
-        last_handler_run=state.HandlerResult.SUCCESSFUL,
-        blocked=state.Blocked.NOT_BLOCKED,
+    assert agent.scheduler._state.resource_state[rid1] == ResourceState(
+        compliance=Compliance.COMPLIANT,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        blocked=Blocked.NOT_BLOCKED,
         last_deployed=agent.scheduler._state.resource_state[rid1].last_deployed,  # ignore
         last_handler_run_compliant=True,
     )
