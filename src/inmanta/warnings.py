@@ -203,7 +203,8 @@ def deprecated_import_location(
         if new_module is None or not hasattr(importlib.import_module(new_module), name):
             raise AttributeError(f"module {module!r} has no attribute {name!r}")
         warnings.warn(
-            f"Importing {name} from {module} is deprecated and will stop working in the next major version: import it from {new_module}.",
+            f"Importing {name} from {module} is deprecated and will stop working in the next major version:"
+            f" import it from {new_module}.",
             category=DeprecationWarning,
             stacklevel=2,
         )
