@@ -22,8 +22,7 @@ from typing import Any
 import pytest
 
 from inmanta import references
-from inmanta.agent.handler import CRUDHandlerGeneric as CRUDHandler
-from inmanta.agent.handler import HandlerContext, LoggerABC, ResourcePurged
+from inmanta.agent.handler import CRUDHandler, HandlerContext, LoggerABC, ResourcePurged
 from inmanta.const import ResourceState
 from inmanta.dto.diff import AttributeStateChange
 from inmanta.references import Reference

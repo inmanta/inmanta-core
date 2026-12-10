@@ -142,8 +142,6 @@ Modules
     :undoc-members:
     :show-inheritance:
 
-.. autodata:: inmanta.module.INSTALL_OPTS
-
 .. autoclass:: inmanta.module.InvalidModuleException
 
 .. autoclass:: inmanta.module.InvalidMetadata

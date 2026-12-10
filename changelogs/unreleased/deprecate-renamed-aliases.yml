@@ -1,0 +1,5 @@
+description: "Using a name that was kept as an alias for a renamed one now raises a deprecation warning that names the replacement."
+change-type: minor
+destination-branches: [master]
+sections:
+  deprecation-note: "The aliases `inmanta.agent.handler.CRUDHandlerGeneric`, `inmanta.module.INSTALL_OPTS`, `WildDictPath.WILDCARD`, `SyncClient.timeout` and `inmanta.data.PRIMITIVE_SQL_TYPES` are deprecated and will be removed in the next major version. Use `CRUDHandler`, `InstallMode`, `WildCardValue.WILDCARD_CHARACTER`, `SyncClient.connection_timeout` and `inmanta.types.PRIMITIVE_SQL_TYPES` instead."

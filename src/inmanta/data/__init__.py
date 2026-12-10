@@ -112,8 +112,9 @@ LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from inmanta.dto.log import LogLine as LogLine  # noqa: F401
+    from inmanta.types import PRIMITIVE_SQL_TYPES as PRIMITIVE_SQL_TYPES  # noqa: F401
 else:
-    __getattr__ = deprecated_import_location(__name__, {"LogLine": "inmanta.dto.log"})
+    __getattr__ = deprecated_import_location(__name__, {"LogLine": "inmanta.dto.log", "PRIMITIVE_SQL_TYPES": "inmanta.types"})
 
 DBLIMIT = 100000
 APILIMIT = 1000
@@ -126,7 +127,6 @@ default_unset = object()
 
 # Defined in inmanta.types so that code that only needs the alias, such as the DTOs, does not have to import the database
 # access layer. Kept importable here because all its call sites are database code.
-PRIMITIVE_SQL_TYPES = inmanta.types.PRIMITIVE_SQL_TYPES
 
 # Building a TypeAdapter compiles a validator, so build the ones used per value once.
 BOOL_ADAPTER: pydantic.TypeAdapter[bool] = pydantic.TypeAdapter(bool)
@@ -326,7 +326,9 @@ class ColumnType:
     This implementation supports the PRIMITIVE_SQL_TYPES types, for more specific behavior, make a subclass.
     """
 
-    def __init__(self, base_type: type[PRIMITIVE_SQL_TYPES], nullable: bool, table_prefix: Optional[str] = None) -> None:
+    def __init__(
+        self, base_type: type[inmanta.types.PRIMITIVE_SQL_TYPES], nullable: bool, table_prefix: Optional[str] = None
+    ) -> None:
         self.base_type = base_type
         self.nullable = nullable
         self.table_prefix = table_prefix
@@ -351,7 +353,7 @@ class ColumnType:
         """
         return [(name, self, order)]
 
-    def get_value(self, value: object) -> Optional[PRIMITIVE_SQL_TYPES]:
+    def get_value(self, value: object) -> Optional[inmanta.types.PRIMITIVE_SQL_TYPES]:
         """
         Prepare the actual value for use as an argument in a prepared statement for this type
         """
@@ -457,8 +459,8 @@ class DatabaseOrderV2(ABC):
     def as_filter(
         self,
         offset: int,
-        column_value: Optional[PRIMITIVE_SQL_TYPES] = None,
-        id_value: Optional[PRIMITIVE_SQL_TYPES] = None,
+        column_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES] = None,
+        id_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES] = None,
         start: bool = True,
     ) -> tuple[list[str], list[object]]:
         """
@@ -563,8 +565,8 @@ class SingleDatabaseOrder(DatabaseOrderV2, ABC):
     def as_filter(
         self,
         offset: int,
-        column_value: Optional[PRIMITIVE_SQL_TYPES] = None,
-        id_value: Optional[PRIMITIVE_SQL_TYPES] = None,
+        column_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES] = None,
+        id_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES] = None,
         start: bool = True,
     ) -> tuple[list[str], list[object]]:
         """
@@ -619,7 +621,7 @@ class SingleDatabaseOrder(DatabaseOrderV2, ABC):
         order_column_name = self.order_by_column
         order_type: ColumnType = self.get_order_by_column_type()
 
-        def assert_not_null(in_value: Optional[PRIMITIVE_SQL_TYPES]) -> PRIMITIVE_SQL_TYPES:
+        def assert_not_null(in_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES]) -> inmanta.types.PRIMITIVE_SQL_TYPES:
             # Make mypy happy
             assert in_value is not None
             return in_value
@@ -652,8 +654,8 @@ class AbstractDatabaseOrderV2(SingleDatabaseOrder, ABC):
     def as_filter(
         self,
         offset: int,
-        column_value: Optional[PRIMITIVE_SQL_TYPES] = None,
-        id_value: Optional[PRIMITIVE_SQL_TYPES] = None,
+        column_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES] = None,
+        id_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES] = None,
         start: bool = True,
     ) -> tuple[list[str], list[object]]:
         """
