@@ -586,51 +586,34 @@ class Exporter:
                 else:
                     LOGGER.debug("  %s not in any resource set", rid)
 
-        def do_put(project_constraints: str | None = None, **kwargs: object) -> protocol.Result:
-            if partial_compile:
-                result = self.client.put_partial(
-                    tid=tid,
-                    resources=resources,
-                    resource_sets=self._resource_sets,
-                    unknowns=unknown_parameters,
-                    resource_state=self._resource_state,
-                    version_info=version_info,
-                    removed_resource_sets=resource_sets_to_remove,
-                    module_version_info=code_manager.get_module_version_info(),
-                    allow_handler_code_update=allow_handler_code_update,
-                    **kwargs,
-                )
-            else:
-                assert version is not None
-                result = self.client.put_version(
-                    tid=tid,
-                    version=version,
-                    resources=resources,
-                    resource_sets=self._resource_sets,
-                    unknowns=unknown_parameters,
-                    resource_state=self._resource_state,
-                    version_info=version_info,
-                    module_version_info=code_manager.get_module_version_info(),
-                    project_constraints=project_constraints,
-                    **kwargs,
-                )
-            return result
-
-        # Backward compatibility with ISO6 servers
         project = inmanta.module.Project.get()
-        pip_config = project.metadata.pip
-        project_constraints = project.get_all_constraints()
-        result = do_put(project_constraints=project_constraints, pip_config=pip_config)
-        if (
-            result.code == 400
-            and isinstance(result.result, dict)
-            and "Invalid request: request contains fields {'pip_config'}" in result.result.get("message", "")
-        ):
-            LOGGER.warning(
-                "Pip config will not be correctly picked up by the agent: "
-                "the orchestrator we are exporting to does not support this!"
+        if partial_compile:
+            result = self.client.put_partial(
+                tid=tid,
+                resources=resources,
+                resource_sets=self._resource_sets,
+                unknowns=unknown_parameters,
+                resource_state=self._resource_state,
+                version_info=version_info,
+                removed_resource_sets=resource_sets_to_remove,
+                module_version_info=code_manager.get_module_version_info(),
+                allow_handler_code_update=allow_handler_code_update,
+                pip_config=project.metadata.pip,
             )
-            result = do_put()
+        else:
+            assert version is not None
+            result = self.client.put_version(
+                tid=tid,
+                version=version,
+                resources=resources,
+                resource_sets=self._resource_sets,
+                unknowns=unknown_parameters,
+                resource_state=self._resource_state,
+                version_info=version_info,
+                module_version_info=code_manager.get_module_version_info(),
+                project_constraints=project.get_all_constraints(),
+                pip_config=project.metadata.pip,
+            )
 
         if result.code != 200:
             LOGGER.error("Failed to commit resource updates (%s)", result.result["message"])
