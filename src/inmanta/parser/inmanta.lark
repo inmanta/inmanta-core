@@ -347,7 +347,7 @@ _ELSE: "else"
 _ELIF: "elif"
 
 // REGEX terminal: matches "matching <whitespace> /regex/"
-// Priority 3 ensures it beats _MATCHING keyword (priority 2) via longer match
+// Priority 3 so it is tried before the _MATCHING keyword
 REGEX.3: /matching[ \t\r\n]+\/(?:[^\/\\\n]|\\.)+\//
 
 // Multi-character operators (defined before single-char to ensure correct matching)
