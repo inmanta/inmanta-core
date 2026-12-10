@@ -36,7 +36,7 @@ from configparser import RawConfigParser
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from itertools import chain
 from re import Pattern
-from typing import Generic, NewType, Optional, TypeVar, Union, cast, overload
+from typing import TYPE_CHECKING, Generic, NewType, Optional, TypeVar, Union, cast, overload
 from uuid import UUID
 
 import asyncpg
@@ -71,7 +71,6 @@ from inmanta.dto import paging as dto_paging
 from inmanta.dto import parameter as dto_parameter
 from inmanta.dto import resource as dto_resource
 from inmanta.dto import resource_state as dto_resource_state
-from inmanta.dto.log import LogLine as LogLine  # noqa: F401  kept importable as data.LogLine
 from inmanta.protocol.exceptions import BadRequest, NotFound
 from inmanta.server import config
 from inmanta.stable_api import stable_api
@@ -85,6 +84,7 @@ from inmanta.types import (
     api_boundary_datetime_normalizer,
 )
 from inmanta.vendor import pyformance
+from inmanta.warnings import deprecated_import_location
 from sqlalchemy import URL, AdaptedConnection, NullPool
 from sqlalchemy.dialects import registry
 from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
@@ -109,6 +109,11 @@ SESSION_FACTORY: async_sessionmaker[AsyncSession] | None = None
 
 
 LOGGER = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from inmanta.dto.log import LogLine as LogLine  # noqa: F401
+else:
+    __getattr__ = deprecated_import_location(__name__, {"LogLine": "inmanta.dto.log"})
 
 DBLIMIT = 100000
 APILIMIT = 1000
