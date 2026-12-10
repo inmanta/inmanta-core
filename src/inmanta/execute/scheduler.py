@@ -57,7 +57,9 @@ from inmanta.execute.runtime import (
 )
 
 if TYPE_CHECKING:
-    from inmanta.ast import BasicBlock, NamedType, Statement  # noqa: F401
+    from inmanta.ast import BasicBlock  # noqa: F401
+    from inmanta.ast.statements import Statement  # noqa: F401
+    from inmanta.ast.type import NamedType  # noqa: F401
     from inmanta.compiler import Compiler  # noqa: F401
     from inmanta.module import RelationPrecedenceRule
 

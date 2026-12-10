@@ -37,7 +37,8 @@ from inmanta.const import ParameterSource
 from inmanta.data import AUTO_DEPLOY, ResourcePersistentState
 from inmanta.db.models import AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles
 from inmanta.db.repository.code import CodeRepository
-from inmanta.deploy import persistence, state
+from inmanta.deploy import persistence
+from inmanta.dto import resource_state as dto_resource_state
 from inmanta.dto.code import InmantaModule as InmantaModuleDTO
 from inmanta.dto.diff import AttributeStateChange
 from inmanta.dto.install import PipConfig
@@ -368,10 +369,10 @@ async def test_resource_update(postgresql_client, client, clienthelper, server, 
                 changes={"attr1": AttributeStateChange(current=None, desired="test")},
                 change=const.Change.purged,
             ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_handler_run=state.HandlerResult.SUCCESSFUL,
-                blocked=state.Blocked.NOT_BLOCKED,
+            state=dto_resource_state.ResourceState(
+                compliance=dto_resource_state.Compliance.COMPLIANT,
+                last_handler_run=dto_resource_state.HandlerResult.SUCCESSFUL,
+                blocked=dto_resource_state.Blocked.NOT_BLOCKED,
                 last_deployed=now,
                 last_handler_run_compliant=True,
             ),
@@ -1443,10 +1444,10 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
                 },
                 change=const.Change.purged,
             ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_handler_run=state.HandlerResult.SUCCESSFUL,
-                blocked=state.Blocked.NOT_BLOCKED,
+            state=dto_resource_state.ResourceState(
+                compliance=dto_resource_state.Compliance.COMPLIANT,
+                last_handler_run=dto_resource_state.HandlerResult.SUCCESSFUL,
+                blocked=dto_resource_state.Blocked.NOT_BLOCKED,
                 last_deployed=now,
                 last_handler_run_compliant=True,
             ),
@@ -1519,10 +1520,10 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
                 changes={"attr1": AttributeStateChange(current="test", desired="test2")},
                 change=const.Change.created,
             ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_handler_run=state.HandlerResult.SUCCESSFUL,
-                blocked=state.Blocked.NOT_BLOCKED,
+            state=dto_resource_state.ResourceState(
+                compliance=dto_resource_state.Compliance.COMPLIANT,
+                last_handler_run=dto_resource_state.HandlerResult.SUCCESSFUL,
+                blocked=dto_resource_state.Blocked.NOT_BLOCKED,
                 last_deployed=datetime.now().astimezone(),
                 last_handler_run_compliant=True,
             ),
@@ -1569,10 +1570,10 @@ async def test_send_deploy_done_error_handling(server, client, environment, agen
                 changes={},
                 change=const.Change.nochange,
             ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_handler_run=state.HandlerResult.SUCCESSFUL,
-                blocked=state.Blocked.NOT_BLOCKED,
+            state=dto_resource_state.ResourceState(
+                compliance=dto_resource_state.Compliance.COMPLIANT,
+                last_handler_run=dto_resource_state.HandlerResult.SUCCESSFUL,
+                blocked=dto_resource_state.Blocked.NOT_BLOCKED,
                 last_deployed=datetime.now().astimezone(),
                 last_handler_run_compliant=True,
             ),

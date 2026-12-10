@@ -23,7 +23,6 @@ from typing import Sequence
 
 import inmanta.ast.type as inm_type
 import utils
-from inmanta import plugins
 from inmanta.ast import Namespace, Range, TypingException, statements
 from inmanta.ast.entity import Entity, Implementation
 from inmanta.ast.type import (
@@ -236,7 +235,7 @@ def test_issubtype_of_own_python_type() -> None:
         Any(),
         *[TypedList(primitive) for primitive in primitives],
         *[TypedDict(primitive) for primitive in primitives],
-        plugins.Null(),
+        Null(),
         inm_type.ReferenceType(Bool()),
         inm_type.OrReferenceType(Bool()),
         inm_type.Number(),
@@ -284,7 +283,7 @@ def test_issubtype_widening() -> None:
 
     assert not Integer().issubtype(String())
 
-    verify(plugins.Null(), NullableType(Integer()))
+    verify(Null(), NullableType(Integer()))
 
     verify(Union([Integer(), String()]), Union([Integer(), TypedList(Float()), String()]))
     verify(Union([Integer(), String()]), Any())

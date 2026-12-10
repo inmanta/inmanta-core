@@ -16,8 +16,18 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
-# This file is kept for backward compatibility
-from inmanta.agent.agent_new import Agent
-from inmanta.agent.executor import AgentInstance
+from typing import TYPE_CHECKING
 
-__all__ = ["AgentInstance", "Agent"]
+from inmanta.warnings import deprecated_import_location
+
+if TYPE_CHECKING:
+    from inmanta.agent.agent_new import Agent as Agent  # noqa: F401
+    from inmanta.agent.executor import AgentInstance as AgentInstance  # noqa: F401
+else:
+    __getattr__ = deprecated_import_location(
+        __name__,
+        {
+            "Agent": "inmanta.agent.agent_new",
+            "AgentInstance": "inmanta.agent.executor",
+        },
+    )
