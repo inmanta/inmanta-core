@@ -39,10 +39,9 @@ contextual lexer. The LALR tables are built once per process.
 
 **Grammar**: `inmanta.lark` defines the full Inmanta DSL grammar. Key design decisions:
 
-- **Keyword terminals use regex with negative lookahead** (`/in(?![a-zA-Z0-9_-])/`). Inmanta
-  identifiers can contain hyphens, so `"in"` as a plain string literal would incorrectly match
-  the prefix of identifiers like `int_value` or `index`. The `(?![a-zA-Z0-9_-])` lookahead
-  prevents this.
+- **Keyword terminals are plain strings** (`IN: "in"`). The `ID` terminal matches them too: Lark's
+  lexer matches the longest `ID` and turns it into the keyword only when the whole `ID` is one, so
+  identifiers like `int_value` or `in-use` stay identifiers.
 
 - **Named operator terminals** (`MUL_OP`, `MOD_OP`, `DIVISION_OP`, etc.). Anonymous inline
   string literals (`"*"`, `"%"`) are filtered from Lark transformer items, but we need the
