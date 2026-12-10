@@ -238,31 +238,3 @@ def test_cache_filename_includes_backend(tmp_path):
     assert ply_path != lark_path
     assert ".ply." in os.path.basename(ply_path)
     assert ".lark." in os.path.basename(lark_path)
-
-
-def test_grammar_cache_wrong_shape_rebuilds(tmp_path):
-    """A valid-pickle-but-wrong-shape grammar cache file is ignored so the caller
-    rebuilds, instead of raising past the loader (R9)."""
-    import pickle
-
-    from inmanta.parser import lark_parser
-
-    cache_file = str(tmp_path / "grammar.cache")
-    with open(cache_file, "wb") as fh:
-        pickle.dump({"not": "a lark parser"}, fh)
-
-    assert lark_parser._load_parser_from_cache(cache_file) is None
-
-
-def test_grammar_cache_save_is_atomic(tmp_path):
-    """Grammar cache save writes atomically (temp file + os.replace), leaves no temp
-    files behind, and round-trips (R9)."""
-    from inmanta.parser import lark_parser
-
-    cache_file = str(tmp_path / "grammar.cache")
-    built = lark_parser._build_lark_parser()
-
-    assert lark_parser._save_parser_to_cache(built, cache_file)
-    assert os.path.exists(cache_file)
-    assert os.listdir(tmp_path) == ["grammar.cache"]
-    assert lark_parser._load_parser_from_cache(cache_file) is not None

@@ -9,23 +9,33 @@ Tree) of statement objects that the compiler then normalizes and executes.
 
 ## Files
 
-| File                   | Description                                                                |
-| ---------------------- | -------------------------------------------------------------------------- |
-| `inmanta.lark`         | Lark grammar definition for the Inmanta DSL                                |
-| `lark_parser.py`       | Lark-based parser and transformer (active parser)                          |
-| `keywords.py`          | Canonical list of reserved keywords (single source of truth)               |
-| `cache.py`             | Per-file AST cache manager (`CacheManager`)                                |
-| `pickle.py`            | Custom pickler/unpickler for AST objects (handles `Namespace` replacement) |
+| File                  | Description                                                                |
+| --------------------- | -------------------------------------------------------------------------- |
+| `dispatch.py`         | Selects the backend (`INMANTA_PARSER`) and re-exports its API              |
+| `inmanta.lark`        | Lark grammar definition for the Inmanta DSL                                |
+| `lark_parser.py`      | Lark backend: parser and transformer                                       |
+| `plyInmantaParser.py` | PLY backend: parser (default)                                              |
+| `plyInmantaLex.py`    | PLY backend: lexer                                                         |
+| `keywords.py`         | Canonical list of reserved keywords, shared by both backends               |
+| `strings.py`          | String literal and f-string helpers, shared by both backends               |
+| `cache.py`            | Per-file AST cache manager (`CacheManager`)                                |
+| `pickle.py`           | Custom pickler/unpickler for AST objects (handles `Namespace` replacement) |
 
 ## Architecture
 
-### Active Parser: Lark
+### Backend selection
 
-The active parser is implemented using [Lark](https://lark-parser.readthedocs.io/), a Python
-parsing library. It uses an LALR(1) parser with a contextual lexer.
+Two parser backends exist side by side: PLY (the default) and Lark. The `INMANTA_PARSER`
+environment variable (`ply` or `lark`) selects one at import time. All consumers import from
+`dispatch.py`, never from a backend module directly.
 
-**Entry point**: `lark_parser.parse(namespace, filename, content)` returns a list of
-`Statement` AST nodes.
+**Entry point**: `dispatch.parse(namespace, filename, content)` returns a list of `Statement`
+AST nodes.
+
+### Lark backend
+
+The Lark backend uses [Lark](https://lark-parser.readthedocs.io/)'s LALR(1) parser with a
+contextual lexer. The LALR tables are built once per process.
 
 **Grammar**: `inmanta.lark` defines the full Inmanta DSL grammar. Key design decisions:
 
@@ -48,31 +58,18 @@ parsing library. It uses an LALR(1) parser with a contextual lexer.
   as `map_lookup`, not `index_lookup`. The grammar has an explicit `attr_ref "[" operand "]"`
   alternative in `map_lookup` to handle this.
 
-- **Filtered keyword terminals**: Many keyword terminals are renamed with a `_` prefix (e.g.
-  `_TYPEDEF`, `_AS`, `_END`) so Lark's contextual lexer auto-filters them from the transformer
-  arguments, reducing per-call overhead. The exceptions are `FOR` and `IF`, which are kept
-  unfiltered because their token is used as the source position for the enclosing statement.
+- **Filtered keyword terminals**: Keyword terminals that carry no information are named with a
+  `_` prefix (e.g. `_TYPEDEF`, `_AS`, `_END`) so Lark leaves them out of the transformer
+  arguments. `FOR` and `IF` are kept because their token is the source position of the
+  enclosing statement.
 
-- **Transparent rules**: Several intermediate grammar rules are marked `?` (e.g. `?statement`,
-  `?operand`, `?relation`) so Lark inlines the single child directly without creating a Tree
-  node, avoiding unnecessary transformer dispatch.
+- **Transparent rules**: Intermediate rules are marked `?` (e.g. `?statement`, `?operand`,
+  `?relation`) so Lark inlines a single child instead of creating a tree node for it.
 
-**Transformer**: `InmantaTransformer` (in `lark_parser.py`) is a Lark `Transformer`
-subclass decorated with `@v_args(inline=True)` so every rule callback receives its children as
-individual positional arguments. Position information is derived directly from token attributes
-(`token.line`, `token.start_pos`) rather than from `propagate_positions`, which avoids the
-overhead of Lark annotating every tree node.
-
-The transformer builds a pre-computed dispatch dict at construction time (`_call_dispatch`) by
-walking the class MRO and binding `_VArgsWrapper.base_func` methods directly. The overridden
-`_call_userfunc` uses this dict for O(1) dispatch, bypassing the per-call `__get__` overhead
-from the default Lark implementation.
-
-### Legacy: PLY (removed)
-
-`plyInmantaParser.py` and `plyInmantaLex.py` have been removed. The reserved keyword set
-is now defined in `keywords.py` as `RESERVED_KEYWORDS` and imported by `lark_parser.py`.
-The `ply` pip dependency has been removed from `setup.py`.
+**Transformer**: `InmantaTransformer` (in `lark_parser.py`) is a Lark `Transformer` subclass
+that turns the parse tree into AST statements. It is decorated with `@v_args(inline=True)`, so
+every rule callback receives its children as individual, typed positional arguments. Source
+positions come from the tokens (`token.line`, `token.column`), as in the PLY backend.
 
 ## Error Handling
 
@@ -90,17 +87,6 @@ parser's output:
 
 ## Caching
 
-The parser uses two levels of caching:
-
-**Lark grammar cache** (`attach_to_project` / `detach_from_project` in `lark_parser.py`):
-The Lark parser is built once per process and its compiled LALR tables are cached to disk as
-`lark_grammar_{hash}.cache` (where `{hash}` is a truncated SHA-256 of the grammar text).
-The cache is stored alongside the parser module for fast startup; if the module directory is
-not writable, `attach_to_project()` falls back to `.cfcache/` inside the project directory.
-Cache invalidation is automatic: changing the grammar produces a different hash, so the old
-cache file is ignored and a new one is created. `detach_from_project()` resets the parser to
-uncached mode.
-
 **Per-file AST cache** (`cache.py` / `pickle.py`): Each `.cf` file's parsed AST statements are
 cached in `.cfcache/` as versioned `.cfc` files. On subsequent compilations, `CacheManager.un_cache`
 checks if the cached file exists and its source file hasn't been modified (mtime comparison). Cache
@@ -111,46 +97,18 @@ be disabled with `--no-cache`.
 
 ## Performance
 
-### Benchmark: juniper-mx v23 (16803 .cf files)
+Parse time without the AST cache, for every `.cf` file of `inmanta-module-connect` with all vendor
+extras installed (25928 files, 179 MB, mostly generated yang modules):
 
-Full `inmanta compile` on a project that includes all files from the juniper-mx v23 module:
+PERF_TABLE
 
-| Parser                           | Parsing | Total compile | User wall clock time |
-| -------------------------------- | ------- | ------------- | -------------------- |
-| PLY with cold cache              | 131.7s  | 146.7s        | 193.5s               |
-| PLY with warm cache              | 67.7s   | 84.7s         | 134.5s               |
-| Lark without cache               | 125.1s  | 138.7s        | 181.8s               |
-| Lark with cold cache             | 154.1s  | 168.7s        | 215.3s               |
-| Lark with warm cache             | 48.8s   | 62.4s         | 110.9s               |
-
-Lark is **5% faster** than PLY for raw parsing (no cache on either side). With a warm AST cache,
-Lark is **28% faster** than PLY with warm cache (48.8s vs 67.7s parsing, 110.9s vs 134.5s total).
-Cold cache adds overhead from pickling the AST on the first run, but subsequent runs benefit from
-the cached AST.
-
-### Optimizations applied
-
-The following optimizations were applied to close the initial 3× gap between Lark and PLY:
-
-| Optimization                     | Effect                                                                 |
-| -------------------------------- | ---------------------------------------------------------------------- |
-| Transparent rules (`?` prefix)   | Fewer tree nodes to allocate and transform                             |
-| Filtered terminals (`_KEYWORD`)  | Keywords auto-removed from transformer args                            |
-| Custom `_transform_tree` loop    | Replaces Lark's 4-function dispatch chain with a single recursive loop |
-| Pre-built dispatch dict          | O(1) method lookup per rule, bypasses `_VArgsWrapper.__get__`          |
-| Friedl-unrolled string regexes   | ~46% faster lexing of STRING/RSTRING/FSTRING                           |
-| `propagate_positions` removal    | Positions derived from tokens directly (~2s saving)                    |
-| `_lark_parser_default` singleton | Build LALR tables once per process                                     |
-| Grammar hash cache filename      | Automatic stale-cache eviction on grammar changes                      |
-| `dispatch_table` for pickle      | 10× faster AST serialization (C-level type check)                      |
-| `_safe_decode` fast path         | 57× faster string literal decoding (skip backslash-free strings)       |
+With a warm AST cache neither backend parses: the cached statements are loaded instead.
 
 ## Why Lark?
 
 The PLY parser had several limitations:
 
-1. **Maintenance**: PLY is no longer actively maintained and uses a C-extension based lexer
-   that is harder to extend and debug.
+1. **Maintenance**: PLY is no longer actively maintained.
 
 2. **Grammar readability**: Lark's grammar syntax is more readable and closer to standard BNF,
    making it easier to reason about and modify.

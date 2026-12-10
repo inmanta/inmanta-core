@@ -19,21 +19,16 @@ Lark-based parser for the Inmanta DSL.
 """
 
 import functools
-import hashlib
 import logging
 import os
 import re
-import sys
-import tempfile
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from re import error as RegexError
-from typing import Callable, ClassVar, NamedTuple, NoReturn, Optional, Union
+from typing import NamedTuple, NoReturn, Optional, Union
 
-from lark import Lark, Token, Transformer, Tree, UnexpectedCharacters, UnexpectedEOF, UnexpectedInput
-from lark import __version__ as lark_version
-from lark import v_args
+from lark import Lark, Token, Transformer, UnexpectedCharacters, UnexpectedEOF, UnexpectedInput, v_args
 from lark.exceptions import UnexpectedToken, VisitError
 
 from inmanta.ast import LocatableString, Location, Namespace, Range, RuntimeException
@@ -63,7 +58,6 @@ from inmanta.ast.statements.define import (
 )
 from inmanta.ast.statements.generator import ConditionalExpression, Constructor, For, If, ListComprehension, WrappedKwargs
 from inmanta.ast.variables import AttributeReference, Reference
-from inmanta.const import CF_CACHE_DIR
 from inmanta.execute.util import NoneValue
 from inmanta.parser import InvalidNamespaceAccess, ParserException, ParserWarning, strings
 from inmanta.parser.cache import CacheManager
@@ -78,110 +72,22 @@ _GRAMMAR_FILE = os.path.join(os.path.dirname(__file__), "inmanta.lark")
 with open(_GRAMMAR_FILE, encoding="utf-8") as _f:
     _GRAMMAR = _f.read()
 
-# Salt the on-disk cache key with everything that affects the serialised LALR
-# tables: grammar text, Lark version, Python version, and the parser options used
-# in _build_lark_parser. Lark.save embeds no version of its own, so without this an
-# upgrade of Lark or Python could silently load incompatible cached tables.
-_GRAMMAR_HASH: str = hashlib.sha256(
-    "\0".join([_GRAMMAR, lark_version, sys.version, "lalr", "maybe_placeholders=False"]).encode()
-).hexdigest()[:16]
-
-# Singleton parser — built once per process, never reset.
-# The grammar cache is stored alongside this module for fast startup.
-# If the module directory is not writable (e.g. system package install),
-# attach_to_project() falls back to the project's .cfcache directory.
+# Singleton parser: the LALR tables are built once per process.
 _lark_parser: Optional[Lark] = None
-
-_MODULE_DIR: str = os.path.dirname(os.path.abspath(__file__))
-_MODULE_CACHE_FILE: str = os.path.join(_MODULE_DIR, f"lark_grammar_{_GRAMMAR_HASH}.cache")
-
-
-def _build_lark_parser() -> Lark:
-    return Lark(_GRAMMAR, parser="lalr", maybe_placeholders=False)
-
-
-def _load_parser_from_cache(cache_file: str) -> Optional[Lark]:
-    """Try to load a serialised Lark parser from *cache_file*. Returns None on any failure."""
-    if not os.path.exists(cache_file):
-        return None
-    try:
-        with open(cache_file, "rb") as f:
-            return Lark.load(f)
-    except Exception:
-        # Cache loading is strictly best-effort; a wrong-shape file (e.g. after a Lark
-        # upgrade) can raise KeyError/TypeError/AssertionError, so catch broadly and rebuild.
-        LOGGER.debug("Failed to load Lark grammar cache from %s, will rebuild", cache_file, exc_info=True)
-        return None
-
-
-def _save_parser_to_cache(parser: Lark, cache_file: str) -> bool:
-    """Persist *parser* to *cache_file* atomically. Returns True on success."""
-    try:
-        fd, tmp_file = tempfile.mkstemp(dir=os.path.dirname(cache_file), suffix=".tmp")
-    except OSError:
-        return False
-    try:
-        with os.fdopen(fd, "wb") as f:
-            parser.save(f)
-        os.replace(tmp_file, cache_file)
-        return True
-    except OSError:
-        return False
-    finally:
-        if os.path.exists(tmp_file):
-            try:
-                os.unlink(tmp_file)
-            except OSError:
-                pass
-
 
 cache_manager = CacheManager("lark")
 
-# Set to True after a failed grammar cache write to avoid retrying on every
-# attach_to_project call (e.g. on read-only installs).
-_grammar_cache_write_failed: bool = False
-
 
 def _get_parser() -> Lark:
-    """Return the singleton parser, building it exactly once.
-
-    Tries to load from the module-directory cache first (~10 ms).
-    On cache miss, builds from grammar and persists to the module directory.
-    """
+    """Return the singleton parser, building it on first use."""
     global _lark_parser
-    if _lark_parser is not None:
-        return _lark_parser
-
-    loaded = _load_parser_from_cache(_MODULE_CACHE_FILE)
-    if loaded is not None:
-        _lark_parser = loaded
-        return loaded
-
-    _lark_parser = _build_lark_parser()
-    _save_parser_to_cache(_lark_parser, _MODULE_CACHE_FILE)
+    if _lark_parser is None:
+        _lark_parser = Lark(_GRAMMAR, parser="lalr", maybe_placeholders=False)
     return _lark_parser
 
 
 def attach_to_project(project_dir: str) -> None:
-    """
-    Attach to a project directory for AST caching.
-
-    Ensures the grammar cache exists (in the module directory or, as a fallback,
-    in the project's .cfcache directory) and attaches the AST cache manager.
-    """
-    global _grammar_cache_write_failed
-
-    # Ensure the parser singleton is initialised.
-    parser = _get_parser()
-
-    if not _grammar_cache_write_failed and not os.path.exists(_MODULE_CACHE_FILE):
-        # Module dir not writable — fall back to project cache.
-        cache_dir = os.path.join(project_dir, CF_CACHE_DIR)
-        os.makedirs(cache_dir, exist_ok=True)
-        fallback_cache = os.path.join(cache_dir, f"lark_grammar_{_GRAMMAR_HASH}.cache")
-        if not _save_parser_to_cache(parser, fallback_cache):
-            _grammar_cache_write_failed = True
-
+    """Attach the AST cache to a project directory."""
     cache_manager.attach_to_project(project_dir)
 
 
@@ -304,31 +210,6 @@ def _safe_decode(raw: str, warning_msg: str, location: Location) -> str:
 # ---- Transformer ----
 
 
-def _build_rule_dispatch(cls: type) -> dict[str, Callable[..., object]]:
-    """Map each grammar rule-alias name to its unbound transformer function.
-
-    The class-level @v_args(inline=True) wraps every rule method in a _VArgsWrapper
-    descriptor (so methods receive typed positional children). We unwrap to the plain
-    function; dispatch then calls it as f(self, *children), skipping the descriptor's
-    per-call functools overhead.
-    """
-    dispatch: dict[str, Callable[..., object]] = {}
-    seen: set[str] = set()
-    for klass in cls.__mro__:
-        for name, desc in klass.__dict__.items():
-            if name.startswith("_") or name in seen:
-                continue
-            seen.add(name)
-            vw = getattr(desc, "visit_wrapper", None)
-            if vw is None:
-                continue
-            # Every rule method uses @v_args(inline=True) (the _vargs_inline wrapper), so
-            # the unbound base_func is safe to call as f(self, *children).
-            assert getattr(vw, "__name__", "") == "_vargs_inline", f"unexpected visit_wrapper for rule {name!r}"
-            dispatch[name] = getattr(desc, "base_func", desc)
-    return dispatch
-
-
 @v_args(inline=True)
 class InmantaTransformer(Transformer[Token, list[Statement]]):
     """
@@ -340,79 +221,10 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
     its children as individual positional arguments (instead of a single list[object]).
     """
 
-    # Rule dispatch table (rule-alias name -> unbound transformer function), built once
-    # per class and cached here rather than rebuilt per file. See _build_rule_dispatch.
-    _rule_dispatch: ClassVar[dict[str, Callable[..., object]]]
-
     def __init__(self, tfile: str, namespace: Namespace) -> None:
-        super().__init__(visit_tokens=False)
+        super().__init__()
         self.file = tfile
         self.namespace = namespace
-        # The dispatch table depends only on the class, so build it once and cache it on
-        # the class instead of rebuilding a 127-entry dict per file. Storing unbound
-        # functions (invoked as f(self, *children)) also avoids the per-instance
-        # bound-method reference cycle that previously forced gc-only reclamation.
-        cls = type(self)
-        if "_rule_dispatch" not in cls.__dict__:
-            cls._rule_dispatch = _build_rule_dispatch(cls)
-
-    def _transform_tree(self, tree: Tree[Token]) -> object:
-        """
-        Optimised single-pass tree transformer.
-
-        Replaces Lark's 4-function call chain
-        (transform → _transform_children generator → _call_userfunc → dispatch)
-        with one tight recursive loop per tree node:
-
-        For each child:
-          - If it is a Tree (non-transparent sub-rule), recurse.
-          - If it is a Token, pass it through unchanged (visit_tokens=False means
-            Lark's default path would also skip it; we just inline that skip).
-
-        After collecting all transformed children, look up the rule callback in
-        the pre-built _call_dispatch dict (populated in __init__) and call it
-        directly with *children — no VArgsWrapper.__get__, no functools overhead,
-        no generator object, no isinstance-Token loop, no Discard check.
-
-        Falls through to __default__ for any rule not in _call_dispatch (transparent
-        rules are already inlined by Lark's LALR engine before we see them).
-
-        Single-scan optimisation: if no child is a Tree (the common case for
-        leaf-heavy rules), we reuse tree.children directly instead of allocating
-        a new list. Only when a sub-Tree is encountered do we materialise a new
-        list, seeded with the already-seen Token children.
-        """
-        children = tree.children
-        # Fast path: scan to find first Tree child.  For all-token nodes (common
-        # in leaf rules like ns_ref_id, const_string, …) this avoids any list
-        # allocation at all.
-        new_children: list[object] | None = None
-        for i, c in enumerate(children):
-            if type(c) is Tree:
-                if new_children is None:
-                    # First sub-Tree found at index i — seed the new list with
-                    # the Token children we've already passed over.
-                    new_children = list(children[:i])
-                new_children.append(self._transform_tree(c))
-            elif new_children is not None:
-                # We are already building a new list — append this Token.
-                new_children.append(c)
-        effective_children: list[object] = new_children if new_children is not None else children  # type: ignore[assignment]
-        f = self._rule_dispatch.get(tree.data)
-        if f is None:
-            return self.__default__(tree.data, effective_children, tree.meta)  # type: ignore[no-untyped-call]
-        try:
-            return f(self, *effective_children)
-        except Exception as e:
-            raise VisitError(tree.data, tree, e) from e  # type: ignore[no-untyped-call]
-
-    def transform(self, tree: Tree[Token]) -> list[Statement]:
-        """
-        Entry point: replaces the default Transformer.transform() which does
-        list(_transform_children([tree])) — a generator over a single-element list.
-        We call _transform_tree directly, eliminating that extra generator hop.
-        """
-        return self._transform_tree(tree)  # type: ignore[return-value]
 
     # ---- Position helpers ----
 

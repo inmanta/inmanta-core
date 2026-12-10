@@ -2265,47 +2265,6 @@ std::print(s1)
     )
 
 
-@pytest.mark.lark_only
-def test_grammar_cache_in_module_dir() -> None:
-    """The grammar cache file is stored next to the parser module. The file is created when
-    inmanta is loaded.
-    """
-    from inmanta import app  # noqa: F401
-    from inmanta.parser import lark_parser
-
-    assert os.path.exists(lark_parser._MODULE_CACHE_FILE), f"Expected grammar cache at {lark_parser._MODULE_CACHE_FILE}"
-    assert os.path.dirname(lark_parser._MODULE_CACHE_FILE) == lark_parser._MODULE_DIR
-
-
-@pytest.mark.lark_only
-def test_grammar_cache_fallback_to_project_dir(tmp_path: "os.PathLike[str]") -> None:
-    """When the module directory cache is missing, attach_to_project falls back to .cfcache."""
-    from unittest.mock import patch
-
-    from inmanta.parser import lark_parser
-
-    project_dir = str(tmp_path)
-
-    # Pretend the module-dir cache does not exist and cannot be written,
-    # so attach_to_project must fall back to the project .cfcache directory.
-    fake_module_cache = os.path.join(str(tmp_path), "nonexistent", "grammar.cache")
-    with patch.object(lark_parser, "_MODULE_CACHE_FILE", fake_module_cache):
-        lark_parser.attach_to_project(project_dir)
-
-        fallback_cache = os.path.join(
-            project_dir,
-            lark_parser.CF_CACHE_DIR,
-            f"lark_grammar_{lark_parser._GRAMMAR_HASH}.cache",
-        )
-        assert os.path.exists(fallback_cache), f"Expected fallback grammar cache at {fallback_cache}"
-
-        # Parser should still work after fallback.
-        stmts = parse_code("x = 1")
-        assert len(stmts) == 1
-
-        lark_parser.detach_from_project()
-
-
 def _make_pickled_ast(namespace: Namespace) -> bytes:
     """Parse a simple snippet and pickle the resulting AST statements."""
     stmts = base_parse(namespace, "test", "x = 1")
