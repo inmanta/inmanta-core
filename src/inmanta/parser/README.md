@@ -107,7 +107,7 @@ extras installed (25928 files, 179 MB, mostly generated yang modules):
 | Backend | Time    | vs PLY |
 | ------- | ------: | -----: |
 | PLY     | 54.2 s  |  1.00x |
-| Lark    | 100.6 s |  1.86x |
+| Lark    | 84.6 s  |  1.56x |
 
 Python 3.14, AMD Ryzen 9 9950X, median of 3 rounds.
 
