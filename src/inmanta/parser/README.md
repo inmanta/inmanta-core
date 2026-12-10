@@ -66,7 +66,11 @@ contextual lexer. The LALR tables are built once per process.
   `?relation`) so Lark inlines a single child instead of creating a tree node for it.
 
 **Transformer**: `InmantaTransformer` (in `lark_parser.py`) is a Lark `Transformer` subclass
-that turns the parse tree into AST statements. It is decorated with `@v_args(inline=True)`, so
+that builds the AST statements. It is embedded in the parser (`Lark(..., transformer=...)`): Lark
+calls the method of a rule when the LALR parser reduces it, so no parse tree is built and there is
+no tree traversal, and so no limit on nesting depth. The one transformer instance holds the file
+and namespace of the parse in progress, so parses are serialized with a lock. It is decorated with
+`@v_args(inline=True)`, so
 every rule callback receives its children as individual, typed positional arguments. Source
 positions come from the tokens (`token.line`, `token.column`), as in the PLY backend.
 
