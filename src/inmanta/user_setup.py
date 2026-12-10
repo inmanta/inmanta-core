@@ -109,7 +109,7 @@ async def connect_to_db() -> None:
 
     connection_pool_min_size = server_config.server_db_connection_pool_min_size.get()
     connection_pool_max_size = server_config.server_db_connection_pool_max_size.get()
-    connection_timeout = server_config.db_connection_timeout.get()
+    connection_timeout = server_config.server_db_connection_timeout.get()
 
     await start_engine(
         database_username=server_config.db_username.get(),

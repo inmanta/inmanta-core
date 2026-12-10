@@ -480,20 +480,6 @@ class ModuleTool(ModuleLikeTool):
             parents=parent_parsers,
         )
 
-        install: ArgumentParser = subparser.add_parser(
-            "install",
-            parents=parent_parsers,
-            help="This command is no longer supported.",
-            description="""
-        The 'inmanta module install' command is no longer supported. Instead, use one of the following approaches:
-
-        1. To install a module in editable mode, use 'pip install -e .'.
-        2. For a non-editable installation, first run 'inmanta module build' followed by 'pip install ./dist/<dist-package>'.
-            """.strip(),
-        )
-        install.add_argument("-e", "--editable", action="store_true", help="Install in editable mode.")
-        install.add_argument("path", nargs="?", help="The path to the module.")
-
         # not currently working
         subparser.add_parser(
             "verify",
@@ -829,19 +815,6 @@ When a development release is done using the --dev option, this command:
         for row in table:
             t.add_row(row)
         print(t.draw())
-
-    def install(self, editable: bool = False, path: Optional[str] = None) -> None:
-        """
-        This command is no longer supported.
-        Use 'pip install -e .' to install a module in editable mode.
-        Use 'inmanta module build' followed by 'pip install ./dist/<dist-package>' for non-editable install.
-        """
-        raise CLIException(
-            "The 'inmanta module install' command is no longer supported. "
-            "For editable mode installation, use 'pip install -e .'. "
-            "For a regular installation, first run 'inmanta module build' and then 'pip install ./dist/<dist-package>'.",
-            exitcode=1,
-        )
 
     def verify(self) -> None:
         """

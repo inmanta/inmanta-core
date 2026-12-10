@@ -32,7 +32,6 @@ import pytest
 
 import inmanta.util
 from inmanta import compiler, const, env, loader, module
-from inmanta.command import CLIException
 from inmanta.dto.install import PipConfig
 from inmanta.env import CommandRunner, ConflictingRequirements, PackageNotFound
 from inmanta.module import InmantaModuleRequirement, InstallMode
@@ -303,20 +302,6 @@ def test_3322_module_install_preinstall_cleanup(
     )
     run_module_install(module_path, pip_config)
     assert not model_file_installed()
-
-
-def test_module_install_exception() -> None:
-    """
-    Verify that the "inmanta module install" commands raises an exception
-    """
-
-    with pytest.raises(
-        CLIException,
-        match="The 'inmanta module install' command is no longer supported. For editable mode "
-        "installation, use 'pip install -e .'. For a regular installation, first run 'inmanta module "
-        "build' and then 'pip install ./dist/<dist-package>'.",
-    ):
-        ModuleTool().execute("install", [])
 
 
 @pytest.mark.parametrize_any(

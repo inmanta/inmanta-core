@@ -25,7 +25,6 @@ import os
 import re
 import shutil
 import uuid
-import warnings
 from collections import defaultdict
 from collections.abc import Set
 from concurrent import futures
@@ -36,7 +35,7 @@ import asyncpg
 from asyncpg import StringDataRightTruncationError
 
 from inmanta import config, const, data
-from inmanta.data import AUTOSTART_AGENT_DEPLOY_INTERVAL, AUTOSTART_AGENT_REPAIR_INTERVAL, Setting
+from inmanta.data import AUTOSTART_AGENT_DEPLOY_INTERVAL, AUTOSTART_AGENT_REPAIR_INTERVAL
 from inmanta.db.models import Token
 from inmanta.db.repository.token import TokenRepository
 from inmanta.dto import auth as dto_auth
@@ -792,19 +791,3 @@ class EnvironmentService(protocol.ServerSlice):
                     await current_listener.environment_action_updated(updated_env, original_env)
             except Exception:
                 LOGGER.warning("Notifying listener of %s failed with the following exception", action.value, exc_info=True)
-
-    async def register_setting(self, setting: Setting) -> None:
-        """
-        Should only be called during pre-start
-        Adds a new setting to the environments from outside inmanta-core.
-        As example, inmanta-lsm can use this method to add settings that are only
-        relevant for inmanta-lsm but that are needed in the environment.
-        :param setting: the setting that should be added to the existing settings
-        """
-        warnings.warn(
-            "Registering environment settings via the inmanta.server.services.environmentservice.register_setting endpoint "
-            "is deprecated. Environment settings defined by an extension should be advertised via the "
-            "register_environment_settings method of the inmanta_ext.<extension_name>.extension.py file of an extension.",
-            category=DeprecationWarning,
-        )
-        data.Environment.register_setting(setting)
