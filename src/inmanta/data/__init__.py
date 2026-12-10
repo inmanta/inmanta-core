@@ -1061,9 +1061,12 @@ class SimpleQueryBuilder(BaseQueryBuilder):
         return full_query, self.values
 
 
+@warnings.deprecated("Use inmanta.util.to_json instead")
 def json_encode(value: object) -> str:
-    # see json_encode in tornado.escape
-    return json.dumps(value, default=util.internal_json_encoder)
+    """
+    Deprecated: use inmanta.util.to_json. Encodes the value like to_json does.
+    """
+    return util.to_json(value).decode()
 
 
 T = TypeVar("T")
@@ -1909,10 +1912,10 @@ class BaseDocument(metaclass=DocumentMeta):
     @classmethod
     def _get_value(cls, value: object) -> object:
         if isinstance(value, dict):
-            return json_encode(value)
+            return util.to_json(value).decode()
 
         if isinstance(value, BaseModel):
-            return json_encode(value)
+            return util.to_json(value).decode()
 
         if isinstance(value, list):
             return [cls._get_value(x) for x in value]
@@ -6746,7 +6749,7 @@ class DryRun(BaseDocument):
                         query,
                         dryrun_id,
                         [result.resource_id for result in results],
-                        [json_encode(result.changes) for result in results],
+                        [util.to_json(result.changes).decode() for result in results],
                         [result.diff_status.value if result.diff_status is not None else None for result in results],
                     )
             except asyncpg.ForeignKeyViolationError:
@@ -7275,7 +7278,7 @@ class DiscoveredResource(BaseDocument):
             [r.resource_type for r in discovered_resources],
             [r.resource_id_value for r in discovered_resources],
             [r.discovery_resource_id for r in discovered_resources],
-            [json_encode(r.values) for r in discovered_resources],
+            [util.to_json(r.values).decode() for r in discovered_resources],
             connection=connection,
         )
 

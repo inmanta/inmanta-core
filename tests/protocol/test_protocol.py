@@ -628,6 +628,8 @@ def test_deprecated_json_encoders() -> None:
     """
     Test that the deprecated json encoders warn and encode like to_json
     """
+    from inmanta import data
+
     value = {"timestamp": datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc), "tags": {"a"}}
     expected = json.loads(util.to_json(value))
 
@@ -637,6 +639,10 @@ def test_deprecated_json_encoders() -> None:
         assert json.loads(json.dumps(value, default=protocol.common.custom_json_encoder)) == expected
     with pytest.deprecated_call():
         assert json.loads(json.dumps(value, default=util.api_boundary_json_encoder)) == expected
+    with pytest.deprecated_call():
+        assert json.loads(json.dumps(value, default=util.internal_json_encoder)) == expected
+    with pytest.deprecated_call():
+        assert json.loads(data.json_encode(value)) == expected
 
 
 async def test_api_body_big_int(server_config, async_finalizer):
