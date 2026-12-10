@@ -31,6 +31,7 @@ from inmanta.dto.auth import AuthMethod, RoleAssignmentsPerEnvironment
 from inmanta.protocol import common, exceptions
 from inmanta.protocol.auth import auth, decorators, policy_engine, providers
 from inmanta.protocol.decorators import handle, method, typedmethod
+from inmanta.protocol.endpoints import Client
 from inmanta.server import config as server_config
 from inmanta.server import protocol
 from inmanta.server.bootloader import InmantaBootloader
@@ -188,7 +189,7 @@ async def test_no_dashes_in_env_variables():
         assert "-" not in setting
 
 
-async def create_client_for_user(client, username: str, password: str) -> protocol.Client:
+async def create_client_for_user(client, username: str, password: str) -> Client:
     """
     Create a client for the given user that uses a token containing the roles
     the user has at the moment this method is called.
@@ -196,7 +197,7 @@ async def create_client_for_user(client, username: str, password: str) -> protoc
     result = await client.login(username=username, password=password)
     assert result.code == 200
     config.Config.set("client_rest_transport", "token", result.result["data"]["token"])
-    return protocol.Client("client")
+    return Client("client")
 
 
 @pytest.mark.parametrize(
@@ -371,7 +372,7 @@ async def test_enforce_auth_method_property(
     """
     # Create a client that doesn't include an authorization token in its requests to the server.
     config.Config.get("client_rest_transport", "token", None) is None
-    client = protocol.Client("client")
+    client = Client("client")
     result = await client.enforce_auth_disabled_method()
     assert result.code == return_code
 
@@ -1130,7 +1131,7 @@ async def test_synchronization_roles_with_db(server: protocol.Server, client, as
 )
 @pytest.mark.parametrize("authentication_method", [AuthMethod.database])
 @pytest.mark.parametrize("enable_auth", [True])
-async def test_is_admin_role(server: protocol.Server, client: protocol.Client) -> None:
+async def test_is_admin_role(server: protocol.Server, client: Client) -> None:
     admin_user = "admin"
     regular_user = "user"
     for username in [admin_user, regular_user]:

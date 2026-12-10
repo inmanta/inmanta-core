@@ -30,7 +30,8 @@ from inmanta.agent.config import agent_reconnect_delay, server_timeout
 from inmanta.data import ConfigurationModel, Scheduler
 from inmanta.dto.desiredstate import DesiredStateLabel
 from inmanta.protocol import SessionEndpoint, methods
-from inmanta.server import SLICE_AGENT_MANAGER, config, protocol
+from inmanta.protocol.decorators import handle
+from inmanta.server import SLICE_AGENT_MANAGER, config
 from inmanta.types import Apireturn
 from utils import retry_limited
 
@@ -52,7 +53,7 @@ class MockAgentThatMarksScheduled(SessionEndpoint):
         )
         self.limit = 100  # only scheduler versions lower than this.
 
-    @protocol.handle(methods.set_state)
+    @handle(methods.set_state)
     async def set_state(self, agent: Optional[str], enabled: bool) -> Apireturn:
         return 200
 
@@ -62,11 +63,11 @@ class MockAgentThatMarksScheduled(SessionEndpoint):
     async def on_disconnect(self) -> None:
         pass
 
-    @protocol.handle(methods.trigger, env="tid", agent="id")
+    @handle(methods.trigger, env="tid", agent="id")
     async def trigger_update(self, env: uuid.UUID, agent: str, incremental_deploy: bool) -> Apireturn:
         return 200
 
-    @protocol.handle(methods.trigger_read_version, env="tid", agent="id")
+    @handle(methods.trigger_read_version, env="tid", agent="id")
     async def read_version(self, env: uuid.UUID) -> Apireturn:
         await data.Scheduler._execute_query(
             f"""
@@ -89,15 +90,15 @@ class MockAgentThatMarksScheduled(SessionEndpoint):
             return 200
         return 200
 
-    @protocol.handle(methods.do_dryrun, env="tid", dry_run_id="id")
+    @handle(methods.do_dryrun, env="tid", dry_run_id="id")
     async def run_dryrun(self, env: uuid.UUID, dry_run_id: uuid.UUID, agent: str, version: int) -> Apireturn:
         return 200
 
-    @protocol.handle(methods.get_parameter, env="tid")
+    @handle(methods.get_parameter, env="tid")
     async def get_facts(self, env: uuid.UUID, agent: str, resource: dict[str, Any]) -> Apireturn:
         return 200
 
-    @protocol.handle(methods.get_status)
+    @handle(methods.get_status)
     async def get_status(self) -> Apireturn:
         return 200, {}
 
