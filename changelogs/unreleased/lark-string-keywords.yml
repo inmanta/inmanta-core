@@ -1,0 +1,4 @@
+---
+description: Declare the Lark keyword terminals as plain strings.
+change-type: patch
+destination-branches: [master]
