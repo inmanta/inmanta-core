@@ -21,6 +21,7 @@ import functools
 import itertools
 import logging
 import re
+import warnings
 from collections.abc import Sequence
 from typing import ItemsView, Optional, Protocol, TypeVar, Union, overload, runtime_checkable
 
@@ -424,7 +425,7 @@ class WildKeyedList(WildDictPath):
 
     e.g.::
 
-        WildKeyedList("relation","key_attribute","key_value").get_elements(
+        WildKeyedList("relation", [("key_attribute", "key_value")]).get_elements(
         {
             "relation":[
                 {
@@ -448,7 +449,7 @@ class WildKeyedList(WildDictPath):
 
     e.g.::
 
-        WildKeyedList("relation","key_attribute","*").get_elements(
+        WildKeyedList("relation", [("key_attribute", "*")]).get_elements(
         {
             "relation":[
                 {
@@ -513,11 +514,11 @@ class WildKeyedList(WildDictPath):
         self, relation: str, key_value_pairs: Union[str, Sequence[tuple[str, str]]], key_value: Optional[str] = None
     ) -> None:
         if isinstance(key_value_pairs, str):
-            LOGGER.warning(
-                "The %s(relation: str, key_attribute: str, key_value: str, /) constructor is deprecated and will be removed"
-                " in a future version. Please use %s(relation: str, key_value_pairs: Sequence[Tuple[str, str]]) instead",
-                self.__class__.__name__,
-                self.__class__.__name__,
+            warnings.warn(
+                f"The {self.__class__.__name__}(relation, key_attribute, key_value) constructor is deprecated and will be"
+                f" removed in the next major version: use {self.__class__.__name__}(relation, key_value_pairs) instead.",
+                category=DeprecationWarning,
+                stacklevel=2,
             )
             assert key_value is not None
             key_value_pairs = [(key_value_pairs, key_value)]
@@ -588,7 +589,7 @@ class WildKeyedList(WildDictPath):
 
         ..code-block:: python
 
-            assert WildKeyedList("relation","key_attribute","*").resolve_wild_cards(
+            assert WildKeyedList("relation", [("key_attribute", "*")]).resolve_wild_cards(
                 {
                     "relation":[
                         {
@@ -604,8 +605,8 @@ class WildKeyedList(WildDictPath):
                     [
                 }
             ) == [
-                WildKeyedList("relation", "key_attribute", "key_value"),
-                WildKeyedList("relation", "key_attribute", "other_value"),
+                WildKeyedList("relation", [("key_attribute", "key_value")]),
+                WildKeyedList("relation", [("key_attribute", "other_value")]),
             ]
 
             assert WildKeyedList("relation",[("key_attribute","*"), ("other_attribute", "*")]).resolve_wild_cards(
@@ -992,7 +993,7 @@ class KeyedList(DictPath, WildKeyedList):
 
     e.g.::
 
-        KeyedList("relation","key_attribute","key_value").get_element(
+        KeyedList("relation", [("key_attribute", "key_value")]).get_element(
         {
             "relation":[
                 {

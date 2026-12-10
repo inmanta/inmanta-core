@@ -416,7 +416,7 @@ class Scheduler:
     def add_action(
         self,
         action: TaskMethod,
-        schedule: Union[TaskSchedule, int],  # int for backward compatibility,
+        schedule: Union[TaskSchedule, int],
         cancel_on_stop: bool = True,
         quiet_mode: bool = False,
     ) -> Optional[ScheduledTask]:
@@ -424,7 +424,7 @@ class Scheduler:
         Add a new action
 
         :param action: A function to call periodically
-        :param schedule: The schedule for this action
+        :param schedule: The schedule for this action. Passing an int, the interval in seconds, is deprecated.
         :param cancel_on_stop: Cancel the task when the scheduler is stopped. If false, the coroutine will be awaited.
         :param quiet_mode: Set to true to disable logging the recurring  notification that the action is being called.
         Use this to avoid polluting the server log for very frequent actions.
@@ -437,6 +437,12 @@ class Scheduler:
 
         schedule_typed: TaskSchedule
         if isinstance(schedule, int):
+            warnings.warn(
+                "Passing an int as the schedule of Scheduler.add_action is deprecated and will stop working in the next"
+                " major version: pass an IntervalSchedule instead.",
+                category=DeprecationWarning,
+                stacklevel=2,
+            )
             schedule_typed = IntervalSchedule(schedule)
         else:
             schedule_typed = schedule

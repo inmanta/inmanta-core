@@ -70,7 +70,7 @@ from inmanta.parser import plyInmantaParser
 from inmanta.parser.plyInmantaParser import cache_manager
 from inmanta.server import config
 from inmanta.stable_api import stable_api
-from inmanta.warnings import InmantaWarning
+from inmanta.warnings import InmantaWarning, warn_deprecated_parameter
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 from ruamel.yaml.comments import CommentedMap
@@ -649,11 +649,13 @@ class ModuleSource(Generic[TModule]):
 
 @stable_api
 class ModuleV2Source(ModuleSource["ModuleV2"]):
-    def __init__(self, urls: Sequence[str] = []) -> None:
+    def __init__(self, urls: Optional[Sequence[str]] = None) -> None:
         """
-        :param urls: retained for backward compatibility
+        :param urls: Deprecated, ignored.
         """
-        self.urls: list[str] = [url if not os.path.exists(url) else os.path.abspath(url) for url in urls]
+        if urls is not None:
+            warn_deprecated_parameter("ModuleV2Source", "urls")
+        self.urls: list[str] = [url if not os.path.exists(url) else os.path.abspath(url) for url in urls or []]
 
     @classmethod
     def get_installed_version(cls, module_name: str) -> Optional[packaging.version.Version]:
@@ -1562,7 +1564,15 @@ class ProjectMetadata(Metadata, MetadataFieldRequires):
         return [RelationPrecedenceRule.from_string(rule_as_str) for rule_as_str in self.relation_precedence_policy]
 
     def get_index_urls(self) -> list[str]:
-        """For backward compatibility with ISO6"""
+        """
+        Deprecated: use the pip attribute instead.
+        """
+        warnings.warn(
+            "ProjectMetadata.get_index_urls is deprecated and will be removed in the next major version:"
+            " use the pip attribute instead.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
         # This ensures no duplicates are returned and insertion order is preserved.
         # i.e. the left-most index will be passed to pip as --index-url and the others as --extra-index-url
         return list(
@@ -1825,8 +1835,10 @@ class Project(ModuleLike[ProjectMetadata], ModuleLikeWithYmlMetadataFile):
         :param path: The directory where the project is located
         :param venv_path: Path to the directory that will contain the Python virtualenv.
                           This can be an existing or a non-existing directory.
-        :param strict_deps_check: [Deprecated] ignored. Kept for backwards compatibility.
+        :param strict_deps_check: Deprecated, ignored.
         """
+        if strict_deps_check is not None:
+            warn_deprecated_parameter("Project", "strict_deps_check")
         if not os.path.exists(path):
             raise ProjectNotFoundException(f"Directory {path} doesn't exist")
         super().__init__(path)
