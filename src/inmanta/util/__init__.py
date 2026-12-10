@@ -625,40 +625,6 @@ def internal_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
     return _encode_common_types(o)
 
 
-@stable_api
-def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    Json encoder for values that cross the API. A naive datetime is taken to be UTC.
-
-    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
-    """
-    if isinstance(o, datetime.datetime):
-        # Accross API boundaries, all naive datetime instances are assumed UTC.
-        return datetime_iso_format(o, tz_aware=tz_aware)
-
-    return _encode_common_types(o)
-
-
-@stable_api
-def to_jsonable(o: object) -> object:
-    """
-    Convert o into a value json can encode. Use it as a json.dumps default hook. Covers the values that cross the API and
-    the values a compile produces: an Unknown is written as its marker string and a reference is rejected. A naive datetime
-    is taken to be UTC.
-    """
-    # Not at module scope: inmanta.references imports this module
-    from inmanta.references import Reference
-
-    if isinstance(o, Unknown):
-        return const.UNKNOWN_STRING
-
-    if isinstance(o, Reference):
-        # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
-        raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
-
-    return api_boundary_json_encoder(o)
-
-
 _ANY_ADAPTER: pydantic.TypeAdapter[object] = pydantic.TypeAdapter(object)
 
 
@@ -735,6 +701,25 @@ def to_json(value: object) -> bytes:
             raise TypeError(str(e)) from retry_error
     # Escape </ so the json can be embedded in html, see json_encode in tornado.escape
     return encoded.replace(b"</", b"<\\/")
+
+
+@stable_api
+def to_jsonable(o: object) -> object:
+    """
+    Convert o into a value json can encode, like to_json does. Use it as a json.dumps default hook. For text that must stay
+    byte for byte stable, e.g. a hash: json.dumps keeps writing the separators and the plain values, only the other values
+    go through to_json.
+    """
+    return json.loads(to_json(o))
+
+
+@stable_api
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> object:
+    """
+    Deprecated json.dumps default hook: encodes o like to_json does, tz_aware is ignored.
+    """
+    return to_jsonable(o)
 
 
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:

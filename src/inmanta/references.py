@@ -292,7 +292,7 @@ def compute_reference_or_mutator_id(
     reference_type: ReferenceType,
     args: list[ArgumentTypes],
 ) -> uuid.UUID:
-    data = json.dumps({"type": reference_type, "args": args}, default=util.api_boundary_json_encoder, sort_keys=True)
+    data = json.dumps({"type": reference_type, "args": args}, default=util.to_jsonable, sort_keys=True)
     hasher = hashlib.md5()
     hasher.update(data.encode())
     return uuid.uuid3(uuid.NAMESPACE_OID, hasher.digest())

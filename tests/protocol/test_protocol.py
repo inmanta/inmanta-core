@@ -607,6 +607,11 @@ def test_to_json() -> None:
     assert parse_timestamp("2026-01-01T12:00:00Z") == utc
     assert parse_timestamp("2026-01-01T14:00:00.000005+02:00") == plus_two
 
+    # json.dumps keeps writing the text, only the values it can not encode go through to_json
+    assert json.dumps({"b": {1, 2}, "a": utc}, default=util.to_jsonable, sort_keys=True) == (
+        '{"a": "2026-01-01T12:00:00Z", "b": [1, 2]}'
+    )
+
     with pytest.raises(TypeError):
         util.to_json({"value": object()})
 
@@ -630,6 +635,8 @@ def test_deprecated_json_encoders() -> None:
         assert json.loads(protocol.json_encode(value)) == expected
     with pytest.deprecated_call():
         assert json.loads(json.dumps(value, default=protocol.common.custom_json_encoder)) == expected
+    with pytest.deprecated_call():
+        assert json.loads(json.dumps(value, default=util.api_boundary_json_encoder)) == expected
 
 
 async def test_api_body_big_int(server_config, async_finalizer):
