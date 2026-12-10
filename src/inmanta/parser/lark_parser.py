@@ -27,7 +27,7 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from re import error as RegexError
-from typing import NamedTuple, NoReturn, Optional, Union
+from typing import NamedTuple, NoReturn, Optional, Union, cast
 
 from lark import Lark, Token, Transformer, UnexpectedCharacters, UnexpectedEOF, UnexpectedInput, v_args
 from lark.exceptions import UnexpectedToken
@@ -1379,7 +1379,8 @@ def base_parse(ns: Namespace, tfile: str, content: Optional[str]) -> list[Statem
         transformer.file = tfile
         transformer.namespace = ns
         try:
-            result = parser.parse(data)
+            # Lark annotates parse() as returning a tree; with an embedded transformer it returns the start rule's value
+            result = cast(Optional[list[Statement]], parser.parse(data))
         except UnexpectedInput as e:
             raise _convert_lark_error(e, tfile) from e
 
