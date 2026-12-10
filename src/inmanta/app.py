@@ -55,6 +55,7 @@ from tornado.httpclient import AsyncHTTPClient
 from tornado.ioloop import IOLoop
 
 import inmanta.compiler as compiler
+import inmanta.formatter.cli  # noqa: F401 (registers the format command)
 from inmanta import const, module, moduletool, protocol, tracing, util
 from inmanta.agent import config as agent_config
 from inmanta.ast import CompilerException, Namespace
