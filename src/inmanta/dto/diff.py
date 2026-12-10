@@ -60,7 +60,7 @@ class AttributeStateChange(BaseModel):
         """
         v = _without_references(v)
         try:
-            util.json_encode(v)
+            util.to_json(v)
         except TypeError:
             if inmanta.RUNNING_TESTS:
                 # Fail the test when the value is not serializable
@@ -74,7 +74,7 @@ class AttributeStateChange(BaseModel):
         # make pickle use json to keep from leaking stuff
         # Will make the objects into json-like things
         # This method exists only to keep IPC light compatible with the json based RPC
-        return util.json_encode(self)
+        return util.to_json(self).decode()
 
     def __setstate__(self, state: str) -> None:
         # This method exists only to keep IPC light compatible with the json based RPC

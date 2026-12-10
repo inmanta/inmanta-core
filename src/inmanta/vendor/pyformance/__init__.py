@@ -44,3 +44,21 @@ from .registry import meter_calls as meter_calls  # noqa F401
 from .registry import set_global_registry as set_global_registry  # noqa F401
 from .registry import time_calls as time_calls  # noqa F401
 from .registry import timer as timer  # noqa F401
+
+__all__ = [
+    "Clock",
+    "MetricsRegistry",
+    "clear",
+    "count_calls",
+    "counter",
+    "dump_metrics",
+    "gauge",
+    "global_registry",
+    "hist_calls",
+    "histogram",
+    "meter",
+    "meter_calls",
+    "set_global_registry",
+    "time_calls",
+    "timer",
+]

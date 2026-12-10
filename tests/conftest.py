@@ -101,6 +101,7 @@ from inmanta.deploy import scheduler
 from inmanta.dto.auth import AuthMethod
 from inmanta.dto.environment import EnvSettingType
 from inmanta.dto.install import PipConfig
+from inmanta.dto.resource_state import Blocked
 from inmanta.env import ActiveEnv, LocalPackagePath, VirtualEnv, process_env, store_venv, swap_process_env
 from inmanta.export import ResourceDict, cfg_env, unknown_parameters
 from inmanta.logging import InmantaLoggerConfig
@@ -1086,9 +1087,9 @@ async def agent_factory(
                     continue
                 the_state = copy.deepcopy(dict(agent.scheduler._state.resource_state))
                 for r, state in the_state.items():
-                    if state.blocked is inmanta.deploy.state.Blocked.TEMPORARILY_BLOCKED:
+                    if state.blocked is Blocked.TEMPORARILY_BLOCKED:
                         # TODO[#8541]: also persist TEMPORARILY_BLOCKED in database
-                        state.blocked = inmanta.deploy.state.Blocked.NOT_BLOCKED
+                        state.blocked = Blocked.NOT_BLOCKED
                     print(r, state)
                 monkeypatch.setattr(agent.scheduler._work.agent_queues, "_new_agent_notify", lambda x: x)
                 await agent.start_working()

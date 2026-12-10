@@ -56,12 +56,12 @@ from inmanta import config, const, data, env, loader, module, protocol, util
 from inmanta.agent import config as cfg
 from inmanta.agent.code_manager import CodeManager
 from inmanta.agent.executor import EditableModuleInstall, ExecutorBlueprint, InmantaModuleInstallSpec
-from inmanta.deploy import state
 from inmanta.deploy.scheduler import ResourceScheduler
 from inmanta.deploy.state import ResourceIntent
 from inmanta.dto.auth import AuthMethod
 from inmanta.dto.code import InmantaModule, ModuleFileMetadata
 from inmanta.dto.install import LEGACY_PIP_DEFAULT, PipConfig
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult
 from inmanta.dto.scheduler import SchedulerStatusReport
 from inmanta.env import CommandRunner
 from inmanta.moduletool import BUILD_FILE_IGNORE_PATTERN, ModuleTool
@@ -1114,9 +1114,9 @@ def assert_resource_persistent_state(
     resource_persistent_state: data.ResourcePersistentState,
     is_undefined: bool,
     orphaned_after: int | None,
-    last_handler_run: state.HandlerResult,
-    blocked: state.Blocked,
-    expected_compliance: Optional[state.Compliance],
+    last_handler_run: HandlerResult,
+    blocked: Blocked,
+    expected_compliance: Optional[Compliance],
     last_handler_run_compliant: Optional[bool],
 ) -> None:
     """

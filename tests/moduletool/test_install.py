@@ -33,7 +33,8 @@ import pytest
 import inmanta.util
 from inmanta import compiler, const, env, loader, module
 from inmanta.command import CLIException
-from inmanta.env import CommandRunner, ConflictingRequirements, PackageNotFound, PipConfig
+from inmanta.dto.install import PipConfig
+from inmanta.env import CommandRunner, ConflictingRequirements, PackageNotFound
 from inmanta.module import InmantaModuleRequirement
 from inmanta.moduletool import ModuleTool, ProjectTool
 from packaging import version
