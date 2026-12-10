@@ -1,0 +1,8 @@
+description: >
+  Text sorting in the API and the GraphQL API ignores case, so names that differ only in case, such as `web1`
+  and `Web1`, sort next to each other.
+issue-nr: 10824
+change-type: minor
+destination-branches: [master]
+sections:
+  minor-improvement: "{{description}}"

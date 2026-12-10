@@ -46,6 +46,7 @@ from inmanta.util import retry_limited
 from sqlalchemy import Select, func, literal, select, true
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import query_expression, with_expression
+from sqlalchemy.sql.functions import FunctionElement
 from strawberry_sqlalchemy_mapper import StrawberrySQLAlchemyMapper
 from strawberry_sqlalchemy_mapper.mapper import _GENERATED_FIELD_KEYS_KEY
 from utils import (
@@ -423,6 +424,141 @@ async def test_query_environments_with_sorting(server, client, setup_database):
         check_correct_graphql_response(result)
         results = result.result["data"]["data"]["environments"]["edges"]
         assert [node["node"]["name"] for node in results] == test_case[1]
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+async def test_query_environments_sorted_case_insensitively(server, client, order):
+    """
+    Verify that text sort keys sort on their lowercase form first and on the value itself second, and that paging with
+    the cursors returns every environment once, across the case boundaries.
+    """
+    result = await client.project_create(name="project")
+    assert result.code == 200
+    project_id = result.result["data"]["id"]
+    names = ["dev1", "Dev2", "dev-a", "dev_b", "prod", "Prod2", "Zeta", "staging", "Staging"]
+    for name in names:
+        result = await client.environment_create(project_id=project_id, name=name)
+        assert result.code == 200
+    expected = ["dev-a", "dev1", "Dev2", "dev_b", "prod", "Prod2", "Staging", "staging", "Zeta"]
+    if order == "desc":
+        expected.reverse()
+
+    query = """
+{
+    environments(orderBy: [{key: "name", order: "%s"}], first: 2%s){
+        pageInfo{
+            endCursor,
+            hasNextPage
+        }
+        edges {
+            node {
+              name
+            }
+        }
+    }
+}
+"""
+    found: list[str] = []
+    after = ""
+    while True:
+        result = await client.graphql(query=query % (order, after))
+        check_correct_graphql_response(result)
+        environments = result.result["data"]["data"]["environments"]
+        found.extend(edge["node"]["name"] for edge in environments["edges"])
+        if not environments["pageInfo"]["hasNextPage"]:
+            break
+        after = f', after: "{environments["pageInfo"]["endCursor"]}"'
+    assert found == expected
+
+
+@pytest.mark.parametrize("auto_start_agent", [True])
+@pytest.mark.parametrize("order", ["asc", "desc", None])
+async def test_query_resources_tiebreak_case_insensitive(server, client, clienthelper, environment, order):
+    """
+    Verify that resources with the same sort value, and resources without a sort key, sort on the lowercase form of their
+    resource id first and on the resource id itself second, and that paging with the cursors returns every resource
+    once, across the case boundaries.
+    """
+    names = ["agent1", "Agent2", "agent-a", "agent_b", "internal", "Internal2", "Zeta", "alpha", "Alpha"]
+
+    def resource_id(name: str) -> str:
+        return f"std::testing::NullResource[agent1,name={name}]"
+
+    version = await clienthelper.get_version()
+    await clienthelper.put_version_simple(
+        [{"id": f"{resource_id(name)},v={version}", "name": name, "purged": False, "requires": []} for name in names],
+        version,
+    )
+    result = await client.release_version(environment, version)
+    assert result.code == 200
+    # The resources query returns the version the scheduler has picked up
+    await clienthelper.wait_for_deployed(version=version)
+
+    # "internal2]" sorts before "internal]" because "2" sorts before "]"
+    expected = [
+        resource_id(name)
+        for name in ["agent-a", "agent1", "Agent2", "agent_b", "Alpha", "alpha", "Internal2", "internal", "Zeta"]
+    ]
+    # All resources have the same type, so the resource id alone decides the order. It sorts ascending, after the user's
+    # sort key in either direction, and on its own without one.
+    order_by = f', orderBy: [{{key: "resourceType", order: "{order}"}}]' if order is not None else ""
+
+    query = """
+{
+    resources(filter: {environment: "%s"}%s, first: 2%s){
+        pageInfo{
+            endCursor,
+            hasNextPage
+        }
+        edges {
+            node {
+              resourceId
+            }
+        }
+    }
+}
+"""
+    found: list[str] = []
+    after = ""
+    while True:
+        result = await client.graphql(query=query % (environment, order_by, after))
+        check_correct_graphql_response(result)
+        resources = result.result["data"]["data"]["resources"]
+        found.extend(edge["node"]["resourceId"] for edge in resources["edges"])
+        if not resources["pageInfo"]["hasNextPage"]:
+            break
+        after = f', after: "{resources["pageInfo"]["endCursor"]}"'
+    assert found == expected
+
+
+def test_default_orders_sort_text_case_insensitively() -> None:
+    """
+    Verify that every text column in a GraphQL default order follows its lowercase form, so the default order is
+    case-insensitive like the order users choose.
+    """
+
+    def subclasses(cls: type[graphql_schema.StrawberryOrder]) -> typing.Iterator[type[graphql_schema.StrawberryOrder]]:
+        for subclass in cls.__subclasses__():
+            yield subclass
+            yield from subclasses(subclass)
+
+    def is_lower(element: object) -> bool:
+        return isinstance(element, FunctionElement) and element.name == "lower"
+
+    checked: list[str] = []
+    for order_class in dict.fromkeys(subclasses(graphql_schema.StrawberryOrder)):
+        for key, expressions in order_class.default_order.items():
+            elements = [expression.element for expression in expressions]
+            for index, element in enumerate(elements):
+                if is_lower(element) or not graphql_schema.is_text_column(element):
+                    continue
+                checked.append(f"{order_class.__name__}.{key}")
+                previous = elements[index - 1] if index > 0 else None
+                assert is_lower(previous) and previous.clauses.clauses[0].compare(element), (
+                    f"The default order of {order_class.__name__} sorts text key {key} bytewise: sort on its lowercase"
+                    " form first"
+                )
+    assert "ResourceOrder.resource_id" in checked
 
 
 async def test_query_environments_with_paging(server, client, setup_database):

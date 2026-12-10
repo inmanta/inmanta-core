@@ -15,6 +15,7 @@ Contact: code@inmanta.com
 import base64
 import dataclasses
 import inspect
+import itertools
 import re
 import typing
 import uuid
@@ -32,10 +33,24 @@ from inmanta.dto import environment as dto_environment
 from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult
 from sqlakeyset import Marker, Page, unserialize_bookmark
 from sqlakeyset.asyncio import select_page
-from sqlalchemy import Boolean, Row, Select, SQLColumnExpression, UnaryExpression, and_, func, not_, select, true
+from sqlalchemy import (
+    Boolean,
+    ColumnElement,
+    Enum,
+    Row,
+    Select,
+    SQLColumnExpression,
+    String,
+    UnaryExpression,
+    and_,
+    func,
+    not_,
+    select,
+    true,
+)
 from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.ext.hybrid import hybrid_property
-from sqlalchemy.orm import Mapper, query_expression, with_expression
+from sqlalchemy.orm import Mapper, QueryableAttribute, query_expression, with_expression
 from strawberry import relay, scalars
 from strawberry.relay import Node, NodeType
 from strawberry.scalars import JSON
@@ -142,7 +157,7 @@ There are 4 important building blocks that we have to take into account:
             @strawberry.input
             class EnvironmentOrder(StrawberryOrder):
                 key_to_column = {"id": models.Environment.id, "name": models.Environment.name}
-                default_order = {"id": models.Environment.id.asc()}
+                default_order = {"id": [models.Environment.id.asc()]}
         ```
         This class determines what fields we allow our users to sort the results.
 
@@ -528,6 +543,18 @@ class StrawberryFilter:
         return
 
 
+def is_text_column(column: object) -> bool:
+    """
+    Return whether the given column or expression holds text to sort case-insensitively. SQLAlchemy's Enum is a String
+    subtype, but it doesn't count: an enum sorts in the order of its values, and PostgreSQL has no lower() for enum types.
+    """
+    return (
+        isinstance(column, (ColumnElement, QueryableAttribute))
+        and isinstance(column.type, String)
+        and not isinstance(column.type, Enum)
+    )
+
+
 @strawberry.input
 class StrawberryOrder:
     """
@@ -543,13 +570,15 @@ class StrawberryOrder:
     order: str = "asc"
     # The columns clients can sort on, by key. Set by each subclass.
     key_to_column: typing.ClassVar[Mapping[str, SQLColumnExpression[typing.Any]]] = {}
-    # The sorting for each key the client doesn't sort on, needed for paging with sqlakeyset. Set by each subclass.
-    default_order: typing.ClassVar[Mapping[str, UnaryExpression[typing.Any]]]
+    # The sorting for each key the client doesn't sort on, needed for paging with sqlakeyset. Set by each subclass. A text
+    # key sorts like get_order_by sorts it: on its lowercase form first, then on the value itself.
+    default_order: typing.ClassVar[Mapping[str, Sequence[UnaryExpression[typing.Any]]]]
 
     @classmethod
-    def get_order_by(cls, order: "StrawberryOrder") -> UnaryExpression[typing.Any]:
+    def get_order_by(cls, order: "StrawberryOrder") -> Sequence[UnaryExpression[typing.Any]]:
         """
-        Returns an Expression to sort on the key and direction of the given order, using the sort keys of this class.
+        Returns the Expressions to sort on the key and direction of the given order, using the sort keys of this class.
+        A text column sorts case-insensitively: on its lowercase form first, then on the value itself.
         """
         snake_case_key = to_snake_case(order.key)
         if snake_case_key not in cls.key_to_column.keys():
@@ -557,10 +586,13 @@ class StrawberryOrder:
                 f"Invalid sort key provided expected one of {cls.key_to_column.keys()} instead got {snake_case_key}."
             )
         column = cls.key_to_column[snake_case_key]
+        sort_expressions: Sequence[SQLColumnExpression[typing.Any]] = (
+            [func.lower(column), column] if is_text_column(column) else [column]
+        )
         if order.order == "asc":
-            return column.asc()
+            return [expression.asc() for expression in sort_expressions]
         elif order.order == "desc":
-            return column.desc()
+            return [expression.desc() for expression in sort_expressions]
         raise Exception(f"Invalid sort order provided expected asc or desc, got {order.order}.")
 
 
@@ -658,7 +690,7 @@ class CoreEnvironmentFilter(StrawberryFilter):
 @strawberry.input
 class EnvironmentOrder(StrawberryOrder):
     key_to_column = {"id": models.Environment.id, "name": models.Environment.name}
-    default_order = {"id": models.Environment.id.asc()}
+    default_order = {"id": [models.Environment.id.asc()]}
 
 
 class CoreNotificationMixin:
@@ -679,7 +711,7 @@ class CoreNotificationFilter(StrawberryFilter):
 @strawberry.input
 class NotificationOrder(StrawberryOrder):
     key_to_column = {"created": models.Notification.created}
-    default_order = {"environment": models.Notification.environment.asc(), "id": models.Notification.id.asc()}
+    default_order = {"environment": [models.Notification.environment.asc()], "id": [models.Notification.id.asc()]}
 
 
 def get_requires_length(root: "CoreResourceMixin") -> int:
@@ -932,7 +964,12 @@ class ResourceOrder(StrawberryOrder):
         "last_handler_run": models.ResourcePersistentState.last_handler_run,
         "is_deploying": models.ResourcePersistentState.is_deploying,
     }
-    default_order = {"resource_id": models.ResourcePersistentState.resource_id.asc()}
+    default_order = {
+        "resource_id": [
+            func.lower(models.ResourcePersistentState.resource_id).asc(),
+            models.ResourcePersistentState.resource_id.asc(),
+        ]
+    }
 
 
 @mapper.type(models.ResourcePersistentState)
@@ -976,16 +1013,16 @@ def add_filter_and_sort[*Ts](
     """
     for filter_component in filter:
         stmt = filter_component.apply_filter(stmt)
-    order_expressions: dict[str, UnaryExpression[typing.Any]] = {}
+    order_expressions: dict[str, Sequence[UnaryExpression[typing.Any]]] = {}
     if is_provided(order_by):
         for order in order_by:
             if order.key in order_expressions:
                 raise Exception(f"Sorting key appears multiple times in orderBy: {order.key}")
             order_expressions[order.key] = order_type.get_order_by(order)
-    for default_key, order_expression in order_type.default_order.items():
+    for default_key, default_expressions in order_type.default_order.items():
         if default_key not in order_expressions:
-            order_expressions[default_key] = order_expression
-    stmt = stmt.order_by(*order_expressions.values())
+            order_expressions[default_key] = default_expressions
+    stmt = stmt.order_by(*itertools.chain.from_iterable(order_expressions.values()))
     return stmt
 
 

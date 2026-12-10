@@ -502,6 +502,65 @@ async def test_resources_paging(server, client, order_by_column, order, env_with
     assert response["metadata"] == {"total": 5, "before": 2, "after": 1, "page_size": 2}
 
 
+@pytest.mark.parametrize("no_agent", [True])
+@pytest.mark.parametrize("order", ["ASC", "DESC"])
+async def test_resources_paging_tiebreak_case_insensitive(server, client, clienthelper, environment: str, order: str) -> None:
+    """
+    Verify that resources with the same sort value sort on the lowercase form of their resource id first and on the
+    resource id itself second, and that paging through the links returns every resource once, across the case
+    boundaries.
+    """
+    names = ["agent1", "Agent2", "agent-a", "agent_b", "internal", "Internal2", "Zeta", "alpha", "Alpha"]
+
+    def resource_id(name: str) -> str:
+        return f"std::testing::NullResource[agent1,name={name}]"
+
+    version = await clienthelper.get_version()
+    await clienthelper.put_version_simple(
+        [{"id": f"{resource_id(name)},v={version}", "name": name, "purged": False, "requires": []} for name in names],
+        version,
+    )
+    result = await client.release_version(environment, version)
+    assert result.code == 200
+
+    # "internal2]" sorts before "internal]" because "2" sorts before "]"
+    expected = [
+        resource_id(name)
+        for name in ["agent-a", "agent1", "Agent2", "agent_b", "Alpha", "alpha", "Internal2", "internal", "Zeta"]
+    ]
+    if order == "DESC":
+        expected.reverse()
+
+    result = await client.resource_list(environment, limit=2, sort=f"resource_type.{order}")
+    assert result.code == 200
+    pages = [[resource["resource_id"] for resource in result.result["data"]]]
+    links = result.result["links"]
+
+    port = config.server_bind_port.get()
+    http_client = AsyncHTTPClient()
+
+    async def follow(link: str) -> dict[str, object]:
+        response = await http_client.fetch(
+            HTTPRequest(url=f"http://localhost:{port}{link}", headers={"X-Inmanta-tid": environment}), raise_error=False
+        )
+        assert response.code == 200
+        return json.loads(response.body.decode("utf-8"))
+
+    while "next" in links:
+        page = await follow(links["next"])
+        pages.append([resource["resource_id"] for resource in page["data"]])
+        links = page["links"]
+    assert [resource_id for page_ids in pages for resource_id in page_ids] == expected
+
+    # Page back from the last page
+    previous_pages = [pages[-1]]
+    while "prev" in links:
+        page = await follow(links["prev"])
+        previous_pages.insert(0, [resource["resource_id"] for resource in page["data"]])
+        links = page["links"]
+    assert previous_pages == pages
+
+
 async def test_none_resources_paging(server, client, env_with_resources):
     """Test the output when listing resources when the pagination criteria does not match any result.
     We want to assert that metadata and the provided links are still consistent in that particular situation"""
