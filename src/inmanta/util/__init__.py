@@ -723,14 +723,16 @@ def to_json(value: object) -> bytes:
     except pydantic_core.PydanticSerializationError as e:
         if fallback_errors:
             raise fallback_errors[0]
-        if "surrogates not allowed" not in str(e):
-            raise TypeError(str(e)) from e
+        # Retry, replacing lone surrogates in string values, which UTF-8 can not encode. Any other problem makes the retry
+        # fail as well.
         try:
             plain = _ANY_ADAPTER.dump_python(value, mode="json", by_alias=True, fallback=fallback)
-        except UnicodeEncodeError as key_error:
-            # A lone surrogate in a dict key
-            raise TypeError(str(key_error)) from key_error
-        encoded = _ANY_ADAPTER.dump_json(_replace_surrogates(plain))
+            encoded = _ANY_ADAPTER.dump_json(_replace_surrogates(plain))
+        except Exception as retry_error:
+            if fallback_errors:
+                # A value the first pass did not reach
+                raise fallback_errors[0]
+            raise TypeError(str(e)) from retry_error
     # Escape </ so the json can be embedded in html, see json_encode in tornado.escape
     return encoded.replace(b"</", b"<\\/")
 
