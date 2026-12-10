@@ -114,7 +114,7 @@ implement Test using a
     compiler = Compiler()
     statements, blocks = compiler.compile()
     sched = scheduler.Scheduler()
-    anchormap = sched.anchormap(compiler, statements, blocks)
+    anchormap = [(source, target.location) for source, target in sched.get_anchormap(compiler, statements, blocks)]
 
     assert len(anchormap) == 9
     assert all(isinstance(item[0], Range) and isinstance(item[1], Range) for item in anchormap)
@@ -339,7 +339,7 @@ def test_constructor_with_inferred_namespace(snippetcompiler):
     statements, blocks = compiler.compile()
     sched = scheduler.Scheduler()
 
-    anchormap = sched.anchormap(compiler, statements, blocks)
+    anchormap = [(source, target.location) for source, target in sched.get_anchormap(compiler, statements, blocks)]
     assert len(anchormap) == 5
     range_source = Range(os.path.join(snippetcompiler.project_dir, "main.cf"), 9, 16, 9, 20)
     target_path = os.path.join(module.Project.get().modules["tests"].model_dir, "_init.cf")
@@ -372,7 +372,7 @@ def test_constructor_renamed_namespace(snippetcompiler):
     statements, blocks = compiler.compile()
     sched = scheduler.Scheduler()
 
-    anchormap = sched.anchormap(compiler, statements, blocks)
+    anchormap = [(source, target.location) for source, target in sched.get_anchormap(compiler, statements, blocks)]
     assert len(anchormap) == 5
     range_source = Range(os.path.join(snippetcompiler.project_dir, "main.cf"), 9, 16, 9, 23)
     target_path = os.path.join(module.Project.get().modules["tests"].model_dir, "subpack", "submod.cf")

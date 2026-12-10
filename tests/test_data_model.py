@@ -23,7 +23,7 @@ import typing
 import pydantic
 import pytest
 
-from inmanta import const, types
+from inmanta import const
 from inmanta.dto.log import LogLine
 from inmanta.protocol.common import json_encode
 from inmanta.types import BaseModel
@@ -33,25 +33,22 @@ def test_union_bool_json():
     """
     Test if pydantic correctly serializes a bool to bool and not int when using a Union.
 
-    With pydantic<1.10 a union of int and StrictBool would cause True to become 1, hence the need for StrictNonIntBool.
-    With pydantic v2 even StrictBool is not required anymore because of smart unions.
-    This test case verifies that bool, StrictBool and StrictNonIntBool all behave the same when used in a union.
+    With pydantic v2 StrictBool is not required anymore because of smart unions.
+    This test case verifies that bool and StrictBool behave the same when used in a union.
     """
 
     class Test(pydantic.BaseModel):
         attr1: typing.Union[pydantic.StrictBool, int]
         attr2: typing.Union[pydantic.StrictBool]
         attr3: pydantic.StrictBool
-        attr4: typing.Union[types.StrictNonIntBool, int]
         attr5: typing.Union[bool, int]
         attr6: typing.Union[int, bool]
 
-    x = Test(attr1=True, attr2=True, attr3=True, attr4=True, attr5=True, attr6=True)
+    x = Test(attr1=True, attr2=True, attr3=True, attr5=True, attr6=True)
 
     assert x.attr1 is True
     assert x.attr2 is True
     assert x.attr3 is True
-    assert x.attr4 is True
     assert x.attr5 is True
     assert x.attr6 is True
 
