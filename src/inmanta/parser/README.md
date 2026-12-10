@@ -100,7 +100,12 @@ be disabled with `--no-cache`.
 Parse time without the AST cache, for every `.cf` file of `inmanta-module-connect` with all vendor
 extras installed (25928 files, 179 MB, mostly generated yang modules):
 
-PERF_TABLE
+| Backend | Time    | vs PLY |
+| ------- | ------: | -----: |
+| PLY     | 54.2 s  |  1.00x |
+| Lark    | 100.6 s |  1.86x |
+
+Python 3.14, AMD Ryzen 9 9950X, median of 3 rounds.
 
 With a warm AST cache neither backend parses: the cached statements are loaded instead.
 
