@@ -41,7 +41,7 @@ def test_1480_1767_invalid_repo(snippetcompiler_clean):
         """,
         "Failed to load module net (reported in import net ({dir}/main.cf:2))"
         "\ncaused by:"
-        "\n  Could not find module net. Please make sure to add any module v2 requirements with `inmanta module add --v2` and"
+        "\n  Could not find module net. Please make sure to add any module v2 requirements with `inmanta module add` and"
         " to install all the project's dependencies with `inmanta project install`.",
         autostd=True,
     )
