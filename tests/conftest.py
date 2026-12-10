@@ -2451,7 +2451,7 @@ def resource_container(clean_reset):
     @resource("test::BadPostCRUD", agent="agent", id_attribute="key")
     class BadPostPR(PurgeableResource):
         """
-        Raise an exception in the post() method of the CRUDHandlerGeneric.
+        Raise an exception in the post() method of the CRUDHandler.
         """
 
         fields = ("key", "value", "purged", "purge_on_delete")

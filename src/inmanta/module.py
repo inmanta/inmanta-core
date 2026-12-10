@@ -70,7 +70,7 @@ from inmanta.parser import plyInmantaParser
 from inmanta.parser.plyInmantaParser import cache_manager
 from inmanta.server import config
 from inmanta.stable_api import stable_api
-from inmanta.warnings import InmantaWarning
+from inmanta.warnings import InmantaWarning, deprecated_module_attribute
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 from ruamel.yaml.comments import CommentedMap
@@ -976,10 +976,10 @@ class InstallMode(str, Enum):
     """
 
 
-INSTALL_OPTS: list[str] = [mode.value for mode in InstallMode]  # Part of the stable API
-"""
-List of possible module install modes, kept for backwards compatibility. New code should use :class:`InstallMode` instead.
-"""
+if typing.TYPE_CHECKING:
+    INSTALL_OPTS: list[str]
+else:
+    __getattr__ = deprecated_module_attribute(__name__, {"INSTALL_OPTS": ([mode.value for mode in InstallMode], "InstallMode")})
 
 
 @stable_api

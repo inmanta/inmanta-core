@@ -44,6 +44,7 @@ from inmanta.protocol import Result, json_encode
 from inmanta.stable_api import stable_api
 from inmanta.types import BaseModel, ResourceIdStr, SimpleTypes
 from inmanta.util import hash_file
+from inmanta.warnings import deprecated_module_attribute
 
 if typing.TYPE_CHECKING:
     import inmanta.agent.executor
@@ -1181,8 +1182,10 @@ class CRUDHandler(ResourceHandler[TPurgeableResource]):
                 )
 
 
-# This is kept for backwards compatibility with versions explicitly importing CRUDHandlerGeneric
-CRUDHandlerGeneric = CRUDHandler
+if typing.TYPE_CHECKING:
+    CRUDHandlerGeneric = CRUDHandler
+else:
+    __getattr__ = deprecated_module_attribute(__name__, {"CRUDHandlerGeneric": (CRUDHandler, "CRUDHandler")})
 
 
 @stable_api

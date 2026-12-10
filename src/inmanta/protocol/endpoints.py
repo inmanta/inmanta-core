@@ -19,6 +19,7 @@ Contact: code@inmanta.com
 import asyncio
 import logging
 import socket
+import warnings
 from collections.abc import Awaitable, Sequence
 from typing import Callable, Optional
 
@@ -153,9 +154,6 @@ class SyncClient:
             raise Exception("Either name or client needs to be provided.")
 
         self.connection_timeout = timeout
-        # The timeout instance variable is kept for backwards compatibility.
-        # pytest-inmanta-lsm relies on it.
-        self.timeout = timeout
         self._ioloop: Optional[asyncio.AbstractEventLoop] = ioloop
         if client is None:
             assert name is not None  # Make mypy happy
@@ -164,6 +162,16 @@ class SyncClient:
         else:
             self.name = client.name
             self._client = client
+
+    @property
+    def timeout(self) -> int:
+        warnings.warn(
+            "SyncClient.timeout is deprecated and will be removed in the next major version:"
+            " use SyncClient.connection_timeout instead.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.connection_timeout
 
     def _get_call_timeout(self) -> int:
         """

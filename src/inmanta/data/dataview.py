@@ -29,7 +29,6 @@ from asyncpg import Record
 from inmanta import const, data
 from inmanta.data import (
     APILIMIT,
-    PRIMITIVE_SQL_TYPES,
     Agent,
     AgentOrder,
     CompileReportOrder,
@@ -84,7 +83,7 @@ from inmanta.server.validate_filter import (
     InvalidFilter,
     LogLevelFilter,
 )
-from inmanta.types import BaseModel, ResourceIdStr, ResourceVersionIdStr, SimpleTypes
+from inmanta.types import PRIMITIVE_SQL_TYPES, BaseModel, ResourceIdStr, ResourceVersionIdStr, SimpleTypes
 from inmanta.util import datetime_iso_format
 
 T_ORDER = TypeVar("T_ORDER", bound=DatabaseOrderV2)
