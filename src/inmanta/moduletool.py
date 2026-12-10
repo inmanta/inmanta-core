@@ -458,15 +458,6 @@ class ModuleTool(ModuleLikeTool):
             help="The name of the module, optionally with a version constraint.",
         )
         add.add_argument(
-            "--v2",
-            dest="v2",
-            help=(
-                "Add the given module as a V2 module. This is currently the only supported module version."
-                " This flag is kept for backwards compatibility."
-            ),
-            action="store_true",
-        )
-        add.add_argument(
             "--override",
             dest="override",
             help="Override the version constraint when the given module dependency already exists.",
@@ -657,7 +648,7 @@ When a development release is done using the --dev option, this command:
         if install:
             env.process_env.install_from_source(paths=[env.LocalPackagePath(path=paths_module_sources[0], editable=True)])
 
-    def add(self, module_req: str, v2: bool = True, override: bool = False) -> None:
+    def add(self, module_req: str, override: bool = False) -> None:
         """
         Add a module dependency to an Inmanta module or project.
 

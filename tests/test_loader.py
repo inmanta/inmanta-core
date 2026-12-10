@@ -549,7 +549,7 @@ def test_code_loader_configures_the_finder_once(tmpdir: py.path.local, deactive_
     """
     A code loader configures the finder once, not once per source it installs. Configuring is not idempotent: it
     replaces the module paths of a finder that is already in sys.meta_path. A loader that reconfigured it per source
-    would keep resetting the paths of a finder another component of the same process set up, e.g. the compiler's.
+    would keep resetting the paths of a finder another code loader of the same process set up.
     """
     loader.PluginModuleFinder.reset()
 
@@ -899,8 +899,8 @@ def test_deploy_and_load_from_venv(plugins_project: Project, tmp_path) -> None:
         config=PipConfig(use_system_config=True),
     )
 
-    # The legacy PluginModuleFinder plays no part in this load path. Reset the one the project configured, so that any
-    # attempt to configure it during the load stands out. The deactive_venv fixture resets it again on teardown.
+    # The legacy PluginModuleFinder plays no part in this load path. Reset it, so that any attempt to configure it during
+    # the load stands out. The deactive_venv fixture resets it again on teardown.
     loader.PluginModuleFinder.reset()
 
     cl = loader.CodeLoader(tmp_path)
