@@ -22,6 +22,7 @@ import logging
 import os
 import shutil
 import uuid
+import warnings
 from collections import defaultdict
 from time import sleep
 from typing import Any, Callable, Optional, Union, cast
@@ -632,14 +633,22 @@ def version_list(client: Client, environment: str) -> None:
     )
 
 
+def warn_deprecated_flag(ctx: click.Context, param: click.Parameter, value: bool) -> bool:
+    """
+    Click callback for a flag without effect: raises a deprecation warning when the flag is used.
+    """
+    if value:
+        warnings.warn(
+            f"The --{param.name} option is deprecated and will be removed in the next major version: it is ignored.",
+            category=FutureWarning,
+        )
+    return value
+
+
 @version.command(name="release")
 @click.option("--environment", "-e", help="The environment to use", required=True)
-@click.option("--push", "-p", help="[Deprecated] will be ignored", is_flag=True)
-@click.option(
-    "--full",
-    help="[Deprecated] will be ignored",
-    is_flag=True,
-)
+@click.option("--push", "-p", help="[Deprecated] will be ignored", is_flag=True, callback=warn_deprecated_flag)
+@click.option("--full", help="[Deprecated] will be ignored", is_flag=True, callback=warn_deprecated_flag)
 @click.argument("version")
 @click.pass_obj
 def version_release(client: Client, environment: str, push: bool, full: bool, version: str) -> None:

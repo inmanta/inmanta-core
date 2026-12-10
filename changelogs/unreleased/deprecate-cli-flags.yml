@@ -1,0 +1,5 @@
+description: "Using a command line flag that is ignored now raises a deprecation warning."
+change-type: minor
+destination-branches: [master]
+sections:
+  deprecation-note: "The `--strict-deps-check` and `--no-strict-deps-check` flags, the `--v2` flag of `inmanta module add` and the `--push` and `--full` flags of `inmanta-cli version release` are ignored and will be removed in the next major version."

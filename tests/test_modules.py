@@ -579,7 +579,7 @@ If you want to use the module as a v1 module, make sure to use the v1 cookiecutt
 If you want to use the module as a v2 module:
 - set up your project with a module source of type "package" (see documentation)
 - if you would like to work in editable mode on a local copy of the module, run `inmanta module install -e {modules_v2_dir}/minimalv2module`
-- run `inmanta module add --v2 minimalv2module` to add the module as a dependency and to install the module if required.
+- run `inmanta module add minimalv2module` to add the module as a dependency and to install the module if required.
         """).strip()  # noqa: E501
 
     # verify that adding it as a v2 resolves the issue

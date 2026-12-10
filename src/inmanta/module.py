@@ -2255,7 +2255,7 @@ class Project(ModuleLike[ProjectMetadata], ModuleLikeWithYmlMetadataFile):
         if module is None:
             raise ModuleNotFoundException(
                 f"Could not find module {module_name}. Please make sure to add any module v2 requirements with"
-                " `inmanta module add --v2` and to install all the project's dependencies with `inmanta project install`."
+                " `inmanta module add` and to install all the project's dependencies with `inmanta project install`."
             )
         if isinstance(module, ModuleV1):
             warnings.warn(

@@ -31,6 +31,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import warnings
 import zipfile
 from argparse import ArgumentParser, RawTextHelpFormatter
 from collections import abc
@@ -88,6 +89,29 @@ class CommandDeprecationWarning(inmanta.warnings.InmantaWarning, FutureWarning):
     pass
 
 
+class DeprecatedFlag(argparse.Action):
+    """
+    A command line flag without effect, that raises a deprecation warning when it is used.
+    """
+
+    def __init__(self, option_strings: Sequence[str], dest: str, help: Optional[str] = None) -> None:
+        super().__init__(option_strings, dest, nargs=0, default=False, help=help)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: Optional[str] = None,
+    ) -> None:
+        warnings.warn(
+            CommandDeprecationWarning(
+                f"The {option_string} option is deprecated and will be removed in the next major version: it is ignored."
+            )
+        )
+        setattr(namespace, self.dest, True)
+
+
 def add_deps_check_arguments(parser: argparse.ArgumentParser) -> None:
     """
     Add the --no-strict-deps-check and --strict-deps-check options to the given parser.
@@ -95,16 +119,14 @@ def add_deps_check_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--no-strict-deps-check",
         dest="no_strict_deps_check",
-        action="store_true",
-        default=False,
-        help="[Deprecated] This flag is ignored. It will be removed in a future version.",
+        action=DeprecatedFlag,
+        help="[Deprecated] This flag is ignored. It will be removed in the next major version.",
     )
     parser.add_argument(
         "--strict-deps-check",
         dest="strict_deps_check",
-        action="store_true",
-        default=False,
-        help="[Deprecated] This flag is ignored. It will be removed in a future version.",
+        action=DeprecatedFlag,
+        help="[Deprecated] This flag is ignored. It will be removed in the next major version.",
     )
 
 
@@ -461,11 +483,8 @@ class ModuleTool(ModuleLikeTool):
         add.add_argument(
             "--v2",
             dest="v2",
-            help=(
-                "Add the given module as a V2 module. This is currently the only supported module version."
-                " This flag is kept for backwards compatibility."
-            ),
-            action="store_true",
+            help="[Deprecated] This flag is ignored. It will be removed in the next major version.",
+            action=DeprecatedFlag,
         )
         add.add_argument(
             "--override",
