@@ -1,0 +1,9 @@
+description: Allow a dict lookup on the result of a plugin call, a dict literal or an expression in parentheses, such as `std::json_loads(s)["a"]`.
+issue-nr: 11347
+change-type: patch
+destination-branches: [master, iso9, iso8]
+sections:
+  upgrade-note: >-
+    A `[` directly after a plugin call, a dict literal or a closing parenthesis is now a dict lookup:
+    `x = std::json_loads(s)["a"]` assigns the value of key `a`. Before, it assigned the whole dict and read `["a"]` as
+    a separate list statement, which had no effect.

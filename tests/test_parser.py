@@ -832,6 +832,27 @@ d=-0.256
         assert stmt.value.value == values[i]
 
 
+@pytest.mark.parametrize(
+    "expression, expected",
+    [
+        ('f(s)["a"]', "f(s)['a']"),
+        ('f(s)["a"]["b"]', "f(s)['a']['b']"),
+        ('{"a": 1}["a"]', "{'a': 1}['a']"),
+        ('(a or b)["k"]', "(a or b)['k']"),
+        ('f(s)\n["a"]', "f(s)['a']"),
+    ],
+)
+def test_map_lookup_on_expression(expression: str, expected: str) -> None:
+    """A dict lookup on a call, a dict literal or parentheses is one expression, not a new list statement."""
+    statements = parse_code(f"x = {expression}")
+
+    assert len(statements) == 1
+    stmt = statements[0]
+    assert isinstance(stmt, Assign)
+    assert isinstance(stmt.value, MapLookup)
+    assert repr(stmt.value) == expected
+
+
 def test_string():
     statements = parse_code("""
 a="jos"
