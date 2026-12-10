@@ -24,7 +24,7 @@ import pytest
 from inmanta import compiler
 from inmanta.ast import LocatableString, Namespace, Range
 from inmanta.ast.blocks import BasicBlock
-from inmanta.ast.constraint.expression import And, Equals, GreaterThan, In, IsDefined, Not, Or, Regex
+from inmanta.ast.constraint.expression import And, Equals, GreaterThan, In, IsDefined, Minus, Not, Or, Regex
 from inmanta.ast.statements import ExpressionStatement, Literal, ReferenceStatement, define
 from inmanta.ast.statements.assign import (
     Assign,
@@ -830,6 +830,43 @@ d=-0.256
         stmt = statements[i]
         assert isinstance(stmt, Assign)
         assert stmt.value.value == values[i]
+
+
+@pytest.mark.parametrize(
+    "expression, left, right",
+    [
+        ("a[0]-1", "a[0]", 1),
+        ("a -1", "a", 1),
+        ("5-1", 5, 1),
+        ("5 -1.5", 5, 1.5),
+        ("a - -1", "a", -1),
+    ],
+)
+def test_subtraction_without_spaces(expression: str, left: object, right: object) -> None:
+    """A minus sign followed by a digit is a subtraction, not the start of a negative literal."""
+    statements = parse_code(f"x = {expression}")
+
+    assert len(statements) == 1
+    stmt = statements[0]
+    assert isinstance(stmt, Assign)
+    assert isinstance(stmt.value, Minus)
+    left_arg, right_arg = stmt.value._arguments
+    if isinstance(left, str):
+        assert left_arg.pretty_print() == left
+    else:
+        assert isinstance(left_arg, Literal)
+        assert left_arg.value == left
+    assert isinstance(right_arg, Literal)
+    assert right_arg.value == right
+
+
+def test_negative_number_with_space() -> None:
+    statements = parse_code("""
+a = - 5
+b = 2 * -1
+c = -2 ** 2
+""")
+    assert [stmt.value.execute_direct({}) for stmt in statements] == [-5, -2, 4]
 
 
 def test_string():
