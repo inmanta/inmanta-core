@@ -314,41 +314,40 @@ constants: constant ("," constant)* ","?
 
 // ===== TERMINALS =====
 
-// Keywords with word-boundary lookahead: prevent "in" from matching prefix of "int", etc.
-// Inmanta identifiers may contain hyphens, so we check for [a-zA-Z0-9_-] after the keyword.
-// Priority 2 beats ID (priority -1) and CID (priority 1).
+// Keywords. ID matches them too: the lexer matches the longest ID and turns it into a keyword only when the
+// whole ID is one, so "int_value" and "in-use" stay identifiers.
 // Terminals beginning with _ are automatically filtered from the parse tree by Lark.
-_TYPEDEF.2: /typedef(?![a-zA-Z0-9_-])/
-_AS.2: /as(?![a-zA-Z0-9_-])/
-ENTITY.2: /entity(?![a-zA-Z0-9_-])/
-_EXTENDS.2: /extends(?![a-zA-Z0-9_-])/
-_END.2: /end(?![a-zA-Z0-9_-])/
-IN.2: /in(?![a-zA-Z0-9_-])/
-IMPLEMENTATION.2: /implementation(?![a-zA-Z0-9_-])/
-FOR.2: /for(?![a-zA-Z0-9_-])/
-_MATCHING.2: /matching(?![a-zA-Z0-9_-])/
-INDEX.2: /index(?![a-zA-Z0-9_-])/
-IMPLEMENT.2: /implement(?![a-zA-Z0-9_-])/
-_USING.2: /using(?![a-zA-Z0-9_-])/
-_WHEN.2: /when(?![a-zA-Z0-9_-])/
-AND.2: /and(?![a-zA-Z0-9_-])/
-OR.2: /or(?![a-zA-Z0-9_-])/
-NOT.2: /not(?![a-zA-Z0-9_-])/
-TRUE.2: /true(?![a-zA-Z0-9_-])/
-FALSE.2: /false(?![a-zA-Z0-9_-])/
-IMPORT.2: /import(?![a-zA-Z0-9_-])/
-IS.2: /is(?![a-zA-Z0-9_-])/
-_DEFINED.2: /defined(?![a-zA-Z0-9_-])/
-DICT.2: /dict(?![a-zA-Z0-9_-])/
-NULL.2: /null(?![a-zA-Z0-9_-])/
-_UNDEF.2: /undef(?![a-zA-Z0-9_-])/
-_PARENTS.2: /parents(?![a-zA-Z0-9_-])/
-IF.2: /if(?![a-zA-Z0-9_-])/
-_ELSE.2: /else(?![a-zA-Z0-9_-])/
-_ELIF.2: /elif(?![a-zA-Z0-9_-])/
+_TYPEDEF: "typedef"
+_AS: "as"
+ENTITY: "entity"
+_EXTENDS: "extends"
+_END: "end"
+IN: "in"
+IMPLEMENTATION: "implementation"
+FOR: "for"
+_MATCHING: "matching"
+INDEX: "index"
+IMPLEMENT: "implement"
+_USING: "using"
+_WHEN: "when"
+AND: "and"
+OR: "or"
+NOT: "not"
+TRUE: "true"
+FALSE: "false"
+IMPORT: "import"
+IS: "is"
+_DEFINED: "defined"
+DICT: "dict"
+NULL: "null"
+_UNDEF: "undef"
+_PARENTS: "parents"
+IF: "if"
+_ELSE: "else"
+_ELIF: "elif"
 
 // REGEX terminal: matches "matching <whitespace> /regex/"
-// Priority 3 ensures it beats _MATCHING keyword (priority 2) via longer match
+// Priority 3 so it is tried before the _MATCHING keyword
 REGEX.3: /matching[ \t\r\n]+\/(?:[^\/\\\n]|\\.)+\//
 
 // Multi-character operators (defined before single-char to ensure correct matching)
@@ -370,7 +369,6 @@ MOD_OP: "%"
 // Priority 1 to ensure CID is tried before ID for uppercase-start strings
 CID.1: /[A-Z][a-zA-Z_0-9-]*/
 // ID: lowercase/underscore-starting identifiers (variables, functions, modules)
-// Default priority -1 (regex), beaten by keywords (priority 2) and CID (priority 1)
 ID: /[a-z_][a-zA-Z_0-9-]*/
 
 // Literals
