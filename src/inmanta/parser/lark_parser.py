@@ -59,6 +59,7 @@ from inmanta.ast.statements.define import (
 )
 from inmanta.ast.statements.generator import ConditionalExpression, Constructor, For, If, ListComprehension, WrappedKwargs
 from inmanta.ast.variables import AttributeReference, Reference
+from inmanta.const import CF_CACHE_DIR
 from inmanta.execute.util import NoneValue
 from inmanta.parser import InvalidNamespaceAccess, ParserException, ParserWarning, strings
 from inmanta.parser.cache import CacheManager
@@ -81,22 +82,43 @@ _parse_lock = threading.Lock()
 
 cache_manager = CacheManager("lark")
 
+# Lark caches the LALR tables in this file, and rebuilds them when the grammar, the parser options, the Lark version
+# or the Python version changed. Tables loaded from the cache also parse faster than freshly built ones.
+_GRAMMAR_CACHE_NAME = "lark_grammar.cache"
+_MODULE_GRAMMAR_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), _GRAMMAR_CACHE_NAME)
+# The project's grammar cache, the fallback when the module directory is not writable.
+_project_grammar_cache: Optional[str] = None
+
+
+def _grammar_cache_file() -> Optional[str]:
+    """The grammar cache next to this module if it is there or can be written, else the project's, else None."""
+    if os.path.exists(_MODULE_GRAMMAR_CACHE) or os.access(os.path.dirname(_MODULE_GRAMMAR_CACHE), os.W_OK):
+        return _MODULE_GRAMMAR_CACHE
+    return _project_grammar_cache
+
 
 def _get_parser() -> tuple[Lark, "InmantaTransformer"]:
     """Return the singleton parser and its embedded transformer, building them on first use."""
     global _parser
     if _parser is None:
         transformer = InmantaTransformer("", Namespace("__root__"))
-        _parser = (Lark(_GRAMMAR, parser="lalr", maybe_placeholders=False, transformer=transformer), transformer)
+        parser = Lark(
+            _GRAMMAR, parser="lalr", maybe_placeholders=False, transformer=transformer, cache=_grammar_cache_file() or False
+        )
+        _parser = (parser, transformer)
     return _parser
 
 
 def attach_to_project(project_dir: str) -> None:
-    """Attach the AST cache to a project directory."""
+    """Attach the AST cache and the fallback grammar cache to a project directory."""
+    global _project_grammar_cache
+    _project_grammar_cache = os.path.join(project_dir, CF_CACHE_DIR, _GRAMMAR_CACHE_NAME)
     cache_manager.attach_to_project(project_dir)
 
 
 def detach_from_project() -> None:
+    global _project_grammar_cache
+    _project_grammar_cache = None
     cache_manager.detach_from_project()
 
 

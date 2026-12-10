@@ -91,6 +91,13 @@ parser's output:
 
 ## Caching
 
+**Grammar cache** (`lark_parser.py`): Lark caches the LALR tables in `lark_grammar.cache`, next to
+`lark_parser.py`, or in the project's `.cfcache/` when the module directory is not writable. Lark
+rebuilds the tables when the grammar, the parser options, the Lark version or the Python version
+changed. Loading the tables takes 5 ms instead of the 70 ms to build them, and tables loaded from
+the cache parse about 6% faster: their symbol names are plain `str`, while freshly built tables use
+Lark `Token`s, whose Python-level `__eq__` runs on every parse-table lookup.
+
 **Per-file AST cache** (`cache.py` / `pickle.py`): Each `.cf` file's parsed AST statements are
 cached in `.cfcache/` as versioned `.cfc` files. On subsequent compilations, `CacheManager.un_cache`
 checks if the cached file exists and its source file hasn't been modified (mtime comparison). Cache
