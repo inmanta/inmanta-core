@@ -1,0 +1,5 @@
+description: "Using `TypedClient` now raises a deprecation warning and the warning for the `number` type announces its removal."
+change-type: minor
+destination-branches: [master]
+sections:
+  deprecation-note: "`inmanta.protocol.TypedClient` and the typed client of a websocket session (`get_typed_client`) are deprecated and will be removed in the next major version: use the normal client as `client.method_call().value()` instead. The `number` type of the modelling language will be removed in the next major version: use `float` or `int` instead."
