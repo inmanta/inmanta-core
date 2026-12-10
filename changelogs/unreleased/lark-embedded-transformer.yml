@@ -1,0 +1,4 @@
+---
+description: Embed the transformer in the Lark parser, so it builds no parse tree.
+change-type: patch
+destination-branches: [master]
