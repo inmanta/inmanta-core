@@ -30,7 +30,7 @@ from collections import defaultdict
 from collections.abc import Set
 from concurrent import futures
 from re import Pattern
-from typing import Optional, cast
+from typing import TYPE_CHECKING, Optional, cast
 
 import asyncpg
 from asyncpg import StringDataRightTruncationError
@@ -68,11 +68,20 @@ from inmanta.server import config as server_config
 from inmanta.server import protocol
 from inmanta.server.server import Server
 from inmanta.server.services import environmentlistener, orchestrationservice, resourceservice
-
-# These were moved from this module, important to keep them in place
-from inmanta.server.services.environmentlistener import EnvironmentAction as EnvironmentAction  # noqa: F401
-from inmanta.server.services.environmentlistener import EnvironmentListener as EnvironmentListener  # noqa: F401
 from inmanta.types import Apireturn, JsonType, Warnings
+from inmanta.warnings import deprecated_import_location
+
+if TYPE_CHECKING:
+    from inmanta.server.services.environmentlistener import EnvironmentAction as EnvironmentAction  # noqa: F401
+    from inmanta.server.services.environmentlistener import EnvironmentListener as EnvironmentListener  # noqa: F401
+else:
+    __getattr__ = deprecated_import_location(
+        __name__,
+        {
+            "EnvironmentAction": "inmanta.server.services.environmentlistener",
+            "EnvironmentListener": "inmanta.server.services.environmentlistener",
+        },
+    )
 
 LOGGER = logging.getLogger(__name__)
 

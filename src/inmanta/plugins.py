@@ -49,9 +49,7 @@ from inmanta.ast import (
     UnsetException,
     WithComment,
 )
-from inmanta.ast.type import NamedType
-from inmanta.ast.type import Null as Null  # noqa: F401 Moved, part of stable api
-from inmanta.ast.type import ReferenceType
+from inmanta.ast.type import NamedType, ReferenceType
 from inmanta.config import Config
 from inmanta.execute import proxy
 from inmanta.execute.proxy import DynamicProxy
@@ -59,7 +57,7 @@ from inmanta.execute.runtime import QueueScheduler, Resolver, ResultVariable
 from inmanta.execute.util import NoneValue, Unknown
 from inmanta.references import Reference
 from inmanta.stable_api import stable_api
-from inmanta.warnings import InmantaWarning
+from inmanta.warnings import InmantaWarning, deprecated_import_location
 
 T = TypeVar("T")
 T_FUNC = TypeVar("T_FUNC", bound=Callable[..., object])
@@ -68,7 +66,15 @@ if TYPE_CHECKING:
     from inmanta.ast.entity import Entity
     from inmanta.ast.statements import DynamicStatement
     from inmanta.ast.statements.call import FunctionCall
+    from inmanta.ast.type import Null as Null  # noqa: F401
     from inmanta.compiler import Compiler
+else:
+    __getattr__ = deprecated_import_location(
+        __name__,
+        {
+            "Null": "inmanta.ast.type",
+        },
+    )
 
 
 LOGGER = logging.getLogger(__name__)

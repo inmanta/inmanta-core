@@ -24,24 +24,37 @@ import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Set
 from dataclasses import dataclass
-from typing import Optional, cast
+from typing import TYPE_CHECKING, Optional, cast
 
 import asyncpg
 
 import inmanta.types
 from inmanta import const, resources
 from inmanta.dto import resource_state as dto_resource_state
-from inmanta.dto.resource_state import AgentStatus as AgentStatus  # noqa: F401
-from inmanta.dto.resource_state import Blocked as Blocked  # noqa: F401
-from inmanta.dto.resource_state import Compliance as Compliance  # noqa: F401
-from inmanta.dto.resource_state import HandlerResult as HandlerResult  # noqa: F401
-from inmanta.dto.resource_state import ResourceState as ResourceState  # noqa: F401
-from inmanta.dto.resource_state import get_compliance_status as get_compliance_status  # noqa: F401
 from inmanta.types import ResourceIdStr
 from inmanta.util.collections import BidirectionalManyMapping
+from inmanta.warnings import deprecated_import_location
 
-# The resource state types live in inmanta.dto.resource_state so that the DTOs do not depend on the scheduler. They stay
-# importable from here.
+# The resource state types moved to inmanta.dto.resource_state so that the DTOs do not depend on the scheduler.
+if TYPE_CHECKING:
+    from inmanta.dto.resource_state import AgentStatus as AgentStatus  # noqa: F401
+    from inmanta.dto.resource_state import Blocked as Blocked  # noqa: F401
+    from inmanta.dto.resource_state import Compliance as Compliance  # noqa: F401
+    from inmanta.dto.resource_state import HandlerResult as HandlerResult  # noqa: F401
+    from inmanta.dto.resource_state import ResourceState as ResourceState  # noqa: F401
+    from inmanta.dto.resource_state import get_compliance_status as get_compliance_status  # noqa: F401
+else:
+    __getattr__ = deprecated_import_location(
+        __name__,
+        {
+            "AgentStatus": "inmanta.dto.resource_state",
+            "Blocked": "inmanta.dto.resource_state",
+            "Compliance": "inmanta.dto.resource_state",
+            "HandlerResult": "inmanta.dto.resource_state",
+            "ResourceState": "inmanta.dto.resource_state",
+            "get_compliance_status": "inmanta.dto.resource_state",
+        },
+    )
 
 
 class RequiresProvidesMapping(BidirectionalManyMapping["ResourceIdStr", "ResourceIdStr"]):
