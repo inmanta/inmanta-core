@@ -31,12 +31,12 @@ from tornado import httpserver, iostream, routing, web
 from tornado import websocket as tornado_websocket
 
 from inmanta import config as inmanta_config
-from inmanta import const, tracing
+from inmanta import const, tracing, util
 from inmanta.protocol import common, endpoints, exceptions, websocket
 from inmanta.protocol.auth import providers
 from inmanta.protocol.rest import AuthnzInterface, RESTBase, execute_call
 from inmanta.server import config as server_config
-from inmanta.server.config import server_access_control_allow_origin, server_enable_auth, server_tz_aware_timestamps
+from inmanta.server.config import server_access_control_allow_origin, server_enable_auth
 from inmanta.types import ReturnTypes
 from inmanta.vendor.pyformance import timer
 
@@ -85,7 +85,7 @@ class RESTHandler(tornado.web.RequestHandler):
 
     def _encode_body(self, body: ReturnTypes, content_type: str) -> Union[str, bytes]:
         if content_type == common.JSON_CONTENT:
-            return common.json_encode(body, tz_aware=server_tz_aware_timestamps.get())
+            return util.to_json(body)
         if content_type == common.HTML_CONTENT:
             assert isinstance(body, str)
             return body.encode(common.HTML_ENCODING)

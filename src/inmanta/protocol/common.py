@@ -1190,15 +1190,15 @@ def json_encode(value: object, tz_aware: bool = True) -> str:
     return json.dumps(value, default=partial(custom_json_encoder, tz_aware=tz_aware)).replace("</", "<\\/")
 
 
-def gzipped_json(value: JsonType) -> tuple[bool, Union[bytes, str]]:
-    json_string = json_encode(value)
-    if len(json_string) < web.GZipContentEncoding.MIN_LENGTH:
-        return False, json_string
+def gzipped_json(value: JsonType) -> tuple[bool, bytes]:
+    json_bytes = util.to_json(value)
+    if len(json_bytes) < web.GZipContentEncoding.MIN_LENGTH:
+        return False, json_bytes
 
     gzip_value = io.BytesIO()
     gzip_file = gzip.GzipFile(mode="w", fileobj=gzip_value, compresslevel=web.GZipContentEncoding.GZIP_LEVEL)
 
-    gzip_file.write(json_string.encode())
+    gzip_file.write(json_bytes)
     gzip_file.close()
 
     return True, gzip_value.getvalue()

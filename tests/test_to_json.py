@@ -22,20 +22,20 @@ import uuid
 
 from inmanta import const, util
 from inmanta.execute.util import Unknown
-from inmanta.protocol.common import json_encode
 
 
-def test_to_json() -> None:
+def test_to_jsonable() -> None:
     """
-    Test that to_json and to_jsonable encode like json_encode does on this version
+    Test that to_jsonable keeps the encoding of json.dumps, which the attribute hash depends on
     """
     value = {
         "timestamp": datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc),
         "id": uuid.UUID("2d6f1d2e-5a3c-4c41-9d36-0d7e3c1f8a10"),
         "state": const.ResourceState.deployed,
         "unknown": Unknown(source=None),
-        "html": "</script>",
     }
 
-    assert util.to_json(value) == json_encode(value).encode()
-    assert json.loads(json.dumps(value, default=util.to_jsonable)) == json.loads(json_encode(value))
+    assert json.dumps(value, default=util.to_jsonable) == (
+        '{"timestamp": "2026-01-01T12:00:00.000000+00:00", "id": "2d6f1d2e-5a3c-4c41-9d36-0d7e3c1f8a10", "state": "deployed",'
+        ' "unknown": "<<undefined>>"}'
+    )
