@@ -109,54 +109,19 @@ db_singleton_lock_grace_period = Option(
     is_lower_bounded_int(0),
 )
 
-db_connection_pool_min_size = Option(
-    "database",
-    "connection_pool_min_size",
-    10,
-    "[DEPRECATED, USE :inmanta.config:option:`server.db-connection-pool-min-size` INSTEAD] Number of connections the database connection pool will be initialized with",
-    is_int,
-)
-db_connection_pool_max_size = Option(
-    "database",
-    "connection_pool_max_size",
-    70,
-    "[DEPRECATED, USE :inmanta.config:option:`server.db-connection-pool-max-size` INSTEAD] Max number of connections in the database connection pool",
-    is_int,
-)
-db_connection_timeout = Option(
-    "database",
-    "connection_timeout",
-    60.0,
-    "[DEPRECATED, USE :inmanta.config:option:`server.db-connection-timeout` INSTEAD] Connection timeout in seconds when the server communicates with the database",
-    is_float,
-)
-
-
-def default_db_pool_min_size() -> int:
-    """:inmanta.config:option:`database.connection-pool-min-size` / 2"""
-    return int(db_connection_pool_min_size.get() / 2)
-
-
-def default_db_pool_max_size() -> int:
-    """:inmanta.config:option:`database.connection-pool-max-size` / 2"""
-    return int(db_connection_pool_max_size.get() / 2)
-
-
 server_db_connection_pool_min_size = Option(
     section="server",
     name="db_connection_pool_min_size",
-    default=default_db_pool_min_size,
+    default=5,
     documentation="Number of connections the server's database connection pool will be initialized with.",
     validator=is_int,
-    predecessor_option=db_connection_pool_min_size,
 )
 server_db_connection_pool_max_size = Option(
     section="server",
     name="db_connection_pool_max_size",
-    default=default_db_pool_max_size,
+    default=35,
     documentation="Max number of connections in the server's database connection pool.",
     validator=is_int,
-    predecessor_option=db_connection_pool_max_size,
 )
 
 server_db_connection_timeout = Option(
@@ -165,7 +130,6 @@ server_db_connection_timeout = Option(
     default=60.0,
     documentation="Connection timeout in seconds when the server communicates with the database.",
     validator=is_float,
-    predecessor_option=db_connection_timeout,
 )
 
 #############################

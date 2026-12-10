@@ -23,7 +23,6 @@ import typing
 import uuid
 
 from inmanta.config import *
-from inmanta.server.config import db_connection_pool_max_size, db_connection_pool_min_size
 
 LOGGER = logging.getLogger(__name__)
 
@@ -56,20 +55,10 @@ executor_venv_retention_time: Option[int] = Option(
 )
 
 
-def default_db_pool_min_size() -> int:
-    """:inmanta.config:option:`database.connection-pool-min-size` / 10"""
-    return int(db_connection_pool_min_size.get() / 10)
-
-
-def default_db_pool_max_size() -> int:
-    """:inmanta.config:option:`database.connection-pool-max-size` / 10"""
-    return int(db_connection_pool_max_size.get() / 10)
-
-
 scheduler_db_connection_pool_min_size: Option[int] = Option(
     "scheduler",
     "db-connection-pool-min-size",
-    default_db_pool_min_size,
+    1,
     "In each environment, the database connection pool will be initialized with this number of connections for "
     "the resource scheduler.",
     is_lower_bounded_int(0),
@@ -77,7 +66,7 @@ scheduler_db_connection_pool_min_size: Option[int] = Option(
 scheduler_db_connection_pool_max_size: Option[int] = Option(
     "scheduler",
     "db-connection-pool-max-size",
-    default_db_pool_max_size,
+    7,
     "In each environment, limit the size of the database connection pool to this number of connections for "
     "the resource scheduler.",
     is_lower_bounded_int(1),

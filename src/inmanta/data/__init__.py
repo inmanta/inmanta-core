@@ -7432,7 +7432,7 @@ async def disconnect_pool() -> None:
     if BaseDocument._connection_pool is None:
         return
     try:
-        await asyncio.wait_for(BaseDocument._connection_pool.close(), config.db_connection_timeout.get())
+        await asyncio.wait_for(BaseDocument._connection_pool.close(), config.server_db_connection_timeout.get())
     except asyncio.TimeoutError:
         BaseDocument._connection_pool.terminate()
         LOGGER.exception("A timeout occurred while closing the connection pool to the database")

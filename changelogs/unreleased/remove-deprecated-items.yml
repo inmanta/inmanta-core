@@ -1,0 +1,5 @@
+description: "Remove the deprecated `database.connection_pool_min_size`, `database.connection_pool_max_size` and `database.connection_timeout` options, `EnvironmentService.register_setting`, the `inmanta module install` command and the `project_name` and `key` properties of `InmantaModuleRequirement`."
+change-type: major
+destination-branches: [master]
+sections:
+  upgrade-note: "The `database.connection_pool_min_size`, `database.connection_pool_max_size` and `database.connection_timeout` options no longer exist and are ignored when set. Use `server.db_connection_pool_min_size`, `server.db_connection_pool_max_size` and `server.db_connection_timeout` for the server, and the `scheduler.db-connection-*` options for the resource scheduler. The defaults do not change: 5 to 35 connections for the server, 1 to 7 for each scheduler."

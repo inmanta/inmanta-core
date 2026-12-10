@@ -114,19 +114,8 @@ class InmantaModuleRequirement:
         self._requirement = requirement
 
     @property
-    def project_name(self) -> str:
-        warnings.warn(InmantaWarning("The `project_name` property has been deprecated in favor of `name`"))
-        return self.name
-
-    @property
     def name(self) -> str:
         return self._requirement.name.replace("-", "_")
-
-    @property
-    def key(self) -> str:
-        # Requirement converts all "_" to "-". Inmanta modules use "_"
-        warnings.warn(InmantaWarning("The `key` property has been deprecated in favor of `name`"))
-        return self.name
 
     @property
     def specifier(self) -> SpecifierSet:

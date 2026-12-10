@@ -15,15 +15,15 @@ e.g. adding the following snippet inside ``/etc/inmanta/inmanta.cfg``:
 
 .. code-block:: yaml
 
-    [database]
-    connection-timeout=60
+    [server]
+    db-connection-timeout=60
 
 Or, equivalently, by setting the environment variable associated with this configuration option prior
 to starting the server:
 
 .. code-block:: bash
 
-    export INMANTA_DATABASE_CONNECTION_TIMEOUT=60
+    export INMANTA_SERVER_DB_CONNECTION_TIMEOUT=60
 
 If an option is set both via a config file and via an environment variable,
 the environment variable value will take precedence.
