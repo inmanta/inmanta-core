@@ -17,7 +17,6 @@ Contact: code@inmanta.com
 """
 
 import copy
-import logging
 from collections.abc import Sequence
 from itertools import chain
 from typing import Optional
@@ -626,38 +625,20 @@ def test_dict_path_get_element_construct(container: Optional[object], dict_path:
     )
 
 
-def test_keyed_list_deprecated_constructor(caplog) -> None:
+def test_keyed_list_deprecated_constructor(recwarn: pytest.WarningsRecorder) -> None:
     """
     Verify that the deprecated constructor for KeyedList and WildKeyedList still works as expected (for backwards compatibility)
     and raises a deprecation warning.
     """
-
-    def assert_warning(class_name: str, expect_warning: bool) -> None:
-        msg: str = (
-            f"The {class_name}(relation: str, key_attribute: str, key_value: str, /) constructor is deprecated and will be"
-            f" removed in a future version. Please use {class_name}(relation: str, key_value_pairs: Sequence[Tuple[str, str]])"
-            " instead"
-        )
-        found: bool = any(
-            "inmanta.util.dict_path" in logger_name and log_level == logging.WARNING and msg in message
-            for logger_name, log_level, message in caplog.record_tuples
-        )
-        assert found == expect_warning
-
-    with caplog.at_level(logging.WARNING):
-        caplog.clear()
+    with pytest.warns(DeprecationWarning, match=r"The WildKeyedList\(relation, key_attribute, key_value\) constructor"):
         wild = WildKeyedList("a", "key", "value")
-        assert_warning("WildKeyedList", expect_warning=True)
-
-        caplog.clear()
+    with pytest.warns(DeprecationWarning, match=r"The KeyedList\(relation, key_attribute, key_value\) constructor"):
         normal = KeyedList("a", "key", "value")
-        assert_warning("KeyedList", expect_warning=True)
 
-        caplog.clear()
-        assert wild == WildKeyedList("a", [("key", "value")])
-        assert normal == KeyedList("a", [("key", "value")])
-        assert_warning("WildKeyedList", expect_warning=False)
-        assert_warning("KeyedList", expect_warning=False)
+    recwarn.clear()
+    assert wild == WildKeyedList("a", [("key", "value")])
+    assert normal == KeyedList("a", [("key", "value")])
+    assert not recwarn.list
 
 
 def test_type_check():

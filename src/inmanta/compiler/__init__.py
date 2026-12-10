@@ -52,6 +52,7 @@ from inmanta.execute.runtime import ResultVariable
 from inmanta.parser import ParserException
 from inmanta.plugins import Plugin, PluginMeta
 from inmanta.stable_api import stable_api
+from inmanta.warnings import warn_deprecated_parameter
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -357,12 +358,14 @@ class Compiler:
     """
     An inmanta compiler
 
-    :param cf_file: DEPRECATED
+    :param cf_file: Deprecated, ignored.
     :param refs: Datastructure used to pass on mocking information to the compiler. Supported keys:
                     * key="facts"; value=Dict with the following structure: {"<resource_id": {"<fact_name>": "<fact_value"}}
     """
 
-    def __init__(self, cf_file: str = "main.cf", refs: Optional[abc.Mapping[object, object]] = None) -> None:
+    def __init__(self, cf_file: Optional[str] = None, refs: Optional[abc.Mapping[object, object]] = None) -> None:
+        if cf_file is not None:
+            warn_deprecated_parameter("Compiler", "cf_file")
         self.__root_ns: Optional[Namespace] = None
         self._data: CompileData = CompileData()
         self.plugins: dict[str, Plugin] = {}

@@ -211,3 +211,19 @@ def deprecated_import_location(
         return getattr(importlib.import_module(new_module), name)
 
     return module_getattr
+
+
+def warn_deprecated_parameter(function: str, parameter: str, replacement: Optional[str] = None) -> None:
+    """
+    Raises a DeprecationWarning for a deprecated parameter, that points at the caller of the function that calls this.
+
+    :param function: The name of the function or class that takes the parameter.
+    :param parameter: The name of the deprecated parameter.
+    :param replacement: The parameter to use instead. The warning says the parameter is ignored when there is none.
+    """
+    warnings.warn(
+        f"The {parameter} parameter of {function} is deprecated and will be removed in the next major version: "
+        + (f"use {replacement} instead." if replacement is not None else "it is ignored."),
+        category=DeprecationWarning,
+        stacklevel=3,
+    )

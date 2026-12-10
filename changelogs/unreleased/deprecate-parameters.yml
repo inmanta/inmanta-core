@@ -1,0 +1,5 @@
+description: "Using a parameter, method or constructor that was only kept for backwards compatibility now raises a deprecation warning."
+change-type: minor
+destination-branches: [master]
+sections:
+  deprecation-note: "The following are deprecated and will be removed in the next major version: the `timeout`, `for_version` and `cacheNone` parameters of the handler `cache` decorator and the `timeout` and `for_version` parameters of `AgentCache.get_or_else` (use `evict_after_creation`, `evict_after_last_access` and `cache_none`), the `urls` parameter of `ModuleV2Source`, the `strict_deps_check` parameter of `Project`, the `cf_file` parameter of `Compiler`, `ProjectMetadata.get_index_urls` (use the `pip` attribute), an int as the schedule of `Scheduler.add_action` (use `IntervalSchedule`) and the `KeyedList(relation, key_attribute, key_value)` constructor (use a list of key-value pairs)."
