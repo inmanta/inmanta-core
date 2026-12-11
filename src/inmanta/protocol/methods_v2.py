@@ -352,7 +352,8 @@ def environment_create_token(tid: uuid.UUID, client_types: Sequence[str], expire
     environment, are tracked in the token registry and can be listed and revoked.
 
     :param tid: The environment id
-    :param client_types: The client types for which this token is valid (api, agent, compiler)
+    :param client_types: The client types for which this token is valid (api, compiler). The client type agent
+                         is refused.
     :param expire: The lifetime of the token in seconds. When not set, the expiry configured on the signing
                    configuration applies, if any.
     """

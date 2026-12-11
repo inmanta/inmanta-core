@@ -571,6 +571,8 @@ class EnvironmentService(protocol.ServerSlice):
         """
         if not config.Config.getboolean("server", "auth", False):
             raise BadRequest("Authentication is disabled, generating a token is not allowed")
+        if const.ClientType.agent.value in client_types:
+            raise BadRequest(f"Creating a token for client type {const.ClientType.agent.value} is not allowed")
         if expire is not None and expire <= 0:
             raise BadRequest("expire must be a positive number of seconds")
         # Attribute the token to the user that created it so that actions performed with it are not

@@ -86,7 +86,8 @@ token is configured with the ``token`` option in the groups :inmanta.config:grou
 :inmanta.config:group:`cmdline_rest_transport` and :inmanta.config:group:`compiler_rest_transport`.
 
 A token can be retrieved either with ``inmanta-cli token create`` or via the web-console using the ``tokens`` tab on
-the settings page.
+the settings page. These only create tokens for the ``api`` and ``compiler`` client types: a token for the ``agent``
+client type cannot be created this way.
 
 .. figure:: /administrators/images/web_console_token.png
    :width: 100%
