@@ -239,6 +239,7 @@ class CSTPrinter:
             self._format_top_stmt(stmt)
             prev = stmt
 
+    # Top-level blocks that get two blank lines around them, like classes and functions in Black
     _BLOCK_DEFINITION_DATA = frozenset(
         {
             "entity_def",
@@ -246,85 +247,26 @@ class CSTPrinter:
             "entity_def_err",
             "entity_def_extends_err",
             "implementation_def",
-            "typedef_matching",
-            "typedef_regex",
-            "typedef_cls_err",
-            "typedef_comment",
         }
     )
 
-    _IMPORT_DATA = frozenset({"import_ns", "import_as"})
-
-    _RELATION_DATA = frozenset(
-        {
-            "relation_bidir",
-            "relation_unidir",
-            "relation_annotated_bidir",
-            "relation_annotated_unidir",
-            "relation_comment",
-        }
-    )
-
-    _IMPLEMENT_DATA = frozenset(
-        {
-            "implement_def_simple",
-            "implement_def_comment",
-            "implement_def_when",
-            "implement_def_when_comment",
-        }
-    )
-
-    _INDEX_DATA = frozenset({"index"})
-
-    # Categories that group together without blank lines between them
-    _GROUPABLE = frozenset({"import", "relation", "implement", "index"})
-
-    def _original_gap(self, prev: Tree[Token] | Token, nxt: Tree[Token] | Token) -> int:
-        """Count blank lines between two nodes in the original source."""
+    def _source_blank_lines(self, prev: Tree[Token] | Token, nxt: Tree[Token] | Token) -> int:
+        """Longest run of empty source lines between two nodes; comment lines are not blank."""
         prev_end = self._last_line(prev)
         nxt_start = self._first_line(nxt)
         if not prev_end or not nxt_start:
             return 0
-        # Gap = lines between prev_end and nxt_start, minus 1 (the line-break itself)
-        gap = nxt_start - prev_end - 1
-        return max(0, gap)
+        run = longest = 0
+        for line in self._source_lines[prev_end : nxt_start - 1]:
+            run = 0 if line.strip() else run + 1
+            longest = max(longest, run)
+        return longest
 
     def _blanks_between(self, prev: Tree[Token], nxt: Tree[Token]) -> int:
-        pk = self._stmt_category(prev)
-        nk = self._stmt_category(nxt)
-        top = self._config.blank_lines_between_top_level
-        after_imports = self._config.blank_lines_after_imports
-
-        # Enforce minimum blank lines by category
-        if pk == "import" and nk != "import":
-            minimum = after_imports
-        elif pk == "block_definition" or nk == "block_definition":
-            minimum = top
-        elif (pk in self._GROUPABLE or nk in self._GROUPABLE) and pk != nk:
-            minimum = top
-        elif pk == nk and pk in self._GROUPABLE:
-            minimum = 0
-        else:
-            minimum = 0
-
-        # Preserve original blank lines: if the author had a blank line, keep 1
-        original = self._original_gap(prev, nxt)
-        preserved = min(original, 1)  # collapse multiple blank lines to 1
-
-        return max(minimum, preserved)
-
-    def _stmt_category(self, tree: Tree[Token]) -> str:
-        if tree.data in self._IMPORT_DATA:
-            return "import"
-        if tree.data in self._RELATION_DATA:
-            return "relation"
-        if tree.data in self._IMPLEMENT_DATA:
-            return "implement"
-        if tree.data in self._INDEX_DATA:
-            return "index"
-        if tree.data in self._BLOCK_DEFINITION_DATA:
-            return "block_definition"
-        return "statement"
+        """Blank lines between top-level statements: as in Black, a fixed number around blocks, else the author's."""
+        if prev.data in self._BLOCK_DEFINITION_DATA or nxt.data in self._BLOCK_DEFINITION_DATA:
+            return self._config.blank_lines_between_top_level
+        return min(self._source_blank_lines(prev, nxt), self._config.blank_lines_between_top_level)
 
     def _format_top_stmt(self, tree: Tree[Token]) -> None:
         # fmt: off/skip: emit original source verbatim
@@ -414,22 +356,26 @@ class CSTPrinter:
             self._format_entity_body(self._subtrees(tree)[0])
 
     def _format_entity_body(self, tree: Tree[Token]) -> None:
-        attrs = self._subtrees(tree)
-        # When group-annotations is enabled, insert blank lines between attribute
-        # groups.  A "group" is a base attribute followed by its __ annotations
-        # (e.g. name, name__modifier, name__annotations).
-        group = self._config.group_annotations and any((n := self._attr_name(a)) is not None and "__" in n for a in attrs)
+        """Format the attributes; an attribute with __ annotations is a group with a blank line before and after."""
+        groups: list[list[Tree[Token]]] = []
+        for attr in self._subtrees(tree):
+            name = self._attr_name(attr)
+            if groups and name is not None and "__" in name:
+                groups[-1].append(attr)
+            else:
+                groups.append([attr])
 
-        for i, attr in enumerate(attrs):
-            attr_name = self._attr_name(attr)
-            is_annotation = "__" in attr_name if attr_name else False
-
-            if group and i > 0 and not is_annotation:
-                self._emit_blank()
-
-            self._emit_leading_comments(attr)
-            tc = self._trailing_comment_str(attr)
-            self._emit(self._format_attr(attr) + tc)
+        for i, group in enumerate(groups):
+            if i > 0:
+                previous = groups[i - 1]
+                if len(group) > 1 or len(previous) > 1:
+                    self._emit_blank()
+                elif self._source_blank_lines(previous[-1], group[0]) >= 1:
+                    self._emit_blank()
+            for attr in group:
+                self._emit_leading_comments(attr)
+                tc = self._trailing_comment_str(attr)
+                self._emit(self._format_attr(attr) + tc)
 
     @staticmethod
     def _attr_name(attr_tree: Tree[Token]) -> str | None:
@@ -695,7 +641,7 @@ class CSTPrinter:
         for stmt in stmts:
             if prev is not None:
                 # Preserve single blank lines between block-level statements
-                if self._original_gap(prev, stmt) >= 1:
+                if self._source_blank_lines(prev, stmt) >= 1:
                     self._emit_blank()
                 self._emit_orphans_between(prev, stmt)
             self._emit_leading_comments(stmt)
@@ -818,7 +764,7 @@ class CSTPrinter:
         compact: str = handler(node)
 
         # Magic trailing comma: always expand regardless of width
-        if self._should_force_expand(node):
+        if self._must_expand(node):
             expanded = self._try_expand(node, self._indent)
             if expanded is not None:
                 return expanded
@@ -1230,10 +1176,7 @@ class CSTPrinter:
     )
 
     def _should_force_expand(self, node: Tree[Token]) -> bool:
-        """Check if a magic trailing comma forces multi-line expansion.
-
-        A comprehension expands when its element does, so its brackets and clauses get their own lines.
-        """
+        """Check if a magic trailing comma forces multi-line expansion of this node itself."""
         if node.data == "constructor":
             param_tree = self._subtrees(node)[1]
             return self._has_trailing_comma(param_tree) and bool(self._subtrees(param_tree))
@@ -1246,10 +1189,13 @@ class CSTPrinter:
         if node.data == "map_def":
             pair_list = self._subtrees(node)[0]
             return self._has_trailing_comma(pair_list) and bool(self._subtrees(pair_list))
-        if node.data == "list_comprehension":
-            element = self._subtrees(node)[0]
-            return element.data in self._EXPANDABLE and self._should_force_expand(element)
         return False
+
+    def _must_expand(self, node: Tree[Token] | Token) -> bool:
+        """Check if node, or an expression nested in it, has a magic trailing comma: Black expands all enclosing brackets."""
+        if isinstance(node, Token):
+            return False
+        return any(t.data in self._EXPANDABLE and self._should_force_expand(t) for t in node.iter_subtrees())
 
     def _try_expand(self, node: Tree[Token], indent_level: int) -> str | None:
         """Try to expand *node* into multi-line form.
@@ -1320,7 +1266,8 @@ class CSTPrinter:
             else:
                 elem = self._format_function_param_element_compact(item)
             # Check if this element itself is too long and try to expand the value
-            if len(inner) + len(elem) + 1 > max_w:  # +1 for trailing comma
+            too_long = len(inner) + len(elem) + 1 > max_w  # +1 for trailing comma
+            if too_long or any(self._must_expand(c) for c in self._subtrees(item)):
                 expanded_elem = self._try_expand_element(item, indent_level + 1, is_constructor)
                 if expanded_elem is not None:
                     elem = expanded_elem
@@ -1420,7 +1367,7 @@ class CSTPrinter:
                 for c in self._comments.get_leading(item_start):
                     lines.append(f"{inner}{c.text}")
             elem = self._format_expr_compact(item)
-            if len(inner) + len(elem) + 1 > max_w:
+            if len(inner) + len(elem) + 1 > max_w or self._must_expand(item):
                 expanded = self._try_expand(item, indent_level + 1)
                 if expanded is not None:
                     elem = expanded
@@ -1439,9 +1386,7 @@ class CSTPrinter:
         element, *clauses = self._subtrees(tree)
         inner = self._indent_str(indent_level + 1)
         elem = self._format_expr_compact(element)
-        if isinstance(element, Tree) and (
-            self._should_force_expand(element) or len(inner) + len(elem) > self._config.line_length
-        ):
+        if isinstance(element, Tree) and (self._must_expand(element) or len(inner) + len(elem) > self._config.line_length):
             expanded = self._try_expand(element, indent_level + 1)
             if expanded is not None:
                 elem = expanded
@@ -1477,6 +1422,10 @@ class CSTPrinter:
             st = self._subtrees(item)
             key = self._format_expr_compact(st[0])
             val = self._format_expr_compact(st[1])
+            if len(inner) + len(key) + len(val) + 3 > self._config.line_length or self._must_expand(st[1]):  # ": " and ","
+                expanded = self._try_expand(st[1], indent_level + 1)
+                if expanded is not None:
+                    val = expanded
             tc = ""
             if item_end:
                 trailing = self._comments.get_trailing(item_end)

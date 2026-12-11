@@ -53,10 +53,8 @@ The formatter reads its configuration from `pyproject.toml` in the current direc
 line-length = 120
 indent-width = 4
 blank-lines-between-top-level = 2
-blank-lines-after-imports = 2
 normalize-quotes = true
 magic-trailing-comma = true
-group-annotations = true
 ```
 
 If no configuration file is present, the defaults shown above apply. CLI flags take precedence over the configuration file.
@@ -67,11 +65,9 @@ Available options:
 |----|----|----|
 | `line-length` | `120` | Maximum line length before expressions are wrapped. |
 | `indent-width` | `4` | Number of spaces per indentation level. |
-| `blank-lines-between-top-level` | `2` | Blank lines around `entity`, `implementation`, `typedef`. |
-| `blank-lines-after-imports` | `2` | Blank lines between the `import` block and the first non-import statement. |
+| `blank-lines-between-top-level` | `2` | Blank lines around `entity` and `implementation`, and the most kept between other top-level statements. |
 | `normalize-quotes` | `true` | Rewrite single-quoted strings to double quotes when safe. |
 | `magic-trailing-comma` | `true` | Force multi-line layout when the user wrote a trailing comma in a list, dict, constructor or function call. |
-| `group-annotations` | `true` | Insert blank lines between attribute groups inside an entity when `__modifier` / `__annotation` attributes are present. |
 | `spaces-around-assignment` | `true` | Use `x = 1` instead of `x=1` for statement-level assignment. |
 | `no-spaces-in-kwarg` | `true` | Use `Foo(name="x")` instead of `Foo(name = "x")`. |
 | `spaces-around-binary-op` | `true` | Insert spaces around binary operators (`a + b`, `a == b`). |
@@ -90,10 +86,12 @@ The formatter applies the following rules. Unless explicitly noted, each rule ca
 
 ### Blank lines
 
-- Two blank lines surround top-level `entity`, `implementation` and `typedef` definitions.
-- Two blank lines separate the import block from the rest of the file.
-- Consecutive `import`, `implement`, `index` and relation statements are grouped together with no blank lines between them.
-- Blank lines that the author wrote between regular statements are preserved, but multiple blank lines collapse to a single one.
+Like Black, the formatter adds blank lines only around blocks and otherwise keeps the ones you wrote:
+
+- Two blank lines surround top-level `entity` and `implementation` blocks.
+- Between other top-level statements, the blank lines you wrote are kept, at most two.
+- Inside an entity, implementation or block, the blank lines you wrote are kept, at most one.
+- Inside an entity, an attribute with `__` annotation attributes (for example `name__modifier`, `name__annotations`) forms a group with them, with a blank line before and after the group.
 
 ### Strings and quotes
 
@@ -159,7 +157,6 @@ Removing the trailing comma collapses the construct back to a single line. The b
 
 - Entity bodies are indented one level under the `entity ... :` header and closed with `end` at the same indentation as the header.
 - Relations are formatted with a single space around the relation operator (`--`) and before each multiplicity bracket: `A.b [0:] -- B.a [1]`.
-- When `group-annotations` is enabled, attributes whose name contains `__` (for example `name__modifier`, `name__annotations`) are grouped with the matching base attribute, and a blank line is inserted between groups inside the entity body.
 
 ## AST-equivalence safety check
 
