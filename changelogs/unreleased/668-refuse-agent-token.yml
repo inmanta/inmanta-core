@@ -1,0 +1,7 @@
+description: "The `POST /api/v1/environment_auth` and `POST /api/v2/environment_auth` endpoints refuse to create tokens for client type agent, and the --agent option was removed from `inmanta-cli token create`."
+issue-repo: inmanta-service-orchestrator
+issue-nr: 668
+change-type: minor
+destination-branches: [master, iso9]
+sections:
+  upgrade-note: "{{description}}"
