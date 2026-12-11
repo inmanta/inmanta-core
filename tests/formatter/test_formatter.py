@@ -596,3 +596,159 @@ def test_nested_dict_too_long_is_expanded():
         "}\n"
     )
     assert format_string(source, config=FormatConfig(line_length=60)) == expected
+
+
+def test_long_entity_extends_list_is_split():
+    """An entity header that does not fit gets one parent per line."""
+    source = "entity LabService extends Lab, future::lsm::DocumentedServiceEntity, future::lsm::CompliantServiceEntity:\nend\n"
+    expected = (
+        "entity LabService extends\n"
+        "    Lab,\n"
+        "    future::lsm::DocumentedServiceEntity,\n"
+        "    future::lsm::CompliantServiceEntity:\n"
+        "end\n"
+    )
+    assert format_string(source, config=FormatConfig(line_length=80)) == expected
+
+
+def test_long_expression_keeps_author_line_breaks():
+    """An expression that does not fit and can't be expanded keeps the author's line breaks."""
+    source = (
+        "implementation foo for Foo:\n"
+        '    allocator_path = f"public_hosts[topology_name={self.topology_name}]"\n'
+        '        + f"[container_name={self.container_name}]"\n'
+        '        + f"[container_port={self.container_port}]"\n'
+        "end\n"
+    )
+    assert format_string(source, config=FormatConfig(line_length=80)) == source
+
+
+def test_long_argument_keeps_author_line_breaks():
+    """A conditional argument that does not fit keeps the author's line breaks inside an expanded call."""
+    source = (
+        "x = Foo(\n"
+        '    content=format == "docker-compose"\n'
+        '        ? std::template("labs/templates/docker-compose.service.j2")\n'
+        '        : format == "containerlab"\n'
+        '            ? std::template("labs/templates/containerlab.service.j2")\n'
+        '            : "",\n'
+        "    purged=self._purged,\n"
+        ")\n"
+    )
+    assert format_string(source, config=FormatConfig(line_length=80)) == source
+
+
+def test_short_multiline_expression_is_joined():
+    """An expression the author split but that fits on one line is joined, as in Black."""
+    source = "x = a\n    + b\n"
+    assert format_string(source) == "x = a + b\n"
+
+
+def test_comprehension_condition_with_nested_list():
+    """A list with a trailing comma inside a comprehension condition keeps the comprehension's indentation."""
+    source = (
+        "member_states = [\n"
+        "    transfer.source.name\n"
+        "    for transfer in lifecycle.transfers\n"
+        "    if transfer.source.state in [\n"
+        '        "provisioning",\n'
+        '        "maintenance",\n'
+        "    ]\n"
+        "]\n"
+    )
+    assert format_string(source) == source
+
+
+def test_long_comprehension_condition_keeps_author_line_breaks():
+    source = (
+        "existing = [\n"
+        "    trunk\n"
+        "    for trunk in self._sbc._trunks\n"
+        '    if trunk._switch.vendor == "bics"\n'
+        "    and not trunk._added\n"
+        "    and trunk.desired_state.config_state != removed\n"
+        "]\n"
+    )
+    assert format_string(source, config=FormatConfig(line_length=80)) == source
+
+
+def test_long_implement_is_split():
+    """An implement statement that does not fit gets using and when on their own lines."""
+    source = "implement AccessTrunk using validate_switch_update when lsm::is_validating(self._parent.instance_id)\n"
+    expected = (
+        "implement AccessTrunk\n" "    using validate_switch_update\n" "    when lsm::is_validating(self._parent.instance_id)\n"
+    )
+    assert format_string(source, config=FormatConfig(line_length=80)) == expected
+    assert format_string(expected, config=FormatConfig(line_length=80)) == expected
+    assert format_string(expected) == source
+
+
+def test_long_if_condition_keeps_author_line_breaks():
+    source = (
+        "implementation foo for Foo:\n"
+        "    if (\n"
+        '        self._sbc.vendor == "ribbon"\n'
+        '        and service.direction == "egress"\n'
+        "        and self.desired_state.config_state != removed\n"
+        "    ):\n"
+        "        x = 1\n"
+        "    end\n"
+        "end\n"
+    )
+    assert format_string(source, config=FormatConfig(line_length=80)) == source
+
+
+def test_long_parenthesized_conditional_keeps_author_line_breaks():
+    source = (
+        "identity_attributes = (\n"
+        '    self.assignment["active_attributes"] is defined\n'
+        '    ? self.assignment["active_attributes"]\n'
+        '    : self.assignment["candidate_attributes"]\n'
+        ")\n"
+    )
+    assert format_string(source, config=FormatConfig(line_length=80)) == source
+
+
+def test_long_parenthesized_implement_condition_is_split():
+    source = (
+        "implement AccessTrunk\n"
+        "    using access_peer_group\n"
+        '    when (self._sbc.vendor == "metaswitch" and self._parent.direction == "egress" and self._sbc.managed)\n'
+    )
+    expected = (
+        "implement AccessTrunk\n"
+        "    using access_peer_group\n"
+        "    when (\n"
+        '        self._sbc.vendor == "metaswitch"\n'
+        '        and self._parent.direction == "egress"\n'
+        "        and self._sbc.managed\n"
+        "    )\n"
+    )
+    assert format_string(source, config=FormatConfig(line_length=80)) == expected
+
+
+def test_long_implement_condition_is_wrapped_in_parentheses():
+    source = 'implement Builder using tkgcom when self.binding == binding and self.state not in ["unmanaged", "deallocating"]\n'
+    expected = (
+        "implement Builder\n"
+        "    using tkgcom\n"
+        "    when (\n"
+        "        self.binding == binding\n"
+        '        and self.state not in ["unmanaged", "deallocating"]\n'
+        "    )\n"
+    )
+    assert format_string(source, config=FormatConfig(line_length=80)) == expected
+
+
+def test_long_unpacked_argument_is_expanded():
+    source = 'x = Foo(**std::get_attributes(trunk, f".memberships[name={escaped_name}]"), name="x")\n'
+    expected = (
+        "x = Foo(\n"
+        "    **std::get_attributes(\n"
+        "        trunk,\n"
+        '        f".memberships[name={escaped_name}]",\n'
+        "    ),\n"
+        '    name="x",\n'
+        ")\n"
+    )
+    assert format_string(source, config=FormatConfig(line_length=60)) == expected
