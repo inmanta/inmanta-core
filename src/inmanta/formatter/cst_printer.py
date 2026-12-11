@@ -17,6 +17,7 @@ Contact: code@inmanta.com
 """
 
 import os
+from collections.abc import Sequence
 
 from lark import Lark, Token, Tree
 
@@ -313,7 +314,7 @@ class CSTPrinter:
         class_ref_list = subtrees[0]
         body_outer = subtrees[1]
         tc = self._trailing_comment_str(tree)
-        self._emit(f"entity {name} extends {self._format_class_ref_list(class_ref_list)}:{tc}")
+        self._emit(self._entity_extends_header(name, class_ref_list) + tc)
         self._indent += 1
         self._format_entity_body_outer(body_outer)
         self._indent -= 1
@@ -335,7 +336,7 @@ class CSTPrinter:
         class_ref_list = subtrees[0]
         body_outer = subtrees[1]
         tc = self._trailing_comment_str(tree)
-        self._emit(f"entity {name} extends {self._format_class_ref_list(class_ref_list)}:{tc}")
+        self._emit(self._entity_extends_header(name, class_ref_list) + tc)
         self._indent += 1
         self._format_entity_body_outer(body_outer)
         self._indent -= 1
@@ -450,34 +451,45 @@ class CSTPrinter:
     def _fmt_implement_def_simple(self, tree: Tree[Token]) -> None:
         subtrees = self._subtrees(tree)
         tc = self._trailing_comment_str(tree)
-        self._emit(f"implement {self._format_expr(subtrees[0])}" f" using {self._format_implement_ns_list(subtrees[1])}{tc}")
+        self._emit(self._implement_header(subtrees) + tc)
 
     def _fmt_implement_def_comment(self, tree: Tree[Token]) -> None:
         subtrees = self._subtrees(tree)
         mls = self._require_token(tree, "MLS")
         tc = self._trailing_comment_str(tree)
-        self._emit(f"implement {self._format_expr(subtrees[0])}" f" using {self._format_implement_ns_list(subtrees[1])}{tc}")
+        self._emit(self._implement_header(subtrees) + tc)
         self._emit(self._format_mls(mls))
 
     def _fmt_implement_def_when(self, tree: Tree[Token]) -> None:
         subtrees = self._subtrees(tree)
         tc = self._trailing_comment_str(tree)
-        self._emit(
-            f"implement {self._format_expr(subtrees[0])}"
-            f" using {self._format_implement_ns_list(subtrees[1])}"
-            f" when {self._format_expr(subtrees[2])}{tc}"
-        )
+        self._emit(self._implement_header(subtrees) + tc)
 
     def _fmt_implement_def_when_comment(self, tree: Tree[Token]) -> None:
         subtrees = self._subtrees(tree)
         mls = self._require_token(tree, "MLS")
         tc = self._trailing_comment_str(tree)
-        self._emit(
-            f"implement {self._format_expr(subtrees[0])}"
-            f" using {self._format_implement_ns_list(subtrees[1])}"
-            f" when {self._format_expr(subtrees[2])}{tc}"
-        )
+        self._emit(self._implement_header(subtrees) + tc)
         self._emit(self._format_mls(mls))
+
+    def _implement_header(self, subtrees: Sequence[Tree[Token]]) -> str:
+        """The implement statement; when it does not fit, using and when on their own lines."""
+        parts = [f"implement {self._format_expr(subtrees[0])}", f"using {self._format_implement_ns_list(subtrees[1])}"]
+        if len(subtrees) > 2 and subtrees[2].data != "stmt_list":
+            parts.append(f"when {self._format_expr(subtrees[2])}")
+        line = " ".join(parts)
+        if self._line_width(line) <= self._config.line_length:
+            return line
+        inner = self._indent_str(self._indent + 1)
+        if len(parts) > 2 and len(inner) + len(parts[2]) > self._config.line_length:
+            expanded = self._try_expand_or_keep(subtrees[2], self._indent + 1)
+            chain = None if expanded is not None else self._split_binary_chain(subtrees[2], self._indent + 2)
+            if chain is not None:
+                # Wrap a long and/or condition in parentheses, one term per line, as Black does
+                expanded = "\n".join(["(", *chain, f"{inner})"])
+            if expanded is not None:
+                parts[2] = f"when {expanded}"
+        return f"\n{inner}".join(parts)
 
     def _format_implement_ns_list(self, tree: Tree[Token]) -> str:
         items = self._subtrees(tree)
@@ -720,7 +732,8 @@ class CSTPrinter:
         next_line = self._first_line(if_next) if if_next.data != "if_next_empty" else end_line
         # start_line for the body is the line with the keyword (if/elif)
         body_start = start_line or self._first_line(expr)
-        self._emit(f"{keyword} {self._format_expr(expr)}:{tc}")
+        width = self._config.line_length - self._indent * self._config.indent_width - len(keyword) - 2
+        self._emit(f"{keyword} {self._format_expr(expr, available_width=width)}:{tc}")
         self._indent += 1
         self._format_stmt_list(stmt_list, start_line=body_start, end_line=next_line)
         self._indent -= 1
@@ -774,6 +787,9 @@ class CSTPrinter:
             expanded = self._try_expand(node, self._indent)
             if expanded is not None:
                 return expanded
+            # It can't be expanded: keep the line breaks of the author rather than one long line
+            if self._spans_lines(node):
+                return self._verbatim_expr(node)
 
         # Compact form is used: consume any comments inside this node's range
         # so they don't get dumped at end of file.  (The expanded path handles
@@ -803,8 +819,13 @@ class CSTPrinter:
             return False
         return bool(self._all_comments_in_range(first, last))
 
-    def _verbatim_expr(self, node: Tree[Token] | Token) -> str:
-        """Return the original source text for a node, re-indented to the current level.
+    def _spans_lines(self, node: Tree[Token] | Token) -> bool:
+        """Check if the author wrote node over more than one source line."""
+        first = self._first_line(node)
+        return bool(first) and self._last_line(node) > first
+
+    def _verbatim_expr(self, node: Tree[Token] | Token, indent_level: int | None = None) -> str:
+        """Return the original source text for a node, re-indented to indent_level (default: the current level).
 
         Uses the first token's column position to extract only the expression
         portion of the first line (which may also contain the LHS of an assignment).
@@ -817,29 +838,26 @@ class CSTPrinter:
         # Find the column where the expression starts (0-based)
         first_col = self._first_column(node)
 
-        # Extract original lines and consume any comments in range
+        # Extract original lines up to the end of the node, and consume the comments inside it; a comment
+        # after the node on its last line is left for the trailing comment of the enclosing line.
         orig_lines: list[str] = []
         for i in range(first - 1, min(last, len(self._source_lines))):
             orig_lines.append(self._source_lines[i].rstrip("\n"))
-        self._consume_range(first, last)
+        self._consume_range(first, last - 1)
 
         if not orig_lines:
             return self._reconstruct(node)
+        end_col = self._end_column(node)
+        if end_col:
+            orig_lines[-1] = orig_lines[-1][:end_col]
 
         # First line: take only from the expression start column
         first_line_text = orig_lines[0][first_col:] if first_col else orig_lines[0].lstrip()
-        # Determine base indentation from the second line (continuation lines)
-        if len(orig_lines) > 1:
-            second = orig_lines[1]
-            base_indent = len(second) - len(second.lstrip()) if second.strip() else 0
-        else:
-            base_indent = 0
-
-        # Re-indent continuation lines: shift each by (target - base_indent), preserving
-        # relative indentation. Clamp at 0 so lines dedented below the first continuation
-        # line - typically the closing bracket, aligned with the statement - are not
-        # over-indented (previously such lines were pushed one level too deep).
-        shift = (self._indent + 1) * self._config.indent_width - base_indent
+        # Re-indent continuation lines by the move of the first line, which is placed at the indentation level,
+        # so they keep their position relative to it.
+        level = self._indent if indent_level is None else indent_level
+        first_indent = len(orig_lines[0]) - len(orig_lines[0].lstrip())
+        shift = level * self._config.indent_width - first_indent
         result_lines: list[str] = [first_line_text]
         for line in orig_lines[1:]:
             if not line.strip():
@@ -848,6 +866,17 @@ class CSTPrinter:
             orig_indent = len(line) - len(line.lstrip())
             result_lines.append(" " * max(0, orig_indent + shift) + line.lstrip())
         return "\n".join(result_lines)
+
+    @staticmethod
+    def _end_column(node: Tree[Token] | Token) -> int | None:
+        """Get the 0-based column just after the last token in a node."""
+        if isinstance(node, Token):
+            return (node.end_column - 1) if node.end_column else None
+        for child in reversed(node.children):
+            r = CSTPrinter._end_column(child)
+            if r is not None:
+                return r
+        return None
 
     @staticmethod
     def _first_column(node: Tree[Token] | Token) -> int:
@@ -914,6 +943,15 @@ class CSTPrinter:
         var = self._subtrees(tree)[0]
         cid = self._find_token(tree, "CID")
         return f"{self._format_expr(var)}.{cid}"
+
+    def _entity_extends_header(self, name: object, class_ref_list: Tree[Token]) -> str:
+        """The entity header; when it does not fit, one parent per line."""
+        header = f"entity {name} extends {self._format_class_ref_list(class_ref_list)}:"
+        if self._line_width(header) <= self._config.line_length:
+            return header
+        inner = self._indent_str(self._indent + 1)
+        parents = ",\n".join(inner + self._format_expr(c) for c in self._subtrees(class_ref_list))
+        return f"entity {name} extends\n{parents}:"
 
     def _format_class_ref_list(self, tree: Tree[Token]) -> str:
         return ", ".join(self._format_expr(c) for c in self._subtrees(tree))
@@ -1293,26 +1331,36 @@ class CSTPrinter:
         lines.append(f"{close})")
         return "\n".join(lines)
 
+    def _try_expand_or_keep(self, node: Tree[Token], indent_level: int) -> str | None:
+        """Expand node, or else keep the author's line breaks if it spans several source lines."""
+        expanded = self._try_expand(node, indent_level)
+        if expanded is None and self._spans_lines(node):
+            return self._verbatim_expr(node, indent_level)
+        return expanded
+
     def _try_expand_element(self, item: Tree[Token], indent_level: int, is_constructor: bool) -> str | None:
         """Try to expand a parameter element's value."""
+        if item.data in ("param_wrapped_kwargs", "func_wrapped_kwargs"):
+            expanded = self._try_expand_or_keep(self._subtrees(item)[0], indent_level)
+            return None if expanded is None else f"**{expanded}"
         if is_constructor:
             if item.data == "param_explicit":
                 name = self._find_token(item, "ID")
                 val_tree = self._subtrees(item)[0]
-                expanded_val = self._try_expand(val_tree, indent_level)
+                expanded_val = self._try_expand_or_keep(val_tree, indent_level)
                 if expanded_val is not None:
                     return f"{name}={expanded_val}"
         else:
             if item.data == "func_arg":
                 child = self._subtrees(item)
                 if child:
-                    expanded = self._try_expand(child[0], indent_level)
+                    expanded = self._try_expand_or_keep(child[0], indent_level)
                     if expanded is not None:
                         return expanded
             elif item.data == "func_kwarg":
                 name = self._find_token(item, "ID")
                 val_tree = self._subtrees(item)[0]
-                expanded_val = self._try_expand(val_tree, indent_level)
+                expanded_val = self._try_expand_or_keep(val_tree, indent_level)
                 if expanded_val is not None:
                     return f"{name}={expanded_val}"
         return None
@@ -1368,7 +1416,7 @@ class CSTPrinter:
                     lines.append(f"{inner}{c.text}")
             elem = self._format_expr_compact(item)
             if len(inner) + len(elem) + 1 > max_w or self._must_expand(item):
-                expanded = self._try_expand(item, indent_level + 1)
+                expanded = self._try_expand_or_keep(item, indent_level + 1)
                 if expanded is not None:
                     elem = expanded
             tc = ""
@@ -1392,7 +1440,14 @@ class CSTPrinter:
                 elem = expanded
         lines = ["[", f"{inner}{elem}"]
         for clause in clauses:
-            clause_expr = self._format_expr_compact(self._subtrees(clause)[0])
+            clause_node = self._subtrees(clause)[0]
+            clause_expr = self._format_expr_compact(clause_node)
+            if self._must_expand(clause_node) or len(inner) + len(clause_expr) + 4 > self._config.line_length:
+                expanded = self._try_expand(clause_node, indent_level + 1)
+                if expanded is not None:
+                    clause_expr = expanded
+                elif self._spans_lines(clause_node):
+                    clause_expr = self._verbatim_expr(clause_node, indent_level + 1)
             if clause.data == "for_clause":
                 lines.append(f"{inner}for {self._require_token(clause, 'ID')} in {clause_expr}")
             else:
@@ -1423,7 +1478,7 @@ class CSTPrinter:
             key = self._format_expr_compact(st[0])
             val = self._format_expr_compact(st[1])
             if len(inner) + len(key) + len(val) + 3 > self._config.line_length or self._must_expand(st[1]):  # ": " and ","
-                expanded = self._try_expand(st[1], indent_level + 1)
+                expanded = self._try_expand_or_keep(st[1], indent_level + 1)
                 if expanded is not None:
                     val = expanded
             tc = ""
@@ -1456,6 +1511,8 @@ class CSTPrinter:
             lines.append(f"{close})")
             return "\n".join(lines)
         # Simple case: just indent the whole expression
+        if len(inner) + len(inner_text) > self._config.line_length:
+            inner_text = self._try_expand_or_keep(inner_expr, indent_level + 1) or inner_text
         lines = ["(", f"{inner}{inner_text}", f"{close})"]
         return "\n".join(lines)
 
@@ -1479,6 +1536,8 @@ class CSTPrinter:
         lines: list[str] = []
         for i, term in enumerate(terms):
             text = self._format_expr_compact(term)
+            if isinstance(term, Tree) and len(indent) + len(op_word) + len(text) + 1 > self._config.line_length:
+                text = self._try_expand_or_keep(term, indent_level) or text
             if i == 0:
                 lines.append(f"{indent}{text}")
             else:
