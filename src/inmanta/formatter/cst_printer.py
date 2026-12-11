@@ -450,39 +450,39 @@ class CSTPrinter:
             return f"{self._format_attr_type(subtrees[0])} {self._find_token(tree, 'ID')}"
 
         if data == "attr_cte":
-            prefix = f"{self._format_attr_type(subtrees[0])} {self._find_token(tree, 'ID')}="
+            prefix = f"{self._format_attr_type(subtrees[0])} {self._find_token(tree, 'ID')} = "
             available = self._config.line_length - self._indent * self._config.indent_width - len(prefix)
             return f"{prefix}{self._format_expr(subtrees[1], available_width=available)}"
 
         if data == "attr_cte_list":
-            prefix = f"{self._format_attr_type(subtrees[0])} {self._find_token(tree, 'ID')}="
+            prefix = f"{self._format_attr_type(subtrees[0])} {self._find_token(tree, 'ID')} = "
             available = self._config.line_length - self._indent * self._config.indent_width - len(prefix)
             return f"{prefix}{self._format_expr(subtrees[1], available_width=available)}"
 
         if data == "attr_undef":
-            return f"{self._format_attr_type(subtrees[0])} {self._find_token(tree, 'ID')}=undef"
+            return f"{self._format_attr_type(subtrees[0])} {self._find_token(tree, 'ID')} = undef"
 
         if data == "attr_dict":
             return f"dict {self._find_token(tree, 'ID')}"
 
         if data == "attr_list_dict":
-            prefix = f"dict {self._find_token(tree, 'ID')}="
+            prefix = f"dict {self._find_token(tree, 'ID')} = "
             available = self._config.line_length - self._indent * self._config.indent_width - len(prefix)
             return f"{prefix}{self._format_expr(subtrees[0], available_width=available)}"
 
         if data == "attr_list_dict_null_err":
-            return f"dict {self._find_token(tree, 'ID')}=null"
+            return f"dict {self._find_token(tree, 'ID')} = null"
 
         if data == "attr_dict_nullable":
             return f"dict? {self._find_token(tree, 'ID')}"
 
         if data == "attr_list_dict_nullable":
-            prefix = f"dict? {self._find_token(tree, 'ID')}="
+            prefix = f"dict? {self._find_token(tree, 'ID')} = "
             available = self._config.line_length - self._indent * self._config.indent_width - len(prefix)
             return f"{prefix}{self._format_expr(subtrees[0], available_width=available)}"
 
         if data == "attr_list_dict_null":
-            return f"dict? {self._find_token(tree, 'ID')}=null"
+            return f"dict? {self._find_token(tree, 'ID')} = null"
 
         # Error / fallback cases
         return self._reconstruct(tree)

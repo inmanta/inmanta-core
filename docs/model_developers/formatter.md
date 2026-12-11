@@ -74,7 +74,6 @@ Available options:
 | `group-annotations` | `true` | Insert blank lines between attribute groups inside an entity when `__modifier` / `__annotation` attributes are present. |
 | `spaces-around-assignment` | `true` | Use `x = 1` instead of `x=1` for statement-level assignment. |
 | `no-spaces-in-kwarg` | `true` | Use `Foo(name="x")` instead of `Foo(name = "x")`. |
-| `no-spaces-in-default` | `true` | Use `string name="x"` instead of `string name = "x"` for entity attribute defaults. |
 | `spaces-around-binary-op` | `true` | Insert spaces around binary operators (`a + b`, `a == b`). |
 | `space-after-comma` | `true` | Insert a space after every comma in argument and element lists. |
 | `trailing-comma-in-expansion` | `true` | Add a trailing comma when a list/dict/call is expanded over multiple lines. |
@@ -107,19 +106,19 @@ The formatter applies the following rules. Unless explicitly noted, each rule ca
 
 - Statement-level assignments use spaces around `=` and `+=`: `x = 1`, `self.items += [item]`.
 
-- Constructor keyword arguments and entity attribute defaults use **no** spaces around `=` (matching Black's convention for keyword arguments):
+- Constructor keyword arguments use **no** spaces around `=`, and entity attribute defaults use spaces, as Black does for keyword arguments and for typed defaults:
 
   ```text
   # before
   x = Foo(name = "bar", age = 5)
   entity Server:
-      string hostname = "localhost"
+      string hostname="localhost"
   end
 
   # after
   x = Foo(name="bar", age=5)
   entity Server:
-      string hostname="localhost"
+      string hostname = "localhost"
   end
   ```
 

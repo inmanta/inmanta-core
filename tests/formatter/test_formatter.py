@@ -125,11 +125,27 @@ def test_keyword_arg_no_spaces():
     assert 'Foo(name="bar", x=5)\n' == result
 
 
-def test_attribute_default_no_spaces():
-    """Entity attribute defaults must have no spaces around = (like kwargs)."""
-    source = 'entity Foo:\n    string name = "default"\nend\n'
-    result = format_string(source)
-    assert '    string name="default"\n' in result
+def test_attribute_default_spaces():
+    """Entity attribute defaults get spaces around =, like a typed default in Black."""
+    source = (
+        "entity Foo:\n"
+        '    string name="default"\n'
+        "    string? other=undef\n"
+        "    string[] names=[]\n"
+        "    dict tags={}\n"
+        "    dict? extra=null\n"
+        "end\n"
+    )
+    expected = (
+        "entity Foo:\n"
+        '    string name = "default"\n'
+        "    string? other = undef\n"
+        "    string[] names = []\n"
+        "    dict tags = {}\n"
+        "    dict? extra = null\n"
+        "end\n"
+    )
+    assert format_string(source) == expected
 
 
 def test_comment_in_call_preserves_closing_bracket_indent():
@@ -325,19 +341,19 @@ def test_entity_annotation_grouping():
     source = (
         "entity Foo:\n"
         "    string name\n"
-        '    lsm::attribute_modifier name__modifier="rw"\n'
+        '    lsm::attribute_modifier name__modifier = "rw"\n'
         "    string desc\n"
-        '    lsm::attribute_modifier desc__modifier="rw"\n'
+        '    lsm::attribute_modifier desc__modifier = "rw"\n'
         "end\n"
     )
     result = format_string(source)
     expected = (
         "entity Foo:\n"
         "    string name\n"
-        '    lsm::attribute_modifier name__modifier="rw"\n'
+        '    lsm::attribute_modifier name__modifier = "rw"\n'
         "\n"
         "    string desc\n"
-        '    lsm::attribute_modifier desc__modifier="rw"\n'
+        '    lsm::attribute_modifier desc__modifier = "rw"\n'
         "end\n"
     )
     assert result == expected

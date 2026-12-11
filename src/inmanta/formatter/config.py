@@ -43,7 +43,6 @@ class FormatConfig(pydantic.BaseModel):
     trailing_comma_in_expansion: bool = True
     spaces_around_assignment: bool = True
     no_spaces_in_kwarg: bool = True
-    no_spaces_in_default: bool = True
     spaces_around_binary_op: bool = True
     space_after_comma: bool = True
 
