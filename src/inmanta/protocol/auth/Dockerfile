@@ -1,1 +1,1 @@
-FROM openpolicyagent/opa:1.23.1
+FROM openpolicyagent/opa:1.23.2
