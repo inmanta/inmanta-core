@@ -35,7 +35,6 @@ class FormatConfig(pydantic.BaseModel):
     indent_width: int = 4
 
     blank_lines_between_top_level: int = 2
-    blank_lines_after_imports: int = 2
 
     # Spacing rules (disable with false)
     normalize_quotes: bool = True
@@ -45,9 +44,6 @@ class FormatConfig(pydantic.BaseModel):
     no_spaces_in_kwarg: bool = True
     spaces_around_binary_op: bool = True
     space_after_comma: bool = True
-
-    # Entity formatting
-    group_annotations: bool = True
 
     @staticmethod
     def from_pyproject(path: str | None = None) -> "FormatConfig":

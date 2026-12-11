@@ -322,10 +322,10 @@ def test_no_blank_line_not_added_in_block():
 
 
 def test_multiple_blank_lines_collapsed():
-    """Multiple blank lines between statements collapse to 1."""
+    """Blank lines between top-level statements collapse to at most 2, as in Black."""
     source = "x = 1\n\n\n\ny = 2\n"
     result = format_string(source)
-    assert result == "x = 1\n\ny = 2\n"
+    assert result == "x = 1\n\n\ny = 2\n"
 
 
 def test_blank_line_preserved_top_level():
@@ -473,5 +473,126 @@ def test_list_comprehension_too_long_is_split():
         "    for item in self.some_relation\n"
         '    if item.enabled and item.name != "x"\n'
         "]\n"
+    )
+    assert format_string(source, config=FormatConfig(line_length=60)) == expected
+
+
+def test_entity_body_keeps_blank_lines_of_plain_attributes():
+    """Attributes without annotations keep the author's blank lines (at most 1) and get none added."""
+    source = (
+        "entity Foo:\n"
+        "    bool _purged = false\n"
+        "    bool _restart = false\n"
+        "\n"
+        "    bool _reload = false\n"
+        "\n"
+        "\n"
+        "    bool _creating = false\n"
+        "end\n"
+    )
+    expected = (
+        "entity Foo:\n"
+        "    bool _purged = false\n"
+        "    bool _restart = false\n"
+        "\n"
+        "    bool _reload = false\n"
+        "\n"
+        "    bool _creating = false\n"
+        "end\n"
+    )
+    assert format_string(source) == expected
+
+
+def test_entity_body_blank_lines_around_annotated_group():
+    """An attribute with __ annotations gets a blank line before and after; its neighbours stay together."""
+    source = (
+        "entity Foo:\n"
+        "    string a\n"
+        "    string b\n"
+        '    lsm::attribute_modifier b__modifier = "rw"\n'
+        "    string c\n"
+        "    string d\n"
+        "end\n"
+    )
+    expected = (
+        "entity Foo:\n"
+        "    string a\n"
+        "\n"
+        "    string b\n"
+        '    lsm::attribute_modifier b__modifier = "rw"\n'
+        "\n"
+        "    string c\n"
+        "    string d\n"
+        "end\n"
+    )
+    assert format_string(source) == expected
+
+
+def test_top_level_blank_lines():
+    """Two blank lines around entities and implementations; other statements keep the author's blank lines."""
+    source = (
+        "typedef a as string matching true\n"
+        "typedef b as string matching true\n"
+        "entity A:\n"
+        "end\n"
+        "A.b [0:] -- B.a [1]\n"
+        "index A(name)\n"
+        "\n"
+        "implement A using std::none\n"
+        "implementation x for A:\n"
+        "end\n"
+    )
+    expected = (
+        "typedef a as string matching true\n"
+        "typedef b as string matching true\n"
+        "\n"
+        "\n"
+        "entity A:\n"
+        "end\n"
+        "\n"
+        "\n"
+        "A.b [0:] -- B.a [1]\n"
+        "index A(name)\n"
+        "\n"
+        "implement A using std::none\n"
+        "\n"
+        "\n"
+        "implementation x for A:\n"
+        "end\n"
+    )
+    assert format_string(source) == expected
+
+
+def test_comment_between_statements_adds_no_blank_line():
+    """A comment line between two statements is not a blank line."""
+    source = "implementation foo for Foo:\n    self.x = 1\n    # about y\n    self.y = 2\nend\n"
+    assert format_string(source) == source
+
+
+def test_nested_magic_trailing_comma():
+    """A trailing comma keeps a nested dict expanded, like at the outer level."""
+    source = (
+        "typedef t as string matching std::validate_type(\n"
+        '    "pydantic.constr",\n'
+        "    self,\n"
+        "    {\n"
+        '        "regex": "^[a-z]*$",\n'
+        '        "strict": true,\n'
+        "    },\n"
+        ")\n"
+    )
+    assert format_string(source) == source
+
+
+def test_nested_dict_too_long_is_expanded():
+    """A nested dict that does not fit on its line is expanded too."""
+    source = 'x = {"web_suggested_values": {"type": "parameters", "parameter_name": "lab_hosts"}}\n'
+    expected = (
+        "x = {\n"
+        '    "web_suggested_values": {\n'
+        '        "type": "parameters",\n'
+        '        "parameter_name": "lab_hosts",\n'
+        "    },\n"
+        "}\n"
     )
     assert format_string(source, config=FormatConfig(line_length=60)) == expected
