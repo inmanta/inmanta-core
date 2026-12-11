@@ -286,6 +286,7 @@ def delete_setting(tid: uuid.UUID, id: str):
     operation="POST",
     arg_options=ENV_OPTS,
     client_types=[const.ClientType.api, const.ClientType.compiler],
+    deprecated="Use environment_create_token of the v2 API instead.",
 )
 def create_token(tid: uuid.UUID, client_types: list, idempotent: bool = False):
     """

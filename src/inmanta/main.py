@@ -865,7 +865,9 @@ def create_token(client: Client, environment: str, api: str, compiler: str, agen
     if agent:
         client_types.append("agent")
 
-    token = cast(str, client.do_request("create_token", key_name="token", arguments=dict(tid=tid, client_types=client_types)))
+    token = cast(
+        str, client.do_request("environment_create_token", key_name="data", arguments=dict(tid=tid, client_types=client_types))
+    )
 
     click.echo("Token: " + token)
 

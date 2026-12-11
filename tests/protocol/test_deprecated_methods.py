@@ -52,6 +52,7 @@ def test_deprecation_notices() -> None:
     promote = method_properties(methods_v2.promote_desired_state_version)
     assert len(promote.get_deprecation_notices({"trigger_method": "no_push"})) == 1
     assert method_properties(methods.set_param).deprecated is not None
+    assert method_properties(methods.create_token).deprecated is not None
     assert method_properties(methods_v2.get_agents).get_deprecation_notices({"tid": uuid.uuid4()}) == []
 
 
@@ -124,6 +125,8 @@ async def test_deprecated_in_openapi(server, client) -> None:
 
     assert paths["/api/v1/agent"]["get"]["deprecated"] is True
     assert paths["/api/v1/parameter/{id}"]["put"]["deprecated"] is True
+    assert paths["/api/v1/environment_auth"]["post"]["deprecated"] is True
+    assert "deprecated" not in paths["/api/v2/environment_auth"]["post"]
     assert "deprecated" not in paths["/api/v2/agents"]["get"]
 
     def body_properties(path: str) -> dict[str, dict[str, object]]:
