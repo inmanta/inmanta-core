@@ -229,18 +229,10 @@ async def test_events_api_endpoints_increment(server, client, environment, clien
         rid_r3_attribute_hash = util.make_attribute_hash(resource_id=rid_r3, attributes=resources[2])
 
         await clienthelper.put_version_simple(resources, version)
-        result = await client.release_version(
-            environment,
-            version,
-            push=False,
-        )
+        result = await client.release_version(environment, version)
         assert result.code == 200
 
-        result = await client.release_version(
-            environment,
-            version,
-            push=False,
-        )
+        result = await client.release_version(environment, version)
         # ensure we can only do it once
         assert result.code == 409
 
@@ -641,9 +633,7 @@ async def test_compliance_reporting_feature(
         },
     ]
     await clienthelper.put_version_simple(resources, version)
-    result = await client.release_version(
-        tid=environment, id=version, push=True, agent_trigger_method=const.AgentTriggerMethod.push_full_deploy
-    )
+    result = await client.release_version(tid=environment, id=version)
     assert result.code == 200
     await utils.wait_until_deployment_finishes(client, environment, version=version)
 

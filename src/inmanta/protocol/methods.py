@@ -286,6 +286,7 @@ def delete_setting(tid: uuid.UUID, id: str):
     operation="POST",
     arg_options=ENV_OPTS,
     client_types=[const.ClientType.api, const.ClientType.compiler],
+    deprecated="Use environment_create_token of the v2 API instead.",
 )
 def create_token(tid: uuid.UUID, client_types: list, idempotent: bool = False):
     """
@@ -511,7 +512,11 @@ def put_version(
 
 @auth(auth_label=const.CoreAuthorizationLabel.DESIRED_STATE_WRITE, read_only=False, environment_param="tid")
 @method(
-    path="/version/<id>", operation="POST", arg_options=ENV_OPTS, client_types=[const.ClientType.api, const.ClientType.compiler]
+    path="/version/<id>",
+    operation="POST",
+    arg_options=ENV_OPTS,
+    client_types=[const.ClientType.api, const.ClientType.compiler],
+    deprecated_arguments=["push", "agent_trigger_method"],
 )
 def release_version(
     tid: uuid.UUID, id: int, push: bool = False, agent_trigger_method: Optional[const.AgentTriggerMethod] = None
@@ -696,6 +701,7 @@ def get_param(tid: uuid.UUID, id: str, resource_id: Optional[str] = None):
     operation="PUT",
     arg_options=ENV_OPTS,
     client_types=[const.ClientType.api, const.ClientType.compiler, const.ClientType.agent],
+    deprecated="Use set_fact or set_parameter of the v2 API instead.",
 )
 def set_param(
     tid: uuid.UUID,
@@ -899,7 +905,15 @@ def get_agent_process(id: uuid.UUID):
 
 
 @auth(auth_label=const.CoreAuthorizationLabel.AGENT_READ, read_only=True, environment_param="tid")
-@method(path="/agent", operation="GET", api=True, timeout=5, arg_options=ENV_OPTS, client_types=[const.ClientType.api])
+@method(
+    path="/agent",
+    operation="GET",
+    api=True,
+    timeout=5,
+    arg_options=ENV_OPTS,
+    client_types=[const.ClientType.api],
+    deprecated="Use get_agents of the v2 API instead.",
+)
 def list_agents(tid: uuid.UUID, start: Optional[str] = None, end: Optional[str] = None, limit: Optional[int] = None):
     """
     List all agent for an environment

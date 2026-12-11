@@ -1,0 +1,5 @@
+description: "Calling a deprecated API method or setting a deprecated argument now logs a warning on the server and raises a deprecation warning in the Python client. The OpenAPI definition marks them as deprecated."
+change-type: minor
+destination-branches: [master]
+sections:
+  deprecation-note: "The `set_param` API method (use `set_fact` or `set_parameter`), the `list_agents` API method (use `get_agents`), the `push` and `agent_trigger_method` arguments of `release_version` and the `trigger_method` argument of `promote_desired_state_version` are deprecated and will be removed in the next major version. The arguments are ignored."

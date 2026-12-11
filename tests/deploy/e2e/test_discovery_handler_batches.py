@@ -102,7 +102,7 @@ async def deploy_discovery_resource(
         module_version_info={},
     )
     assert result.code == 200, result.result
-    result = await client.release_version(environment, version, push=True)
+    result = await client.release_version(environment, version)
     assert result.code == 200, result.result
     await wait_until_deployment_finishes(client, environment, version=version)
     return resource_id

@@ -360,7 +360,7 @@ async def test_basics(agent, resource_container, clienthelper, client, environme
     introspect_state = await client.get_scheduler_status(env_id)
     assert introspect_state.code == 200, introspect_state
     # deploy and wait until one is ready
-    result = await client.release_version(env_id, version1, push=False)
+    result = await client.release_version(env_id, version1)
     assert result.code == 200
     await clienthelper.wait_for_released(version1)
 
@@ -493,7 +493,7 @@ async def test_deploy_empty(server, client, clienthelper, environment, agent):
     assert result.code == 200
 
     # do a deploy
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     assert result.result["model"]["released"]
 
@@ -652,7 +652,7 @@ async def test_deploy_with_undefined(server, client, resource_container, agent, 
     assert len(other_state) == 2
 
     # do a deploy
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     assert result.result["model"]["released"]
 
@@ -724,7 +724,7 @@ async def test_failing_deploy_no_handler(resource_container, agent, environment,
     assert result.code == 200
 
     # do a deploy
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     assert result.result["model"]["total"] == 1
 
@@ -799,7 +799,7 @@ async def test_unknown_parameters(
     )
     assert result.code == 200
 
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await server.get_slice(SLICE_PARAM).renew_facts()
@@ -886,7 +886,7 @@ async def test_fail(resource_container, client, agent, environment, clienthelper
     await clienthelper.put_version_simple(resources, version)
 
     # deploy and wait until done
-    result = await client.release_version(env_id, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(env_id, version)
     assert result.code == 200
 
     result = await client.get_version(env_id, version)
@@ -1050,7 +1050,7 @@ async def test_deploy_and_events(
     assert result.code == 200
 
     # do a deploy
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     assert result.result["model"]["released"]
     assert result.result["model"]["total"] == 3
@@ -1108,7 +1108,7 @@ async def test_reload(server, client, clienthelper, environment, resource_contai
     assert result.code == 200
 
     # do a deploy
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     assert result.result["model"]["total"] == 2
 
@@ -1154,7 +1154,7 @@ async def test_inprogress(resource_container, server, client, clienthelper, envi
 
     await clienthelper.put_version_simple(resources, version)
 
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     async def in_progress():
@@ -1261,7 +1261,7 @@ async def test_resource_status(resource_container, server, client, clienthelper,
         assert result.code == 200, result.result
 
         # deploy and wait until done
-        result = await client.release_version(env_id, version, True, const.AgentTriggerMethod.push_full_deploy)
+        result = await client.release_version(env_id, version)
         assert result.code == 200
 
         result = await client.get_version(env_id, version)

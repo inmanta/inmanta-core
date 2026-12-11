@@ -17,8 +17,11 @@ Contact: code@inmanta.com
 """
 
 import asyncio
+import inspect
 import logging
+import os
 import socket
+import warnings
 from collections.abc import Awaitable, Sequence
 from typing import Callable, Optional
 
@@ -119,6 +122,11 @@ class Client(Endpoint):
 
         def wrap(*args: object, **kwargs: object) -> common.ClientCall:
             assert method
+            for notice in method.get_deprecation_notices(
+                {**dict(zip(inspect.getfullargspec(method.function).args, args)), **kwargs}
+            ):
+                # Point at the first caller outside this package
+                warnings.warn(notice, category=DeprecationWarning, skip_file_prefixes=(os.path.dirname(__file__),))
             return common.ClientCall.create(self._call(method_properties=method, args=args, kwargs=kwargs), properties=method)
 
         return wrap

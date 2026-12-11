@@ -733,6 +733,9 @@ async def execute_call(
         if authorization_provider:
             await authorization_provider.authorize_request(arguments)
 
+        for notice in config.properties.get_deprecation_notices(message):
+            LOGGER.warning("%s Called %s", notice, arguments.describe_actor())
+
         LOGGER.debug(
             "Calling method %s(%s) %s",
             config.method_name,

@@ -609,7 +609,7 @@ async def test_halt_deploy(
 
     # Now, let's deploy some resources
     version, res, status = await snippetcompiler.do_export_and_deploy(include_status=True)
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Wait for at least one resource to be in deploying
@@ -665,7 +665,7 @@ async def test_halt_deploy(
         install_v2_modules=[LocalPackagePath(path=module_dir, editable=True)],
     )
     version, res, status = await snippetcompiler.do_export_and_deploy(include_status=True)
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Let's recheck the agent table and check that the scheduler and agent1 are present and paused
@@ -770,7 +770,7 @@ minimalwaitingmodulev2::WaitForFileRemoval(name="test_sleep3", agent="agent1", p
 
     # Now, let's deploy some resources
     version, res, status = await snippetcompiler.do_export_and_deploy(include_status=True)
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Wait for one resource in deployed state.
@@ -945,7 +945,7 @@ agent2_file_1 = minimaldeployfailuremodulev2::FailBasedOnFileContent(name="test_
 
     # Now, let's deploy resources
     version, res, status = await snippetcompiler.do_export_and_deploy(include_status=True)
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Wait for the following resource state:
@@ -1058,7 +1058,7 @@ c = minimalwaitingmodulev2::WaitForFileRemoval(name="test_sleep3", agent="agent1
 
     # Now, let's deploy some resources
     version, res, status = await snippetcompiler.do_export_and_deploy(include_status=True)
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Wait for one resource to be deployed
@@ -1212,7 +1212,7 @@ minimalwaitingmodulev2::WaitForFileRemoval(name="test_sleep3", agent="agent3", p
 
     # Now, let's deploy some resources
     version, res, status = await snippetcompiler.do_export_and_deploy(include_status=True)
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Wait for the resources to be deploying
@@ -1349,7 +1349,7 @@ minimalwaitingmodulev2::WaitForFileRemoval(name="test_sleep", agent="agent1", pa
 
     # Now, let's deploy a resource
     version, res, status = await snippetcompiler.do_export_and_deploy(include_status=True)
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Wait for this resource to be deploying
@@ -1419,7 +1419,7 @@ minimalwaitingmodulev2::WaitForFileRemoval(name="test_sleep", agent="agent1", pa
         install_v2_modules=[LocalPackagePath(path=module_dir, editable=True)],
     )
     version, res, status = await snippetcompiler.do_export_and_deploy(include_status=True)
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     async def wait_for_available() -> bool:
@@ -1537,7 +1537,7 @@ async def test_code_install_success_code_load_error_for_provider(
 
     # Now, let's deploy resources
     version, res, status = await snippetcompiler.do_export_and_deploy(include_status=True)
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await wait_for_resources_in_state(client, uuid.UUID(environment), nr_of_resources=1, state=const.ResourceState.deployed)
@@ -1562,7 +1562,7 @@ async def test_code_install_success_code_load_error_for_provider(
 
     # Now, let's deploy resources
     version, res, status = await snippetcompiler.do_export_and_deploy(include_status=True)
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await wait_for_resources_in_state(client, uuid.UUID(environment), nr_of_resources=2, state=const.ResourceState.unavailable)
@@ -1600,7 +1600,7 @@ async def test_editable_module_relative_imports(
     )
 
     version, res, status = await snippetcompiler.do_export_and_deploy(include_status=True)
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await wait_until_deployment_finishes(client, environment, version=version, timeout=60)
@@ -1668,7 +1668,7 @@ async def test_code_install_success_code_load_error_for_reference(
 
     # Now, let's deploy resources
     version, res, status = await snippetcompiler.do_export_and_deploy(include_status=True)
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await wait_for_resources_in_state(client, uuid.UUID(environment), nr_of_resources=2, state=const.ResourceState.deployed)
@@ -1704,7 +1704,7 @@ async def test_code_install_success_code_load_error_for_reference(
 
     # Now, let's deploy resources
     version, res, status = await snippetcompiler.do_export_and_deploy(include_status=True)
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await wait_for_resources_in_state(client, uuid.UUID(environment), nr_of_resources=2, state=const.ResourceState.unavailable)
@@ -1827,7 +1827,7 @@ dependency_module_y::DepResource(name="r_dep", agent="agent_dep")
 
     # 2) Check the end-to-end deployment: both resources should deploy successfully. In particular,
     #    agent_main can only deploy its MainResource if dependency_module_y's source was installed on it.
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await wait_for_resources_in_state(client, uuid.UUID(environment), nr_of_resources=2, state=const.ResourceState.deployed)
@@ -1904,7 +1904,7 @@ helper_consumer_module::ConsumerResource(name="r", agent="agent1", expected_mark
     )
     assert consumer_blueprint.inmanta_modules_to_load == ["helper_consumer_module"]
 
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     await wait_for_resources_in_state(client, uuid.UUID(environment), nr_of_resources=1, state=const.ResourceState.deployed)
 
@@ -1977,7 +1977,7 @@ helper_consumer_module::ConsumerResource(name="r", agent="agent1", expected_mark
         assert spec.blueprint.constraints is not None
         assert "inmanta-module-helper-module==1.0" in spec.blueprint.constraints.split("\n")
 
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     await wait_for_resources_in_state(client, uuid.UUID(environment), nr_of_resources=1, state=const.ResourceState.deployed)
 
@@ -2059,7 +2059,7 @@ module_with_extras::Probe(name="probe_b", agent="agent_b", value=module_with_ext
         for package in (f"module-with-extras-{extra}-dep", f"inmanta-module-module-with-extras-{extra}-mod"):
             assert (package in compiler_packages) is expect_installed, package
 
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     await wait_until_deployment_finishes(client, environment, version=version, timeout=60)
 
@@ -2137,7 +2137,7 @@ minimalwaitingmodule::WaitForFileRemoval(name="test", agent="agent1", path="{fil
     assert blueprint.inmanta_modules_to_load == ["minimalwaitingmodule"]
     assert blueprint.requirements == []
 
-    result = await client.release_version(environment, version, push=False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # The resource stays in deploying until its file is removed, which proves the handler actually ran on the agent.

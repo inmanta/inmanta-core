@@ -1164,6 +1164,7 @@ def list_desired_state_versions(
     arg_options=methods.ENV_OPTS,
     client_types=[ClientType.api],
     api_version=2,
+    deprecated_arguments=["trigger_method"],
 )
 def promote_desired_state_version(tid: uuid.UUID, version: int, trigger_method: Optional[PromoteTriggerMethod] = None) -> None:
     """

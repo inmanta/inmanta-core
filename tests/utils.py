@@ -973,7 +973,7 @@ def make_random_file(size: int = 0) -> tuple[str, bytes, str]:
     return hash, content, body
 
 
-async def _deploy_resources(client, environment, resources, version: int, push, agent_trigger_method=None):
+async def _deploy_resources(client, environment, resources, version: int):
     result = await client.put_version(
         tid=environment,
         version=version,
@@ -985,7 +985,7 @@ async def _deploy_resources(client, environment, resources, version: int, push, 
     assert result.code == 200
 
     # do a deploy
-    result = await client.release_version(environment, version, push, agent_trigger_method)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await wait_until_deployment_finishes(client, environment, version=version)
