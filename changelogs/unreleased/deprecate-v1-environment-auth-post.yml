@@ -1,0 +1,5 @@
+description: "The `POST /api/v1/environment_auth` API endpoint is deprecated and will be removed in the next major version. Use the `POST /api/v2/environment_auth` endpoint instead."
+change-type: patch
+destination-branches: [master]
+sections:
+  deprecation-note: "{{description}}"
