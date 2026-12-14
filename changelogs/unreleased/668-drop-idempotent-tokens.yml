@@ -4,7 +4,7 @@ description: >-
 issue-nr: 668
 issue-repo: inmanta-service-orchestrator
 change-type: minor
-destination-branches: [master, iso9]
+destination-branches: [iso9]
 sections:
   upgrade-note: >-
     The `idempotent` argument of `POST /api/v1/environment_auth` and `POST /api/v2/environment_auth` has been removed.
