@@ -677,7 +677,7 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
         return
 
     test_token = client_multi._transport_instance.token
-    token = await client_multi.create_token(environment_multi, ["compiler"], idempotent=True)
+    token = await client_multi.create_token(environment_multi, ["compiler"])
     jot = token.result["token"]
 
     assert jot != test_token
@@ -691,7 +691,7 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
     result = await client_multi.list_params(environment_multi)
     assert result.code == 200
 
-    token = await client_multi.create_token(environment_multi, ["agent"], idempotent=True)
+    token = await client_multi.create_token(environment_multi, ["agent"])
     agent_jot = token.result["token"]
 
     client_multi._transport_instance.token = agent_jot
@@ -701,7 +701,7 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
 
 async def test_token_without_auth(server, client, environment):
     """Generating a token when auth is not enabled is not allowed"""
-    token = await client.create_token(environment, ["api"], idempotent=True)
+    token = await client.create_token(environment, ["api"])
     assert token.code == 400
 
 

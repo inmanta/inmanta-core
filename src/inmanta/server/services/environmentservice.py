@@ -303,13 +303,11 @@ class EnvironmentService(protocol.ServerSlice):
         return 200
 
     @handle(methods.create_token, env="tid")
-    async def create_token(
-        self, env: data.Environment, client_types: list[str], idempotent: bool, context: CallContext
-    ) -> Apireturn:
+    async def create_token(self, env: data.Environment, client_types: list[str], context: CallContext) -> Apireturn:
         """
         Create a new auth token for this environment
         """
-        return 200, {"token": await self.environment_create_token(env, client_types, idempotent, expire=None, context=context)}
+        return 200, {"token": await self.environment_create_token(env, client_types, expire=None, context=context)}
 
     @handle(methods.list_settings, env="tid")
     async def list_settings(self, env: data.Environment) -> Apireturn:
@@ -566,7 +564,7 @@ class EnvironmentService(protocol.ServerSlice):
 
     @handle(methods_v2.environment_create_token, env="tid")
     async def environment_create_token(
-        self, env: data.Environment, client_types: list[str], idempotent: bool, expire: int | None, context: CallContext
+        self, env: data.Environment, client_types: list[str], expire: int | None, context: CallContext
     ) -> str:
         """
         Create a new auth token for this environment
@@ -575,8 +573,6 @@ class EnvironmentService(protocol.ServerSlice):
             raise BadRequest("Authentication is disabled, generating a token is not allowed")
         if expire is not None and expire <= 0:
             raise BadRequest("expire must be a positive number of seconds")
-        if expire is not None and idempotent:
-            raise BadRequest("An idempotent token cannot have an expiry: such tokens carry no time-based claims")
         # Attribute the token to the user that created it so that actions performed with it are not
         # anonymous in the access log. When the token is minted using another attributed token rather
         # than an interactive session, carry over its creator so attribution survives token chains.
@@ -591,14 +587,8 @@ class EnvironmentService(protocol.ServerSlice):
         if created_by:
             custom_claims[const.INMANTA_CREATED_BY_URN] = created_by
 
-        if idempotent:
-            # Idempotent tokens are reproducible and stateless: they carry no jti, are not tracked in
-            # the registry, and cannot be individually revoked (legacy behavior, kept unchanged so
-            # existing automation that relies on a stable token keeps working).
-            return encode_token(client_types, str(env.id), idempotent, custom_claims=custom_claims or None)
-
-        # A non-idempotent token is unique; give it a jti and register it so it can be listed and
-        # individually revoked without rotating the signing key.
+        # Give the token a unique jti and register it so it can be listed and individually revoked
+        # without rotating the signing key.
         jti = uuid.uuid4()
         custom_claims["jti"] = str(jti)
         # Resolve the effective lifetime once and feed it to both the token and the registry, so the JWT
@@ -615,7 +605,7 @@ class EnvironmentService(protocol.ServerSlice):
                 effective_expire = cfg.expire
             case _:
                 effective_expire = None
-        token = encode_token(client_types, str(env.id), idempotent, expire=effective_expire, custom_claims=custom_claims)
+        token = encode_token(client_types, str(env.id), expire=effective_expire, custom_claims=custom_claims)
         now = datetime.datetime.now(tz=datetime.timezone.utc)
         expires_at = now + datetime.timedelta(seconds=effective_expire) if effective_expire is not None else None
         async with data.get_session() as session:
