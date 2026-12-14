@@ -697,6 +697,33 @@ async def test_token_expire_param(admin_environment: AdminEnvironment) -> None:
     assert response.code == 400
 
 
+@pytest.mark.parametrize(
+    "api_version, client_types, expected_status_code",
+    [
+        (1, ["agent"], 400),
+        (1, ["api", "agent"], 400),
+        (1, ["api", "compiler"], 200),
+        (2, ["agent"], 400),
+        (2, ["api", "agent"], 400),
+        (2, ["api", "compiler"], 200),
+    ],
+)
+async def test_create_token_refuses_agent_client_type(
+    admin_environment: AdminEnvironment, api_version: int, client_types: list[str], expected_status_code: int
+) -> None:
+    """
+    Verify that the POST /api/v1/environment_auth and POST /api/v2/environment_auth endpoints refuse to create a
+    token for the agent client type, while they still create tokens for the other client types.
+    """
+    client = admin_environment.client
+    env_id = admin_environment.environment_id
+    if api_version == 1:
+        response = await client.create_token(tid=env_id, client_types=client_types)
+    else:
+        response = await client.environment_create_token(tid=env_id, client_types=client_types)
+    assert response.code == expected_status_code, response.result
+
+
 async def test_token_registry_cleanup(server: protocol.Server) -> None:
     """
     delete_stale removes entries that expired or were revoked before the retention cutoff, while keeping

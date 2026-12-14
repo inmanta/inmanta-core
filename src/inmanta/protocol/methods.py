@@ -293,7 +293,8 @@ def create_token(tid: uuid.UUID, client_types: list):
     revoked.
 
     :param tid: The environment id.
-    :param client_types: The client types for which this token is valid (api, agent, compiler).
+    :param client_types: The client types for which this token is valid (api, compiler). The client type agent
+                         is refused.
     """
 
 

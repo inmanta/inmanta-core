@@ -850,9 +850,8 @@ def token(ctx: click.Context) -> None:
 @click.option("--environment", "-e", help="The environment to use.", required=True)
 @click.option("--api", is_flag=True, help="Add client_type api to the token.")
 @click.option("--compiler", is_flag=True, help="Add client_type compiler to the token.")
-@click.option("--agent", is_flag=True, help="Add client_type agent to the token.")
 @click.pass_obj
-def create_token(client: Client, environment: str, api: str, compiler: str, agent: str) -> None:
+def create_token(client: Client, environment: str, api: str, compiler: str) -> None:
     tid = client.to_environment_id(environment)
 
     client_types = []
@@ -861,9 +860,6 @@ def create_token(client: Client, environment: str, api: str, compiler: str, agen
 
     if compiler:
         client_types.append("compiler")
-
-    if agent:
-        client_types.append("agent")
 
     token = cast(str, client.do_request("create_token", key_name="token", arguments=dict(tid=tid, client_types=client_types)))
 
