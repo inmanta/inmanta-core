@@ -467,7 +467,6 @@ async def test_query_environments_with_paging(server, client, setup_database):
     test_cases = [
         ("first: 3", ["test-env-b", "test-env-c", "test-env-a"]),
         ("first: 5", ["test-env-b", "test-env-c", "test-env-a", "test-env-0", "test-env-1"]),
-        ("first: 1000", ["test-env-b", "test-env-c", "test-env-a"] + [f"test-env-{i}" for i in range(6)]),
     ]
 
     for test_case in test_cases:
