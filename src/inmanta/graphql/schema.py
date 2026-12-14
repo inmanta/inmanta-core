@@ -970,7 +970,7 @@ def add_filter_and_sort[*Ts](
     :param order_type: the sort keys of the queried type and its default sorting, applied for each key not already
         covered by `order_by`.
     :param filter: the filter components to apply: a single query can compose core and extension components. The
-        `resources` query applies its own with `ResourceFilterComponents.apply_filter` instead.
+        resource queries apply their own with `ResourceFilterComponents.apply_filter` instead.
     :param order_by: the sorting requested by the user, taking precedence over the default sorting for the same key.
     """
     for filter_component in filter:
@@ -1028,6 +1028,8 @@ class ResourceFilterComponents:
         """
         Attempts to apply each component's fast filter, when appropriate. Falls back to the normal filter application.
         When no component selects the model version, each resource is taken at its latest available version.
+        `stmt` must select the resources joined with their ResourcePersistentState and Configurationmodel, as
+        `select_resources` builds it.
 
         This is a resource-specific optimization of the generic filtering in `add_filter_and_sort`. When this method is
         used to apply the filters, `add_filter_and_sort` must be called without filters.
@@ -1039,7 +1041,7 @@ class ResourceFilterComponents:
         ids_stmt = all_ids_stmt
         fast_mode_possible = True
         for extension in self.extensions:
-            # The fast mode only has the latest version of each resource, so an extension that selects the version can't use it
+            # In fast mode only core's apply_filter runs on the outer statement: an extension's version filter would be lost
             filtered_ids_stmt = None if extension.handles_version() else extension.apply_filter_fast_mode(ids_stmt)
             if filtered_ids_stmt is None:
                 fast_mode_possible = False
@@ -1510,7 +1512,7 @@ def get_schema(
     resource_model, Resource, resource_filter_components, ResourceFilter = compose_contributable_model(RESOURCE_CONTRIBUTABLE)
 
     def select_resources(
-        info: Info, filter_components: ResourceFilterComponents, order_by: typing.Optional[Sequence[StrawberryOrder]]
+        info: Info, decomposed_filter: ResourceFilterComponents, order_by: typing.Optional[Sequence[StrawberryOrder]]
     ) -> Select[models.Base]:
         """
         Build the statement of the resources that match the filter, in the requested order and without paging.
@@ -1532,8 +1534,8 @@ def get_schema(
                 ),
             )
             .join(
-                # Join Configurationmodel so that the version handler can select a model version. The join conditions
-                # here ensure that it trickles down to the resources.
+                # Join Configurationmodel so that the component that selects the model version can filter on it. The
+                # join conditions here ensure that it trickles down to the resources.
                 models.Configurationmodel,
                 and_(
                     models.Configurationmodel.environment == models.ResourcePersistentState.environment,
@@ -1543,7 +1545,7 @@ def get_schema(
         )
 
         stmt = populate_extension_columns(stmt, models.Resource, resource_model, info)
-        stmt = filter_components.apply_filter(stmt)
+        stmt = decomposed_filter.apply_filter(stmt)
         return add_filter_and_sort(stmt, ResourceOrder, filter=(), order_by=order_by)
 
     @strawberry.type
@@ -1599,13 +1601,13 @@ def get_schema(
             before: typing.Optional[str] = strawberry.UNSET,
             order_by: typing.Optional[Sequence[StrawberryOrder]] = strawberry.UNSET,
         ) -> CustomListConnection[Resource]:
-            filter_components = ResourceFilterComponents.from_filter(filter, resource_filter_components)
-            stmt = select_resources(info, filter_components, order_by)
+            decomposed_filter = ResourceFilterComponents.from_filter(filter, resource_filter_components)
+            stmt = select_resources(info, decomposed_filter, order_by)
 
             # Try to build the optimized count statement: ResourcePersistentState holds exactly one row per
             # resource, so any request that only filters on ResourcePersistentState fields can be counted without
             # joining any other tables.
-            count_stmt = filter_components.apply_filter_fast_mode(
+            count_stmt = decomposed_filter.apply_filter_fast_mode(
                 select(func.count()).select_from(models.ResourcePersistentState)
             )
 
@@ -1622,8 +1624,8 @@ def get_schema(
             info: Info,
             filter: typing.Annotated[CoreResourceFilter, strawberry.argument(graphql_type=ResourceFilter)],
         ) -> list[ModelVersionResourceIds]:
-            filter_components = ResourceFilterComponents.from_filter(filter, resource_filter_components)
-            stmt = select_resources(info, filter_components, order_by=strawberry.UNSET)
+            decomposed_filter = ResourceFilterComponents.from_filter(filter, resource_filter_components)
+            stmt = select_resources(info, decomposed_filter, order_by=strawberry.UNSET)
             resource_id = models.ResourcePersistentState.resource_id
             ids_stmt = (
                 stmt.with_only_columns(
