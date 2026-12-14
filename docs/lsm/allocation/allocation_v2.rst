@@ -25,7 +25,7 @@ service instance and an embedded entity.
 .. literalinclude:: allocation_sources/allocation_v2/allocation_v2_native.py
     :linenos:
     :language: python
-    :caption: plugins/__init__.py
+    :caption: inmanta_plugins/<module_name>/__init__.py
 
 
 Allocation V2 features
@@ -115,7 +115,7 @@ specify in which attributes all the allocated values should be saved.
     :linenos:
     :language: python
     :emphasize-lines: 39,40,52
-    :caption: plugins/__init__.py
+    :caption: inmanta_plugins/<module_name>/__init__.py
 
 
 To facilitate allocation on embedded entities, the ``ForEach`` allocator can be used.
@@ -148,4 +148,4 @@ Additionally, to re-trigger allocation when an item is deleted, use ``SetSensiti
     :linenos:
     :language: python
     :emphasize-lines: 42, 53
-    :caption: plugins/__init__.py
+    :caption: inmanta_plugins/<module_name>/__init__.py
