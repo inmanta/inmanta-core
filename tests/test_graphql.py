@@ -467,6 +467,7 @@ async def test_query_environments_with_paging(server, client, setup_database):
     test_cases = [
         ("first: 3", ["test-env-b", "test-env-c", "test-env-a"]),
         ("first: 5", ["test-env-b", "test-env-c", "test-env-a", "test-env-0", "test-env-1"]),
+        ("first: 1000", ["test-env-b", "test-env-c", "test-env-a"] + [f"test-env-{i}" for i in range(6)]),
     ]
 
     for test_case in test_cases:
@@ -576,6 +577,24 @@ async def test_query_environments_with_paging(server, client, setup_database):
     assert data["data"] is None
     assert len(data["errors"]) == 1
     assert data["errors"][0] == "`after` is not allowed in conjunction with `before`"
+
+    # first above the maximum page size
+    result = await client.graphql(query=query % "first: 1001")
+    assert result.code == 400
+    data = result.result["data"]
+    assert data
+    assert data["data"] is None
+    assert len(data["errors"]) == 1
+    assert data["errors"][0] == "`first` and `last` cannot be higher than 1000"
+
+    # last above the maximum page size
+    result = await client.graphql(query=query % f'last: 1001, before: "{new_last_cursor}"')
+    assert result.code == 400
+    data = result.result["data"]
+    assert data
+    assert data["data"] is None
+    assert len(data["errors"]) == 1
+    assert data["errors"][0] == "`first` and `last` cannot be higher than 1000"
 
 
 async def test_is_environment_compiling(server, client, clienthelper, environment, mocked_compiler_service_block):
