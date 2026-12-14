@@ -1035,19 +1035,16 @@ class ResourceFilterComponents:
             stmt = CoreResourceFilter.filter_latest_available_version(stmt, environment=self.core.environment)
 
         all_ids_stmt = select(func.array_agg(models.ResourcePersistentState.resource_id))
-        ids_stmt = all_ids_stmt
-        fast_mode_possible = True
-        for extension in self.extensions:
-            # In fast mode only core's apply_filter runs on the outer statement: an extension's version filter would be lost
-            filtered_ids_stmt = None if extension.handles_version() else extension.apply_filter_fast_mode(ids_stmt)
-            if filtered_ids_stmt is None:
-                fast_mode_possible = False
-                break
-            ids_stmt = filtered_ids_stmt
+        # In fast mode only core's apply_filter runs on the outer statement: an extension's version filter would be lost
+        ids_stmt = (
+            None
+            if any(extension.handles_version() for extension in self.extensions)
+            else self.apply_filter_fast_mode(all_ids_stmt, self.extensions)
+        )
 
         # Go for the fast mode only if it is possible and only if the extensions actually have a filter to apply.
         matching_ids_stmt = (
-            self.core.apply_filter_fast_mode(ids_stmt) if fast_mode_possible and ids_stmt is not all_ids_stmt else None
+            self.core.apply_filter_fast_mode(ids_stmt) if ids_stmt is not None and ids_stmt is not all_ids_stmt else None
         )
         if matching_ids_stmt is None:
             for component in self.components:
@@ -1068,12 +1065,13 @@ class ResourceFilterComponents:
         # select versions in fast mode.
         return self.core.apply_filter(stmt)
 
-    def apply_filter_fast_mode[*Ts](self, stmt: Select[*Ts]) -> Select[*Ts] | None:
+    @staticmethod
+    def apply_filter_fast_mode[*Ts](stmt: Select[*Ts], components: Sequence[ResourceFilterABC]) -> Select[*Ts] | None:
         """
-        Apply every component's `apply_filter_fast_mode` to `stmt`, a statement on ResourcePersistentState alone. Return
-        None when a component can't express its filters there.
+        Apply each component's `apply_filter_fast_mode` to `stmt`, a statement on ResourcePersistentState alone. Return
+        None when one of them can't express its filters there.
         """
-        for component in self.components:
+        for component in components:
             filtered = component.apply_filter_fast_mode(stmt)
             if filtered is None:
                 return None
@@ -1602,8 +1600,8 @@ def get_schema(
             # Try to build the optimized count statement: ResourcePersistentState holds exactly one row per
             # resource, so any request that only filters on ResourcePersistentState fields can be counted without
             # joining any other tables.
-            count_stmt = decomposed_filter.apply_filter_fast_mode(
-                select(func.count()).select_from(models.ResourcePersistentState)
+            count_stmt = ResourceFilterComponents.apply_filter_fast_mode(
+                select(func.count()).select_from(models.ResourcePersistentState), decomposed_filter.components
             )
 
             return await get_connection(
