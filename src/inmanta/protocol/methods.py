@@ -287,15 +287,13 @@ def delete_setting(tid: uuid.UUID, id: str):
     arg_options=ENV_OPTS,
     client_types=[const.ClientType.api, const.ClientType.compiler],
 )
-def create_token(tid: uuid.UUID, client_types: list, idempotent: bool = False):
+def create_token(tid: uuid.UUID, client_types: list):
     """
-    Create or get a new token for the given client types.
+    Create a new token for the given client types. The token is tracked in the token registry and can be listed and
+    revoked.
 
     :param tid: The environment id.
     :param client_types: The client types for which this token is valid (api, agent, compiler).
-    :param idempotent: Optional. The token should be idempotent, meaning it does not have an expire or issued at set,
-                       so its value will not change, but it cannot be individually revoked. By default a unique token
-                       is created that is tracked in the token registry and can be listed and revoked.
     """
 
 
