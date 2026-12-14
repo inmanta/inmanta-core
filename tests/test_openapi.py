@@ -19,7 +19,7 @@ Contact: code@inmanta.com
 import enum
 import inspect
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Literal, Optional, Union
 from uuid import UUID
 
@@ -968,3 +968,16 @@ def test_openapi_types_keep_json_schema_keywords() -> None:
             "maxItems": 2,
         },
     }
+
+
+def test_deprecated_openapi_json_encoder() -> None:
+    """
+    Test that the deprecated openapi json encoder warns and drops the None fields of a model
+    """
+    from inmanta.protocol.openapi.converter import openapi_json_encoder
+
+    value = {"schema": Schema(type="string"), "timestamp": datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)}
+    with pytest.deprecated_call():
+        encoded = json.loads(json.dumps(value, default=openapi_json_encoder))
+    assert encoded["schema"] == {"type": "string"}
+    assert encoded["timestamp"] == "2026-01-01T12:00:00Z"

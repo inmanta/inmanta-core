@@ -1,0 +1,14 @@
+description: >-
+  Remove the `idempotent` argument from `POST /api/v1/environment_auth` and `POST /api/v2/environment_auth`. Every
+  token created through these endpoints is registered in the token registry and can be revoked.
+issue-nr: 668
+issue-repo: inmanta-service-orchestrator
+change-type: minor
+destination-branches: [master, iso9]
+sections:
+  upgrade-note: >-
+    The `idempotent` argument of `POST /api/v1/environment_auth` and `POST /api/v2/environment_auth` has been removed.
+    A request that still passes it is rejected with status code 400. These endpoints always return a token that is
+    registered in the token registry, can be revoked and expires according to the signing configuration, or the
+    `expire` argument of the v2 endpoint. Idempotent tokens created before the upgrade remain valid until the JWT
+    signing key is rotated.

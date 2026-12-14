@@ -325,9 +325,8 @@ class Token(SetValidatedMixin, Base):
     """
     Registry entry for an issued, revocable authentication token, identified by its jti claim.
 
-    Only non-idempotent tokens are registered here; idempotent tokens stay stateless and are not tracked. A
-    token is accepted only while a matching, non-revoked row exists; revoking a token stamps revoked_at so it
-    is rejected on every subsequent request.
+    Every token created through the environment_auth API is registered here. A token is accepted only while a
+    matching, non-revoked row exists; revoking a token stamps revoked_at so it is rejected on every subsequent request.
 
     All values written to this table are server-generated, but the Enum column type and SetValidatedMixin
     still enforce them at the data layer as defense in depth. Persistence goes through TokenRepository; this

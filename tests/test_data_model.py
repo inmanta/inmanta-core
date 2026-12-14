@@ -23,9 +23,8 @@ import typing
 import pydantic
 import pytest
 
-from inmanta import const, types
+from inmanta import const, types, util
 from inmanta.dto.log import LogLine
-from inmanta.protocol.common import json_encode
 from inmanta.types import BaseModel
 
 
@@ -62,7 +61,7 @@ def test_log_line_serialization():
     using the name of the enum instead of the value.
     """
     log_line = LogLine(level=const.LogLevel.DEBUG, msg="test", args=[], kwargs={}, timestamp=datetime.datetime.now())
-    serializes_log_line = json_encode(log_line)
+    serializes_log_line = util.to_json(log_line)
     deserialized_log_line_dct = json.loads(serializes_log_line)
     assert deserialized_log_line_dct["level"] == const.LogLevel.DEBUG.name
 
