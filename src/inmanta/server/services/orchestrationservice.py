@@ -36,12 +36,17 @@ from inmanta import const, data
 from inmanta.const import ResourceState
 from inmanta.data import APILIMIT, AVAILABLE_VERSIONS_TO_KEEP, InvalidSort, ResourcePersistentState, RowLockMode
 from inmanta.data.dataview import DesiredStateVersionView
-from inmanta.data.model import AgentName, DesiredStateVersion
-from inmanta.data.model import InmantaModule as InmantaModuleDTO
-from inmanta.data.model import InmantaModuleName, PipConfig, PromoteTriggerMethod
-from inmanta.data.model import Resource as ResourceDTO
-from inmanta.data.model import ResourceDiff, ResourceMinimal, SchedulerStatusReport
-from inmanta.data.sqlalchemy import AgentModules, ConfigurationModelModules, InmantaModule, ModulePin
+from inmanta.db.repository.code import CodeRepository, ModulePin
+from inmanta.dto.agent import AgentName
+from inmanta.dto.code import InmantaModule as InmantaModuleDTO
+from inmanta.dto.code import InmantaModuleName
+from inmanta.dto.desiredstate import DesiredStateVersion, PromoteTriggerMethod
+from inmanta.dto.diff import ResourceDiff
+from inmanta.dto.install import PipConfig
+from inmanta.dto.log import LogLine
+from inmanta.dto.resource import Resource as ResourceDTO
+from inmanta.dto.resource import ResourceMinimal
+from inmanta.dto.scheduler import SchedulerStatusReport
 from inmanta.protocol import handle, methods, methods_v2
 from inmanta.protocol.common import ReturnValue, attach_warnings
 from inmanta.protocol.exceptions import BadRequest, BaseHttpException, Conflict, NotFound, ServerError, ServiceUnavailable
@@ -693,33 +698,32 @@ class OrchestrationService(protocol.ServerSlice):
             for source code consistency between the base version and the current partial version.
         :param connection: DB connection expected to be managed by the caller method.
         """
+        code_repository = CodeRepository(connection)
         if partial_base_version is not None and not allow_handler_code_update:
             await self._check_version_info(
                 modules_in_current_export=module_version_info,
-                registered_modules=await ConfigurationModelModules.get_module_pins(
-                    model_version=partial_base_version, environment=environment, connection=connection
+                registered_modules=await code_repository.get_module_pins(
+                    model_version=partial_base_version, environment=environment
                 ),
             )
 
-        await InmantaModule.register_modules(environment=environment, modules=module_version_info, connection=connection)
+        await code_repository.register_modules(environment=environment, modules=module_version_info)
         # For a partial compile, the two registration phases below carry the registrations of the base version
         # forward, so that the modules that are not part of the current export stay registered (e.g. to repair
         # resources that weren't part of this partial export).
-        await ConfigurationModelModules.register_modules_for_version(
+        await code_repository.register_modules_for_version(
             model_version=version,
             environment=environment,
             modules=module_version_info,
             base_version=partial_base_version,
-            connection=connection,
         )
-        await AgentModules.register_modules_for_agents(
+        await code_repository.register_modules_for_agents(
             model_version=version,
             environment=environment,
             load_on_agents={
                 module_name: set(module.load_module_on_agents) for module_name, module in module_version_info.items()
             },
             base_version=partial_base_version,
-            connection=connection,
         )
 
     async def _ensure_no_dangling_requires(
@@ -931,7 +935,7 @@ class OrchestrationService(protocol.ServerSlice):
             all_rvids = [i.resource_version_str() for i in all_ids]
             if all_rvids:
                 now = datetime.datetime.now().astimezone()
-                log_line = data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=version)
+                log_line = LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=version)
                 self.resource_service.log_resource_action(env.id, list(all_rvids), logging.INFO, now, log_line.msg)
                 ra = data.ResourceAction(
                     environment=env.id,

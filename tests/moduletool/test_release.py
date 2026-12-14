@@ -29,8 +29,8 @@ import pytest
 from pytest import MonkeyPatch
 
 from inmanta import const
-from inmanta.module import Module, UntrackedFilesMode
-from inmanta.moduletool import ModuleTool, gitprovider
+from inmanta.module import Module, UntrackedFilesMode, gitprovider
+from inmanta.moduletool import ModuleTool
 from packaging.version import Version
 from test_app_cli import app
 from utils import module_from_template

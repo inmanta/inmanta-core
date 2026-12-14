@@ -35,9 +35,14 @@ from inmanta import config, const, data, util
 from inmanta.agent import executor
 from inmanta.const import ParameterSource
 from inmanta.data import AUTO_DEPLOY, ResourcePersistentState
-from inmanta.data.model import AttributeStateChange
-from inmanta.data.model import InmantaModule as InmantaModuleDTO
-from inmanta.deploy import persistence, state
+from inmanta.db.models import AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles
+from inmanta.db.repository.code import CodeRepository
+from inmanta.deploy import persistence
+from inmanta.dto import resource_state as dto_resource_state
+from inmanta.dto.code import InmantaModule as InmantaModuleDTO
+from inmanta.dto.diff import AttributeStateChange
+from inmanta.dto.install import PipConfig
+from inmanta.dto.log import LogLine
 from inmanta.protocol import Client
 from inmanta.resources import Id
 from inmanta.server import SLICE_AGENT_MANAGER, SLICE_ORCHESTRATION, SLICE_SERVER
@@ -364,10 +369,10 @@ async def test_resource_update(postgresql_client, client, clienthelper, server, 
                 changes={"attr1": AttributeStateChange(current=None, desired="test")},
                 change=const.Change.purged,
             ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_handler_run=state.HandlerResult.SUCCESSFUL,
-                blocked=state.Blocked.NOT_BLOCKED,
+            state=dto_resource_state.ResourceState(
+                compliance=dto_resource_state.Compliance.COMPLIANT,
+                last_handler_run=dto_resource_state.HandlerResult.SUCCESSFUL,
+                blocked=dto_resource_state.Blocked.NOT_BLOCKED,
                 last_deployed=now,
                 last_handler_run_compliant=True,
             ),
@@ -399,7 +404,7 @@ async def get_module_code_row_counts(environment: str) -> dict[str, int]:
                     select(func.count()).select_from(table).where(table.environment == uuid.UUID(environment))
                 )
             ).scalar_one()
-            for table in (data.AgentModules, data.ConfigurationModelModules, data.InmantaModule, data.ModuleFiles)
+            for table in (AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles)
         }
 
 
@@ -549,7 +554,7 @@ async def test_delete_version_cleans_up_module_code(client, server, environment,
             unknowns=[],
             version_info={},
             module_version_info={module.name: module for module in modules},
-            pip_config=data.PipConfig(),
+            pip_config=PipConfig(),
         )
         assert result.code == 200, result.result
         return version
@@ -568,8 +573,8 @@ async def test_delete_version_cleans_up_module_code(client, server, environment,
     )
     async with data.Environment.get_connection() as connection:
         for env in (environment, other_environment):
-            await data.InmantaModule.register_modules(
-                environment=uuid.UUID(env), modules={leaked_module.name: leaked_module}, connection=connection
+            await CodeRepository(connection).register_modules(
+                environment=uuid.UUID(env), modules={leaked_module.name: leaked_module}
             )
 
     assert await get_module_code_row_counts(environment) == {
@@ -1150,7 +1155,7 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
         started=motd_first_start_time - timedelta(minutes=1),
     )
     await resource_action.insert()
-    resource_action.add_logs([data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=1)])
+    resource_action.add_logs([LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=1)])
     await resource_action.save()
 
     action_ids_with_the_same_timestamp = []
@@ -1166,7 +1171,7 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
             started=motd_first_start_time,
         )
         await resource_action.insert()
-        resource_action.add_logs([data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=i)])
+        resource_action.add_logs([LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=i)])
         await resource_action.save()
     action_ids_with_the_same_timestamp = sorted(action_ids_with_the_same_timestamp, reverse=True)
     later_action_id = uuid.uuid4()
@@ -1179,7 +1184,7 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
         started=motd_first_start_time + timedelta(minutes=6),
     )
     await resource_action.insert()
-    resource_action.add_logs([data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=6)])
+    resource_action.add_logs([LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=6)])
     await resource_action.save()
 
     result = await client.get_resource_actions(
@@ -1436,8 +1441,8 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
         # Mark deployment as done
         now = datetime.now().astimezone()
         messages = [
-            data.LogLine.log(level=const.LogLevel.DEBUG, msg="message", timestamp=now, keyword=123, none=None),
-            data.LogLine.log(level=const.LogLevel.INFO, msg="test", timestamp=now),
+            LogLine.log(level=const.LogLevel.DEBUG, msg="message", timestamp=now, keyword=123, none=None),
+            LogLine.log(level=const.LogLevel.INFO, msg="test", timestamp=now),
         ]
         await update_manager.send_deploy_done(
             attribute_hash=util.make_attribute_hash(resource_id=rid_r1, attributes=attributes_r1),
@@ -1452,10 +1457,10 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
                 },
                 change=const.Change.purged,
             ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_handler_run=state.HandlerResult.SUCCESSFUL,
-                blocked=state.Blocked.NOT_BLOCKED,
+            state=dto_resource_state.ResourceState(
+                compliance=dto_resource_state.Compliance.COMPLIANT,
+                last_handler_run=dto_resource_state.HandlerResult.SUCCESSFUL,
+                blocked=dto_resource_state.Blocked.NOT_BLOCKED,
                 last_deployed=now,
                 last_handler_run_compliant=True,
             ),
@@ -1532,10 +1537,10 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
                 changes={"attr1": AttributeStateChange(current="test", desired="test2")},
                 change=const.Change.created,
             ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_handler_run=state.HandlerResult.SUCCESSFUL,
-                blocked=state.Blocked.NOT_BLOCKED,
+            state=dto_resource_state.ResourceState(
+                compliance=dto_resource_state.Compliance.COMPLIANT,
+                last_handler_run=dto_resource_state.HandlerResult.SUCCESSFUL,
+                blocked=dto_resource_state.Blocked.NOT_BLOCKED,
                 last_deployed=datetime.now().astimezone(),
                 last_handler_run_compliant=True,
             ),
@@ -1582,10 +1587,10 @@ async def test_send_deploy_done_error_handling(server, client, environment, agen
                 changes={},
                 change=const.Change.nochange,
             ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_handler_run=state.HandlerResult.SUCCESSFUL,
-                blocked=state.Blocked.NOT_BLOCKED,
+            state=dto_resource_state.ResourceState(
+                compliance=dto_resource_state.Compliance.COMPLIANT,
+                last_handler_run=dto_resource_state.HandlerResult.SUCCESSFUL,
+                blocked=dto_resource_state.Blocked.NOT_BLOCKED,
                 last_deployed=datetime.now().astimezone(),
                 last_handler_run_compliant=True,
             ),

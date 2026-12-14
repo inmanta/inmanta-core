@@ -30,7 +30,9 @@ import pytest
 
 from inmanta import const, data
 from inmanta.agent import executor
-from inmanta.deploy import persistence, state
+from inmanta.deploy import persistence
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult, ResourceState
+from inmanta.protocol.endpoints import Client
 from inmanta.resources import Id
 from inmanta.server import SLICE_ENVIRONMENT_METRICS, protocol
 from inmanta.server.services.environment_metrics_service import (
@@ -511,10 +513,10 @@ async def test_resource_count_metric(clienthelper, client, agent):
             changes={},
             change=const.Change.updated,
         ),
-        state=state.ResourceState(
-            compliance=state.Compliance.COMPLIANT,
-            last_handler_run=state.HandlerResult.SUCCESSFUL,
-            blocked=state.Blocked.NOT_BLOCKED,
+        state=ResourceState(
+            compliance=Compliance.COMPLIANT,
+            last_handler_run=HandlerResult.SUCCESSFUL,
+            blocked=Blocked.NOT_BLOCKED,
             last_deployed=now,
             last_handler_run_compliant=True,
         ),
@@ -1311,7 +1313,7 @@ async def test_get_environment_metrics_api_endpoint(
     server_with_dummy_metric_collectors,
     client,
     project_default,
-    environment_creator: Callable[[protocol.Client, str, str, bool], Awaitable[str]],
+    environment_creator: Callable[[Client, str, str, bool], Awaitable[str]],
 ):
     """
     Verify whether the get_environment_metrics() endpoint correctly aggregates the data.
@@ -1457,7 +1459,7 @@ async def test_compile_rate_metric(
     server_with_dummy_metric_collectors,
     client,
     project_default,
-    environment_creator: Callable[[protocol.Client, str, str, bool], Awaitable[str]],
+    environment_creator: Callable[[Client, str, str, bool], Awaitable[str]],
 ) -> None:
     """
     Verify whether the compile_rate metric is aggregated correctly.
@@ -1551,7 +1553,7 @@ async def test_metric_aggregation_no_date(
     server_with_dummy_metric_collectors,
     client,
     project_default,
-    environment_creator: Callable[[protocol.Client, str, str, bool], Awaitable[str]],
+    environment_creator: Callable[[Client, str, str, bool], Awaitable[str]],
 ):
     """
     Verify the behavior of the `get_environment_metrics` endpoint when no datapoints are present in the database.
@@ -1685,7 +1687,7 @@ async def test_get_environment_metrics_api_endpoint_round_timestamp(
     server_with_dummy_metric_collectors,
     client,
     project_default,
-    environment_creator: Callable[[protocol.Client, str, str, bool], Awaitable[str]],
+    environment_creator: Callable[[Client, str, str, bool], Awaitable[str]],
     start_interval_request: datetime,
     end_interval_request: datetime,
     nb_datapoints_request: int,

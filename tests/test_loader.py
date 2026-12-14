@@ -38,9 +38,9 @@ from pytest import fixture
 import packaging.requirements
 import utils
 from inmanta import const, env, loader
-from inmanta.data.model import InmantaModule, ModuleFileMetadata, ModuleSourceMetadata
-from inmanta.env import PipConfig
-from inmanta.loader import ModuleSource, SourceNotFoundException
+from inmanta.dto.code import InmantaModule, ModuleFileMetadata, ModuleSource, ModuleSourceMetadata
+from inmanta.dto.install import PipConfig
+from inmanta.loader import SourceNotFoundException
 from inmanta.module import ModuleV2, ModuleV2Source, Project
 from inmanta.resources import Id
 
@@ -482,7 +482,9 @@ def test_plugin_module_finder(
     module: str = "mymodule"
     python_module: str = f"{const.PLUGINS_PACKAGE}.{module}"
 
-    # set up libs dir for the custom module finder
+    # Set up the module path of the custom module finder. The finder looks up inmanta_plugins.<module> at
+    # <module path>/<module>/plugins/__init__.py, so that file is all it needs. Its `where` tells it apart from the copy
+    # installed in the venv.
     libs_dir: py.path.local = tmpdir.mkdir("libs")
     libs_dir.join(module, "plugins", "__init__.py").write("where = 'libs'", ensure=True)
 
@@ -547,7 +549,7 @@ def test_code_loader_configures_the_finder_once(tmpdir: py.path.local, deactive_
     """
     A code loader configures the finder once, not once per source it installs. Configuring is not idempotent: it
     replaces the module paths of a finder that is already in sys.meta_path. A loader that reconfigured it per source
-    would keep resetting the paths of a finder another component of the same process set up, e.g. the compiler's.
+    would keep resetting the paths of a finder another code loader of the same process set up.
     """
     loader.PluginModuleFinder.reset()
 
@@ -897,8 +899,8 @@ def test_deploy_and_load_from_venv(plugins_project: Project, tmp_path) -> None:
         config=PipConfig(use_system_config=True),
     )
 
-    # The legacy PluginModuleFinder plays no part in this load path. Reset the one the project configured, so that any
-    # attempt to configure it during the load stands out. The deactive_venv fixture resets it again on teardown.
+    # The legacy PluginModuleFinder plays no part in this load path. Reset it, so that any attempt to configure it during
+    # the load stands out. The deactive_venv fixture resets it again on teardown.
     loader.PluginModuleFinder.reset()
 
     cl = loader.CodeLoader(tmp_path)

@@ -41,11 +41,11 @@ import pytest
 import yaml
 from pydantic import model_validator
 
-import inmanta.data.model
 import inmanta.env
 import inmanta.main
 import utils
 from inmanta import config, data, protocol
+from inmanta.dto import environment as dto_environment
 from inmanta.module import Project
 from inmanta.server.protocol import Server
 from server.conftest import EnvironmentFactory
@@ -152,7 +152,7 @@ async def create_environment(client: protocol.Client, project: uuid.UUID, name: 
 
 
 @pytest.fixture
-async def simple_environments(client: protocol.Client) -> abc.AsyncIterator[abc.Sequence[data.model.Environment]]:
+async def simple_environments(client: protocol.Client) -> abc.AsyncIterator[abc.Sequence[dto_environment.Environment]]:
     """
     Creates some simple environments that aren't set up for compilation.
     """
@@ -162,10 +162,10 @@ async def simple_environments(client: protocol.Client) -> abc.AsyncIterator[abc.
         assert result.code == 200
         return uuid.UUID(result.result["project"]["id"])  # type: ignore
 
-    async def create_environment(project: uuid.UUID, name: str) -> data.model.Environment:
+    async def create_environment(project: uuid.UUID, name: str) -> dto_environment.Environment:
         result: protocol.Result = await client.environment_create(project_id=project, name=name)
         assert result.code == 200
-        return data.model.Environment(**result.result["data"])  # type: ignore
+        return dto_environment.Environment(**result.result["data"])  # type: ignore
 
     project = await create_project()
     yield [await create_environment(project, f"env-{i}") for i in range(5)]
@@ -261,13 +261,13 @@ async def diagnose_compile_reports(client: protocol.Client, environments: list[u
 
 
 @pytest.fixture
-async def compiled_environments(client: protocol.Client) -> abc.AsyncIterator[abc.Sequence[data.model.Environment]]:
+async def compiled_environments(client: protocol.Client) -> abc.AsyncIterator[abc.Sequence[dto_environment.Environment]]:
     """
     Initialize some environments with an empty main.cf and trigger a single compile.
     """
     with tempfile.TemporaryDirectory() as tmpdirname:
         nb_environments: int = 3
-        environments: abc.Sequence[data.model.Environment] = [
+        environments: abc.Sequence[dto_environment.Environment] = [
             (
                 await EnvironmentFactory(os.path.join(tmpdirname, f"env-{i}"), project_name=f"project-{i}").create_environment(
                     name=f"env-{i}"
@@ -371,7 +371,7 @@ async def test_workon_help(workon_bash: Bash, option: Optional[str]) -> None:
 
 @pytest.mark.parametrize_any("short_option", [True, False])
 async def test_workon_list(
-    server: Server, workon_bash: Bash, simple_environments: abc.Sequence[data.model.Environment], short_option: bool
+    server: Server, workon_bash: Bash, simple_environments: abc.Sequence[dto_environment.Environment], short_option: bool
 ) -> None:
     """
     Verify output of `inmanta-workon --list`.
@@ -404,7 +404,7 @@ async def test_workon_list_no_api(
     workon_broken_cli: None,
     workon_bash: Bash,
     # fallback environment discovery is file system based and works only for environments that have had at least one compile
-    compiled_environments: abc.Sequence[data.model.Environment],
+    compiled_environments: abc.Sequence[dto_environment.Environment],
 ) -> None:
     """
     Verify output of `inmanta-workon --list` when API call to fetch environment names fails.
@@ -576,7 +576,7 @@ async def test_workon(
     server: Server,
     workon_bash: Bash,
     workon_environments_dir: py.path.local,
-    compiled_environments: abc.Sequence[data.model.Environment],
+    compiled_environments: abc.Sequence[dto_environment.Environment],
 ) -> None:
     """
     Verify the basics of inmanta-workon behavior when an environment id or name is specified.
@@ -623,13 +623,13 @@ async def test_workon_no_env(
     server: Server,
     workon_bash: Bash,
     workon_environments_dir: py.path.local,
-    simple_environments: abc.Sequence[data.model.Environment],
+    simple_environments: abc.Sequence[dto_environment.Environment],
 ) -> None:
     """
     Verify the behavior of various inmanta-workon failure scenarios when the requested environment doesn't exist.
     """
     # env dir does not exist
-    env: data.model.Environment = simple_environments[0]
+    env: dto_environment.Environment = simple_environments[0]
     env_dir: py.path.local = workon_environments_dir.join(str(env.id), "compiler")
     for identifier in (str(env.id), env.name):
         await assert_workon_state(
@@ -687,7 +687,7 @@ async def test_workon_broken_cli(
     workon_bash: Bash,
     workon_environments_dir: py.path.local,
     workon_broken_cli: None,
-    compiled_environments: abc.Sequence[data.model.Environment],
+    compiled_environments: abc.Sequence[dto_environment.Environment],
 ) -> None:
     """
     Verify the behavior of inmanta-workon when an environment id or name is specified but the inmanta-cli command does
@@ -740,15 +740,15 @@ async def test_workon_non_unique_name(
     client: protocol.Client,
     workon_bash: Bash,
     workon_environments_dir: py.path.local,
-    compiled_environments: abc.Sequence[data.model.Environment],
+    compiled_environments: abc.Sequence[dto_environment.Environment],
 ) -> None:
     """
     Verify the behavior of the inmanta-workon command if a lookup by name is attempted with a non-unique environment name.
     """
-    env: data.model.Environment = compiled_environments[0]
+    env: dto_environment.Environment = compiled_environments[0]
     second_factory: EnvironmentFactory = EnvironmentFactory(str(tmpdir.join("second_environment_factory")))
     second_factory.project = data.Project(name="second_project")
-    new_env: data.model.Environment = (await second_factory.create_environment(name=env.name)).to_dto()
+    new_env: dto_environment.Environment = (await second_factory.create_environment(name=env.name)).to_dto()
     await assert_workon_state(
         workon_bash,
         str(env.name),
@@ -781,7 +781,7 @@ async def test_workon_compile(
     server: Server,
     workon_bash: Bash,
     workon_environments_dir: py.path.local,
-    compiled_environments: abc.Sequence[data.model.Environment],
+    compiled_environments: abc.Sequence[dto_environment.Environment],
     # no need to run this test in a separate venv: either it works as expected and does not affect the outer venv, or this
     # fixture will catch it
     guard_testing_venv: None,
@@ -828,7 +828,7 @@ async def test_workon_deactivate(
     workon_workdir: py.path.local,
     workon_bash: Bash,
     workon_environments_dir: py.path.local,
-    compiled_environments: abc.Sequence[data.model.Environment],
+    compiled_environments: abc.Sequence[dto_environment.Environment],
 ) -> None:
     """
     Verify the deactivate behavior of inmanta-workon.
@@ -911,7 +911,7 @@ async def test_workon_sets_inmanta_config_environment(
     workon_workdir: py.path.local,
     workon_bash: Bash,
     workon_environments_dir: py.path.local,
-    compiled_environments: abc.Sequence[data.model.Environment],
+    compiled_environments: abc.Sequence[dto_environment.Environment],
 ) -> None:
     """
     Verify that INMANTA_CONFIG_ENVIRONMENT is correctly reset to its previous value.
@@ -954,7 +954,7 @@ async def test_workon_sets_inmanta_config_environment_empty_outer(
     workon_workdir: py.path.local,
     workon_bash: Bash,
     workon_environments_dir: py.path.local,
-    compiled_environments: abc.Sequence[data.model.Environment],
+    compiled_environments: abc.Sequence[dto_environment.Environment],
 ) -> None:
     """
     Verify that INMANTA_CONFIG_ENVIRONMENT is correctly unset if non-existent prior to activation.
@@ -1219,7 +1219,7 @@ async def test_workon_sets_pip_config(
     workon_workdir: py.path.local,
     workon_bash: Bash,
     workon_environments_dir: py.path.local,
-    compiled_environments: abc.Sequence[data.model.Environment],
+    compiled_environments: abc.Sequence[dto_environment.Environment],
     scenario_id: str,
     scenarios: dict[str, TestScenario],
 ) -> None:
@@ -1323,7 +1323,7 @@ async def test_timed_out_waiting_for_compiles(client: protocol.Client, caplog) -
 
     with tempfile.TemporaryDirectory() as tmpdirname:
         nb_environments: int = 3
-        environments: abc.Sequence[data.model.Environment] = [
+        environments: abc.Sequence[dto_environment.Environment] = [
             (
                 await EnvironmentFactory(os.path.join(tmpdirname, f"env-{i}"), project_name=f"project-{i}").create_environment(
                     name=f"env-{i}"

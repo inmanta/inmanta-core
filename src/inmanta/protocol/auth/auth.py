@@ -251,7 +251,7 @@ async def validate_jti(claims: Optional[claim_type]) -> None:
     # module-level data.<attr> reference) would fail with an import-order-dependent ImportError. Keeping
     # the import local sidesteps that trap.
     from inmanta import data
-    from inmanta.data.sqlalchemy import TokenRepository
+    from inmanta.db.repository.token import TokenRepository
 
     async with data.get_session() as session:
         repo = TokenRepository(session)

@@ -44,7 +44,6 @@ import click
 import more_itertools
 import texttable
 import yaml
-from cookiecutter.main import cookiecutter
 
 import build
 import inmanta
@@ -55,7 +54,7 @@ from build.env import DefaultIsolatedEnv
 from inmanta import const, env, util
 from inmanta.command import CLIException, ShowUsageException
 from inmanta.const import CF_CACHE_DIR
-from inmanta.data import model
+from inmanta.dto.install import PipConfig
 from inmanta.module import (
     DummyProject,
     FreezeOperator,
@@ -399,6 +398,10 @@ compatible with the dependencies specified by the updated modules.
         project_path = os.path.join(output_dir, name)
         if os.path.exists(project_path):
             raise Exception(f"Project directory {project_path} already exists")
+        # Imported here rather than at module scope: cookiecutter pulls in requests and rich, and this module is imported
+        # for every compile while the templates are only used by this scaffolding command.
+        from cookiecutter.main import cookiecutter
+
         cookiecutter(
             "https://github.com/inmanta/inmanta-project-template.git",
             output_dir=output_dir,
@@ -453,15 +456,6 @@ class ModuleTool(ModuleLikeTool):
         add.add_argument(
             "module_req",
             help="The name of the module, optionally with a version constraint.",
-        )
-        add.add_argument(
-            "--v2",
-            dest="v2",
-            help=(
-                "Add the given module as a V2 module. This is currently the only supported module version."
-                " This flag is kept for backwards compatibility."
-            ),
-            action="store_true",
         )
         add.add_argument(
             "--override",
@@ -558,7 +552,7 @@ class ModuleTool(ModuleLikeTool):
             "release",
             parents=parent_parsers,
             help="Release a new stable or dev release for this module.",
-            description=r"""
+            description="""
 When a stable release is done, this command:
 
 * Does a commit that changes the current version to a stable version.
@@ -567,11 +561,11 @@ When a stable release is done, this command:
 * Does a commit that changes the current version to a development version that is one patch increment ahead of the released
   version.
 
-When a development release is done using the \--dev option, this command:
+When a development release is done using the --dev option, this command:
 
 * Does a commit that updates the current version of the module to a development version that is a patch, minor or major version
-  ahead of the previous stable release. The size of the increment is determined by the \--revision, \--patch, \--minor or
-  \--major argument (\--patch is the default). When a CHANGELOG.md file is present in the root of the module
+  ahead of the previous stable release. The size of the increment is determined by the --revision, --patch, --minor or
+  --major argument (--patch is the default). When a CHANGELOG.md file is present in the root of the module
   directory then the version number in the changelog is also updated accordingly. The changelog file is always populated with
   the associated stable version and not a development version.
             """.strip(),
@@ -654,7 +648,7 @@ When a development release is done using the \--dev option, this command:
         if install:
             env.process_env.install_from_source(paths=[env.LocalPackagePath(path=paths_module_sources[0], editable=True)])
 
-    def add(self, module_req: str, v2: bool = True, override: bool = False) -> None:
+    def add(self, module_req: str, override: bool = False) -> None:
         """
         Add a module dependency to an Inmanta module or project.
 
@@ -747,7 +741,7 @@ When a development release is done using the \--dev option, this command:
         except ModuleMetadataFileNotFound:
             raise InvalidModuleException(f"No module can be found at {path}")
         except InvalidMetadata as e:
-            raise InvalidModuleException(e.msg)
+            raise InvalidModuleException(e.msg) from e
 
     def get_module(self, module: Optional[str] = None, project: Optional[Project] = None) -> Module:
         """Finds and loads a module, either based on the CWD or based on the name passed in as an argument and the project"""
@@ -776,6 +770,10 @@ When a development release is done using the \--dev option, this command:
         module_dir: str = name
         if os.path.exists(module_dir):
             raise Exception(f"Directory {module_dir} already exists")
+        # Imported here rather than at module scope: cookiecutter pulls in requests and rich, and this module is imported
+        # for every compile while the templates are only used by this scaffolding command.
+        from cookiecutter.main import cookiecutter
+
         cookiecutter(
             "https://github.com/inmanta/inmanta-module-template.git",
             no_input=no_input,
@@ -1604,7 +1602,7 @@ class PythonPackageToSourceConverter:
         dependencies: Sequence[util.CanonicalRequirement],
         ignore_transitive_dependencies: bool,
         constraints: Sequence[util.CanonicalRequirement] | None = None,
-        pip_config: model.PipConfig | None = None,
+        pip_config: PipConfig | None = None,
         override_if_already_exists: bool = False,
     ) -> list[str]:
         """
@@ -1657,7 +1655,7 @@ class PythonPackageToSourceConverter:
         constraints: Sequence[util.CanonicalRequirement] | None,
         ignore_transitive_dependencies: bool,
         download_dir: str,
-        pip_config: model.PipConfig | None,
+        pip_config: PipConfig | None,
     ) -> list[str]:
         """
         Download the source distribution packages for the given requirements into the download_dir.

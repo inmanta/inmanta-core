@@ -46,7 +46,7 @@ from pydantic.main import create_model
 from tornado import web
 
 import typing_extensions
-from inmanta import const, execute, references, types, util
+from inmanta import const, types, util
 from inmanta.protocol import exceptions
 from inmanta.protocol.auth import auth
 from inmanta.protocol.auth.decorators import AuthorizationMetadata
@@ -1163,19 +1163,15 @@ class UrlMethod:
 
 
 # Util functions
-def custom_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, util.JSONSerializable]:
+def custom_json_encoder(o: object, tz_aware: bool = True) -> object:
     """
-    A custom json encoder that knows how to encode other types commonly used by Inmanta
+    A json.dumps default hook that encodes o like inmanta.util.to_json does.
+
+    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
     """
-    if isinstance(o, execute.util.Unknown):
-        return const.UNKNOWN_STRING
-
-    if isinstance(o, references.Reference):
-        # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
-        raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
-
-    # handle common python types
-    return util.api_boundary_json_encoder(o, tz_aware)
+    if isinstance(o, datetime):
+        return util.datetime_iso_format(o, tz_aware=tz_aware)
+    return util.to_jsonable(o)
 
 
 def attach_warnings(code: int, value: Optional[JsonType], warnings: Optional[list[str]]) -> tuple[int, JsonType]:

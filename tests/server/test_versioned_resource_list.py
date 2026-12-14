@@ -26,7 +26,7 @@ import pytest
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
 from inmanta import data
-from inmanta.data.model import VersionedResource
+from inmanta.dto.resource import VersionedResource
 from inmanta.server import config
 from inmanta.types import ResourceVersionIdStr
 from utils import insert_with_link_to_configuration_model

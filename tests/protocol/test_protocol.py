@@ -40,7 +40,6 @@ from tornado.httputil import url_concat
 import utils
 from inmanta import config, const, protocol
 from inmanta.const import ClientType
-from inmanta.data.model import BaseModel
 from inmanta.protocol import VersionMatch, exceptions, json_encode
 from inmanta.protocol.auth.decorators import auth
 from inmanta.protocol.common import (
@@ -61,7 +60,7 @@ from inmanta.protocol.return_value_meta import ReturnValueWithMeta
 from inmanta.server import config as opt
 from inmanta.server.config import server_bind_port
 from inmanta.server.protocol import Server, ServerSlice
-from inmanta.types import Apireturn
+from inmanta.types import Apireturn, BaseModel
 from inmanta.util import hash_file
 from utils import make_random_file
 

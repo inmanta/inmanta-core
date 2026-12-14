@@ -34,7 +34,7 @@ import pytest
 
 import inmanta.util
 from inmanta import env, loader, module
-from inmanta.data.model import PipConfig
+from inmanta.dto.install import PipConfig
 from inmanta.env import Pip
 from packaging import version
 from utils import LogSequence, PipIndex, create_python_package

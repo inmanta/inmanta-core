@@ -22,7 +22,7 @@ import pytest
 
 from inmanta.agent import reporting
 from inmanta.agent.handler import HandlerContext, InvalidOperation
-from inmanta.data.model import AttributeStateChange
+from inmanta.dto.diff import AttributeStateChange
 from inmanta.resources import Id, PurgeableResource
 
 logger = logging.getLogger(__name__)

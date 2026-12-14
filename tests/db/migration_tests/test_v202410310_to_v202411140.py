@@ -25,8 +25,7 @@ import pytest
 
 import inmanta.types
 from inmanta.data import Environment, ResourcePersistentState, Scheduler
-from inmanta.deploy import state
-from inmanta.deploy.state import Compliance
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult
 from utils import assert_resource_persistent_state
 
 file_name_regex = re.compile("test_v([0-9]{9})_to_v[0-9]{9}")
@@ -55,8 +54,8 @@ async def test_add_new_resource_status_column(
         resource_state_by_resource_id[inmanta.types.ResourceIdStr("test::Resource[agent1,key=key1]")],
         is_undefined=False,
         orphaned_after=None,
-        last_handler_run=state.HandlerResult.SUCCESSFUL,
-        blocked=state.Blocked.NOT_BLOCKED,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        blocked=Blocked.NOT_BLOCKED,
         expected_compliance=Compliance.COMPLIANT,
         last_handler_run_compliant=True,
     )
@@ -64,8 +63,8 @@ async def test_add_new_resource_status_column(
         resource_state_by_resource_id[inmanta.types.ResourceIdStr("test::Fail[agent1,key=key2]")],
         is_undefined=False,
         orphaned_after=None,
-        last_handler_run=state.HandlerResult.FAILED,
-        blocked=state.Blocked.NOT_BLOCKED,
+        last_handler_run=HandlerResult.FAILED,
+        blocked=Blocked.NOT_BLOCKED,
         expected_compliance=Compliance.NON_COMPLIANT,
         last_handler_run_compliant=False,
     )
@@ -73,8 +72,8 @@ async def test_add_new_resource_status_column(
         resource_state_by_resource_id[inmanta.types.ResourceIdStr("test::Resource[agent1,key=key3]")],
         is_undefined=False,
         orphaned_after=None,
-        last_handler_run=state.HandlerResult.SKIPPED,
-        blocked=state.Blocked.NOT_BLOCKED,
+        last_handler_run=HandlerResult.SKIPPED,
+        blocked=Blocked.NOT_BLOCKED,
         expected_compliance=Compliance.NON_COMPLIANT,
         last_handler_run_compliant=False,
     )
@@ -82,8 +81,8 @@ async def test_add_new_resource_status_column(
         resource_state_by_resource_id[inmanta.types.ResourceIdStr("test::Resource[agent1,key=key4]")],
         is_undefined=True,
         orphaned_after=None,
-        last_handler_run=state.HandlerResult.NEW,
-        blocked=state.Blocked.BLOCKED,
+        last_handler_run=HandlerResult.NEW,
+        blocked=Blocked.BLOCKED,
         expected_compliance=Compliance.UNDEFINED,
         last_handler_run_compliant=None,
     )
@@ -91,8 +90,8 @@ async def test_add_new_resource_status_column(
         resource_state_by_resource_id[inmanta.types.ResourceIdStr("test::Resource[agent1,key=key5]")],
         is_undefined=False,
         orphaned_after=None,
-        last_handler_run=state.HandlerResult.NEW,
-        blocked=state.Blocked.BLOCKED,
+        last_handler_run=HandlerResult.NEW,
+        blocked=Blocked.BLOCKED,
         expected_compliance=Compliance.NON_COMPLIANT,
         last_handler_run_compliant=None,
     )
@@ -102,8 +101,8 @@ async def test_add_new_resource_status_column(
         orphaned_after=1,
         # The last_handler_run field is not accurate, because it's an orphan. Tracking this accurately
         # would require an expensive query in the database migration script.
-        last_handler_run=state.HandlerResult.NEW,
-        blocked=state.Blocked.NOT_BLOCKED,
+        last_handler_run=HandlerResult.NEW,
+        blocked=Blocked.NOT_BLOCKED,
         expected_compliance=None,
         last_handler_run_compliant=None,
     )
@@ -111,8 +110,8 @@ async def test_add_new_resource_status_column(
         resource_state_by_resource_id[inmanta.types.ResourceIdStr("test::Resource[agent1,key=key7]")],
         is_undefined=False,
         orphaned_after=None,
-        last_handler_run=state.HandlerResult.SUCCESSFUL,
-        blocked=state.Blocked.NOT_BLOCKED,
+        last_handler_run=HandlerResult.SUCCESSFUL,
+        blocked=Blocked.NOT_BLOCKED,
         expected_compliance=Compliance.COMPLIANT,
         last_handler_run_compliant=True,
     )
@@ -120,8 +119,8 @@ async def test_add_new_resource_status_column(
         resource_state_by_resource_id[inmanta.types.ResourceIdStr("test::Resource[agent1,key=key8]")],
         is_undefined=False,
         orphaned_after=None,
-        last_handler_run=state.HandlerResult.NEW,
-        blocked=state.Blocked.NOT_BLOCKED,
+        last_handler_run=HandlerResult.NEW,
+        blocked=Blocked.NOT_BLOCKED,
         expected_compliance=Compliance.HAS_UPDATE,
         last_handler_run_compliant=None,
     )

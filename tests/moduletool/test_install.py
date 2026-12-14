@@ -33,7 +33,8 @@ import pytest
 import inmanta.util
 from inmanta import compiler, const, env, loader, module
 from inmanta.command import CLIException
-from inmanta.env import CommandRunner, ConflictingRequirements, PackageNotFound, PipConfig
+from inmanta.dto.install import PipConfig
+from inmanta.env import CommandRunner, ConflictingRequirements, PackageNotFound
 from inmanta.module import InmantaModuleRequirement
 from inmanta.moduletool import ModuleTool, ProjectTool
 from packaging import version
@@ -557,10 +558,10 @@ def test_install_from_index_dont_leak_pip_index(
 
     # install project
     os.chdir(module.Project.get().path)
-    assert os.getenv(env_var) == index.url if env_var != "PIP_CONFIG_FILE" else pip_config_file
+    assert os.getenv(env_var) == (index.url if env_var != "PIP_CONFIG_FILE" else pip_config_file)
     with pytest.raises(PackageNotFound):
         ProjectTool().execute("install", [])
-    assert os.getenv(env_var) == index.url if env_var != "PIP_CONFIG_FILE" else pip_config_file
+    assert os.getenv(env_var) == (index.url if env_var != "PIP_CONFIG_FILE" else pip_config_file)
 
 
 @pytest.mark.parametrize_any("use_pip_config", [True, False])

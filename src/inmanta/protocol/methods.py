@@ -20,18 +20,23 @@ Module defining the v1 rest api
 
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
 import inmanta.types
-from inmanta import const, data, resources
+from inmanta import const, resources
 from inmanta.const import ResourceState
-from inmanta.data import model
-from inmanta.data.model import InmantaModule, PipConfig
+from inmanta.dto.code import InmantaModule
+from inmanta.dto.compile import CompileRun
+from inmanta.dto.install import PipConfig
+from inmanta.dto.status import StatusResponse
 from inmanta.protocol import exceptions
 from inmanta.protocol.auth.decorators import auth
 from inmanta.protocol.common import ArgOption
 from inmanta.protocol.decorators import method, typedmethod
 from inmanta.types import JsonType, PrimitiveTypes, ResourceIdStr
+
+if TYPE_CHECKING:
+    from inmanta import data
 
 
 async def convert_environment(env: uuid.UUID, metadata: dict) -> "data.Environment":
@@ -39,6 +44,10 @@ async def convert_environment(env: uuid.UUID, metadata: dict) -> "data.Environme
 
     :meta private:
     """
+    # Imported here rather than at module scope: this getter only ever runs server side, while these method definitions are
+    # also imported by every client, including the compiler.
+    from inmanta import data
+
     metadata[const.INMANTA_URN + "env"] = str(env)
     env = await data.Environment.get_by_id(env)
     if env is None:
@@ -999,7 +1008,7 @@ def get_state(tid: uuid.UUID, agent: str) -> dict[str, bool]:
 
 @auth(auth_label=const.CoreAuthorizationLabel.STATUS_READ, read_only=True)
 @typedmethod(path="/serverstatus", operation="GET", client_types=[const.ClientType.api])
-def get_server_status() -> model.StatusResponse:
+def get_server_status() -> StatusResponse:
     """
     Get the status of the server
     """
@@ -1014,7 +1023,7 @@ def get_server_status() -> model.StatusResponse:
     api_version=1,
     envelope_key="queue",
 )
-def get_compile_queue(tid: uuid.UUID) -> list[model.CompileRun]:
+def get_compile_queue(tid: uuid.UUID) -> list[CompileRun]:
     """
     Get the current compiler queue on the server, ordered by increasing `requested` timestamp.
 

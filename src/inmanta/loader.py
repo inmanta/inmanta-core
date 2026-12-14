@@ -35,7 +35,8 @@ from itertools import chain
 from typing import TYPE_CHECKING, Optional
 
 from inmanta import const, module
-from inmanta.data.model import AgentName, InmantaModule, InmantaModuleName, ModuleFileMetadata, ModuleSource
+from inmanta.dto.agent import AgentName
+from inmanta.dto.code import InmantaModule, InmantaModuleName, ModuleFileMetadata, ModuleSource
 from inmanta.stable_api import stable_api
 from inmanta.types import FailedInmantaModules, FailedPythonModules
 from inmanta.util import hash_file_streaming, parse_requirements

@@ -26,7 +26,7 @@ import pytest
 
 from inmanta import compiler, const, module
 from inmanta.ast import DoubleSetException, RuntimeException
-from inmanta.data.model import PipConfig
+from inmanta.dto.install import PipConfig
 from inmanta.env import LocalPackagePath
 from inmanta.plugins import PluginDeprecationWarning
 from packaging import version

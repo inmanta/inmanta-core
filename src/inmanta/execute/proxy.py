@@ -25,10 +25,12 @@ from dataclasses import is_dataclass
 from types import TracebackType
 from typing import TYPE_CHECKING, Callable, ContextManager, Optional, Self, Union
 
+from inmanta import ast, references
+
 # Keep UnsetException and UnknownException in place for backward compat with <iso8
-from inmanta import references
-from inmanta.ast import UnsetException  # noqa F401
-from inmanta.ast import Location, NotFoundException, RuntimeException, UnexpectedReference, UnknownException
+from inmanta.ast import Location, NotFoundException, RuntimeException, UnexpectedReference
+from inmanta.ast import UnknownException as UnknownException  # noqa: F401
+from inmanta.ast import UnsetException as UnsetException  # noqa: F401
 from inmanta.execute.util import NoneValue, Unknown
 from inmanta.stable_api import stable_api
 from inmanta.types import PrimitiveTypes
@@ -288,7 +290,7 @@ class DynamicProxy:
             return None
 
         if isinstance(value, Unknown):
-            raise UnknownException(value)
+            raise ast.UnknownException(value)
 
         if isinstance(value, (str, tuple, int, float, bool)):
             return value

@@ -29,8 +29,8 @@ from openapi_spec_validator import openapi_v31_spec_validator
 from pydantic.networks import AnyHttpUrl, AnyUrl, PostgresDsn
 
 from inmanta.const import ClientType, CoreAuthorizationLabel, ResourceAction
-from inmanta.data import model
-from inmanta.data.model import EnvironmentSetting
+from inmanta.dto import environment as dto_environment
+from inmanta.dto.environment import EnvironmentSetting
 from inmanta.protocol import exceptions, method
 from inmanta.protocol.auth.decorators import auth
 from inmanta.protocol.common import ArgOption, MethodProperties, UrlMethod
@@ -262,7 +262,7 @@ def test_get_openapi_types():
 def test_openapi_types_base_model():
     type_converter = OpenApiTypeConverter()
     openapi_type = type_converter.get_openapi_type_of_parameter(
-        inspect.Parameter("param", kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=model.Environment)
+        inspect.Parameter("param", kind=inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=dto_environment.Environment)
     )
     assert openapi_type.ref == type_converter.openapi_ref_prefix + "Environment"
 
@@ -372,14 +372,14 @@ def test_openapi_types_dict():
 
 def test_openapi_types_list_of_model():
     type_converter = OpenApiTypeConverter()
-    openapi_type = type_converter.get_openapi_type(list[model.Project])
+    openapi_type = type_converter.get_openapi_type(list[dto_environment.Project])
     assert openapi_type.type == "array"
     assert openapi_type.items.ref == type_converter.openapi_ref_prefix + "Project"
 
 
 def test_openapi_types_list_of_list_of_optional_model():
     type_converter = OpenApiTypeConverter()
-    openapi_type = type_converter.get_openapi_type(list[list[Optional[model.Project]]])
+    openapi_type = type_converter.get_openapi_type(list[list[Optional[dto_environment.Project]]])
     assert openapi_type.type == "array"
     assert openapi_type.items.type == "array"
     assert openapi_type.items.items.anyOf == [
@@ -390,7 +390,9 @@ def test_openapi_types_list_of_list_of_optional_model():
 
 def test_openapi_types_dict_of_union():
     type_converter = OpenApiTypeConverter()
-    openapi_type = type_converter.get_openapi_type(dict[str, Union[model.Project, model.Environment, Literal["test"]]])
+    openapi_type = type_converter.get_openapi_type(
+        dict[str, Union[dto_environment.Project, dto_environment.Environment, Literal["test"]]]
+    )
     assert openapi_type.type == "object"
     assert len(openapi_type.additionalProperties.anyOf) == 3
     assert openapi_type.additionalProperties.anyOf[0].ref == type_converter.openapi_ref_prefix + "Project"
