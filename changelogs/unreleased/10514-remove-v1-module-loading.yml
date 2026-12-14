@@ -1,0 +1,14 @@
+description: >-
+  Removed support for V1 modules: the compiler no longer finds, loads or installs them, and the `modulepath`, `repo` and
+  `install_mode` options of the `project.yml` file are ignored. The `downloadpath` option of the `project.yml` file is
+  resolved relative to the project directory. The V1-related names of the `inmanta.module` Python API are removed.
+issue-nr: 10514
+change-type: major
+destination-branches: [master]
+sections:
+  upgrade-note: >-
+    V1 modules (modules with a `module.yml` file) are no longer supported. Convert them to V2 modules with
+    `inmanta module v1tov2` from ISO9 or older, or inmanta-core 20 or older, before upgrading. The `modulepath`, `repo`
+    and `install_mode` options of the `project.yml` file can be removed: use the `pip` section to configure package
+    indexes and pre-releases. A relative `downloadpath` is resolved relative to the project directory instead of the
+    current working directory. Module test suites need pytest-inmanta 5 or newer.

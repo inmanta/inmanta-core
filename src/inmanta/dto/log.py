@@ -102,9 +102,6 @@ class LogLine(BaseModel):
     def to_dict(self) -> JsonType:
         """
         The dict representation used when writing these to the database and over the API.
-
-        This has to be built from the model rather than a fixed set of keys, because util._encode_common_types prefers
-        to_dict over pydantic serialization, so a subclass such as ResourceLog would otherwise lose its own fields.
         """
         return self.model_dump(by_alias=True)
 

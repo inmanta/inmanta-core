@@ -325,9 +325,8 @@ class Token(SetValidatedMixin, Base):
     """
     Registry entry for an issued, revocable authentication token, identified by its jti claim.
 
-    Only non-idempotent tokens are registered here; idempotent tokens stay stateless and are not tracked. A
-    token is accepted only while a matching, non-revoked row exists; revoking a token stamps revoked_at so it
-    is rejected on every subsequent request.
+    Every token created through the environment_auth API is registered here. A token is accepted only while a
+    matching, non-revoked row exists; revoking a token stamps revoked_at so it is rejected on every subsequent request.
 
     All values written to this table are server-generated, but the Enum column type and SetValidatedMixin
     still enforce them at the data layer as defense in depth. Persistence goes through TokenRepository; this
@@ -976,6 +975,7 @@ class Resource(Base):
         Index(
             "resource_attributes_index", "attributes", postgresql_using="gin", postgresql_ops={"attributes": "jsonb_path_ops"}
         ),
+        Index("resource_requires_index", text("(attributes->'requires')"), postgresql_using="gin"),
         Index("resource_env_attr_hash_index", "environment", "attribute_hash"),
         Index("resource_environment_agent_idx", "environment", "agent"),
         Index("resource_environment_resource_id_index", "environment", "resource_id"),
