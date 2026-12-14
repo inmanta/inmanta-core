@@ -16,7 +16,17 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
-# The SQLAlchemy models moved to inmanta.db.models. This module keeps them importable from their historical location, but
-# importing it executes inmanta/data/__init__.py. Import inmanta.db.models instead.
+# The SQLAlchemy models moved to inmanta.db.models.
 
-from inmanta.db.models import *  # noqa: F401, F403
+from typing import TYPE_CHECKING
+
+from inmanta.warnings import deprecated_import_location
+
+if TYPE_CHECKING:
+    from inmanta.db.models import *  # noqa: F401, F403
+else:
+    __getattr__ = deprecated_import_location(
+        __name__,
+        {},
+        moved_module="inmanta.db.models",
+    )

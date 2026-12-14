@@ -976,6 +976,7 @@ class Resource(Base):
         Index(
             "resource_attributes_index", "attributes", postgresql_using="gin", postgresql_ops={"attributes": "jsonb_path_ops"}
         ),
+        Index("resource_requires_index", text("(attributes->'requires')"), postgresql_using="gin"),
         Index("resource_env_attr_hash_index", "environment", "attribute_hash"),
         Index("resource_environment_agent_idx", "environment", "agent"),
         Index("resource_environment_resource_id_index", "environment", "resource_id"),

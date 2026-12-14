@@ -123,8 +123,7 @@ def test_3470_CRUD_handler_with_unserializable_changes(running_test: bool, monke
 
     res = TestResource(Id(entity_type="aa::Aa", agent_name="aa", attribute="aa", attribute_value="aa", version=1))
 
-    # Sets are not JSON serializable
-    res.value = {"a"}
+    res.value = object()
     res.purged = False
 
     ctx = HandlerContext(res, dry_run=False)
@@ -134,7 +133,7 @@ def test_3470_CRUD_handler_with_unserializable_changes(running_test: bool, monke
     if running_test:
         handler.execute(ctx, res, dry_run=False)
         assert ctx.status is ResourceState.failed
-        error_message = "Failed to serialize attribute {'a'}"
+        error_message = "Failed to serialize attribute <object object at"
 
         assert error_message in caplog.text
 
@@ -168,8 +167,7 @@ def test_3470_CRUD_handler_with_unserializable_items_log_message(running_test: b
 
         def read_resource(self, ctx: HandlerContext, resource: TestResource) -> None:
             resource.value = "b"
-            unserializable_set = {"b"}
-            ctx.debug(msg="Unserializable kwargs: ", kwargs={"unserializable": unserializable_set})
+            ctx.debug(msg="Unserializable kwargs: ", kwargs={"unserializable": object()})
 
         def update_resource(self, ctx: HandlerContext, changes: dict[str, dict[str, Any]], resource: TestResource) -> None:
             self.updated = True

@@ -16,9 +16,10 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import importlib
 import logging
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from enum import Enum
 from typing import Optional, TextIO, Union
 
@@ -183,3 +184,30 @@ def warn(*args, **kwargs) -> None:
     created from the test suite would be considered a warnings from a third-party library.
     """
     warnings.warn(*args, **kwargs)
+
+
+def deprecated_import_location(
+    module: str, moved: Mapping[str, str], *, moved_module: Optional[str] = None
+) -> Callable[[str], object]:
+    """
+    Returns the __getattr__ of a module that names moved away from. It resolves a moved name from its new module
+    and raises a DeprecationWarning that points at the import.
+
+    :param module: The name of the module the names moved away from.
+    :param moved: Maps each moved name to the module that defines it now.
+    :param moved_module: The module that defines every public name not in moved, when the whole module moved.
+    """
+
+    def module_getattr(name: str) -> object:
+        new_module: Optional[str] = moved.get(name, None if name.startswith("_") else moved_module)
+        if new_module is None or not hasattr(importlib.import_module(new_module), name):
+            raise AttributeError(f"module {module!r} has no attribute {name!r}")
+        warnings.warn(
+            f"Importing {name} from {module} is deprecated and will stop working in the next major version:"
+            f" import it from {new_module}.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
+        return getattr(importlib.import_module(new_module), name)
+
+    return module_getattr

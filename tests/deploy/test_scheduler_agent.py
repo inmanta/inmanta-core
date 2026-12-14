@@ -44,7 +44,6 @@ from inmanta.deploy.scheduler import ModelVersion, ResourceScheduler
 from inmanta.deploy.work import ScheduledWork, TaskPriority
 from inmanta.dto.diff import ResourceDiffStatus
 from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult, ResourceState
-from inmanta.protocol.common import custom_json_encoder
 from inmanta.resources import Id
 from inmanta.types import ResourceIdStr
 from inmanta.util import retry_limited
@@ -147,7 +146,7 @@ def make_resource_minimal(environment):
         attributes["requires"] = requires
         character = json.dumps(
             {k: v for k, v in attributes.items() if k not in ["requires", "provides", "version"]},
-            default=custom_json_encoder,
+            default=util.to_jsonable,
             sort_keys=True,  # sort the keys for stable hashes when using dicts, see #5306
         )
         m = hashlib.md5()

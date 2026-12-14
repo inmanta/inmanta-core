@@ -1,0 +1,3 @@
+description: Deprecate `api_boundary_json_encoder` and `openapi_json_encoder`, use `inmanta.util.to_json`, or `inmanta.util.to_jsonable` as `json.dumps` default.
+change-type: minor
+destination-branches: [master]
