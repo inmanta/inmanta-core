@@ -1061,9 +1061,12 @@ class SimpleQueryBuilder(BaseQueryBuilder):
         return full_query, self.values
 
 
+@warnings.deprecated("Use inmanta.util.to_json instead")
 def json_encode(value: object) -> str:
-    # see json_encode in tornado.escape
-    return json.dumps(value, default=util.internal_json_encoder)
+    """
+    Deprecated: use inmanta.util.to_json. Encodes the value like to_json does.
+    """
+    return util.to_json(value).decode()
 
 
 T = TypeVar("T")
@@ -1909,10 +1912,10 @@ class BaseDocument(metaclass=DocumentMeta):
     @classmethod
     def _get_value(cls, value: object) -> object:
         if isinstance(value, dict):
-            return json_encode(value)
+            return util.to_json(value).decode()
 
         if isinstance(value, BaseModel):
-            return json_encode(value)
+            return util.to_json(value).decode()
 
         if isinstance(value, list):
             return [cls._get_value(x) for x in value]
@@ -5372,20 +5375,21 @@ class ResourceSet(BaseDocument):
             WHERE r.environment=$1
                 AND r.resource_set=ANY($4::uuid[])
         """
-        # The removed resources are passed as an array parameter, so that the membership test is a hashed filter on each
-        # requires relationship. A join is not used, because the planner can't estimate the size of the new version.
+        # The resources that require a removed resource are looked up through the resource_requires_index, so that the
+        # query doesn't read the requires relationships of every resource in the new version. The index returns these
+        # resources for every version that contains them, so the join with resource_set_configuration_model keeps the
+        # ones of the new version.
         requires_to_deleted_resources_query = """
             SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
-            FROM public.resource_set_configuration_model AS rscm
-            INNER JOIN public.resource AS r
-                ON r.environment=rscm.environment
-                AND r.resource_set=rscm.resource_set
-            CROSS JOIN LATERAL jsonb_array_elements_text(
-                COALESCE(r.attributes->'requires', '[]'::jsonb)
-            ) AS req(resource_id_dependency)
-            WHERE rscm.environment=$1
+            FROM public.resource AS r
+            INNER JOIN public.resource_set_configuration_model AS rscm
+                ON rscm.environment=r.environment
+                AND rscm.resource_set=r.resource_set
                 AND rscm.model=$2
-                AND rscm.resource_set <> ALL($3::uuid[])
+            CROSS JOIN LATERAL jsonb_array_elements_text(r.attributes->'requires') AS req(resource_id_dependency)
+            WHERE r.environment=$1
+                AND r.attributes->'requires' ?| $4::text[]
+                AND r.resource_set <> ALL($3::uuid[])
                 AND req.resource_id_dependency = ANY($4::text[])
         """
         with pyformance.timer("sql.get_requires_on_removed_resources").time():
@@ -6745,7 +6749,7 @@ class DryRun(BaseDocument):
                         query,
                         dryrun_id,
                         [result.resource_id for result in results],
-                        [json_encode(result.changes) for result in results],
+                        [util.to_json(result.changes).decode() for result in results],
                         [result.diff_status.value if result.diff_status is not None else None for result in results],
                     )
             except asyncpg.ForeignKeyViolationError:
@@ -7274,7 +7278,7 @@ class DiscoveredResource(BaseDocument):
             [r.resource_type for r in discovered_resources],
             [r.resource_id_value for r in discovered_resources],
             [r.discovery_resource_id for r in discovered_resources],
-            [json_encode(r.values) for r in discovered_resources],
+            [util.to_json(r.values).decode() for r in discovered_resources],
             connection=connection,
         )
 

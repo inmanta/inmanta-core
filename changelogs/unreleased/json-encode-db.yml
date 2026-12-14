@@ -1,0 +1,3 @@
+description: Encode the json values stored in the database with `inmanta.util.to_json`, and deprecate `inmanta.data.json_encode` and `inmanta.util.internal_json_encoder`.
+change-type: major
+destination-branches: [master]
