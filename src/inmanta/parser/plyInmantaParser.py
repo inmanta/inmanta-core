@@ -620,12 +620,12 @@ def p_index(p: YaccProduction) -> None:
 def p_expression(p: YaccProduction) -> None:
     """expression : boolean_expression
     | constant
-    | function_call
+    | function_call empty
     | var_ref empty
     | constructor
     | list_def
     | list_comprehension
-    | map_def
+    | map_def empty
     | map_lookup empty
     | index_lookup
     | conditional_expression
@@ -634,7 +634,7 @@ def p_expression(p: YaccProduction) -> None:
 
 
 def p_expression_parentheses(p: YaccProduction) -> None:
-    """expression : '(' expression ')'"""
+    """expression : '(' expression ')' empty"""
     p[0] = p[2]
 
 
@@ -717,8 +717,15 @@ def p_operand(p: YaccProduction) -> None:
 def p_map_lookup(p: YaccProduction) -> None:
     """map_lookup : attr_ref '[' operand ']'
     | var_ref '[' operand ']'
-    | map_lookup '[' operand ']'"""
+    | map_lookup '[' operand ']'
+    | function_call '[' operand ']'
+    | map_def '[' operand ']'"""
     p[0] = MapLookup(p[1], p[3])
+
+
+def p_map_lookup_parentheses(p: YaccProduction) -> None:
+    """map_lookup : '(' expression ')' '[' operand ']'"""
+    p[0] = MapLookup(p[2], p[5])
 
 
 def p_constructor(p: YaccProduction) -> None:

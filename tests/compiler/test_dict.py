@@ -167,6 +167,27 @@ def test_bad_map_lookup(snippetcompiler):
     )
 
 
+def test_lookup_on_call_literal_and_parentheses(snippetcompiler):
+    snippetcompiler.setup_for_snippet(
+        """
+d = {"k": 4}
+a = std::json_loads('{"a": {"b": 1}}')["a"]["b"]
+b = {"b": 2}["b"]
+c = (d)["k"]
+e = std::json_loads('{"e": 5}')["e"] == 5 ? "yes" : "no"
+f = std::json_loads('{"f": 6}')["f"] is defined
+g = std::json_loads('{"g": 7}')["x"] is defined
+""",
+        autostd=True,
+    )
+
+    _, root = compiler.do_compile()
+
+    scope = root.get_child("__config__").scope
+    values = {name: scope.lookup(name).get_value() for name in "abcefg"}
+    assert values == {"a": 1, "b": 2, "c": 4, "e": "yes", "f": True, "g": False}
+
+
 def test_1168_const_dict(snippetcompiler):
     snippetcompiler.setup_for_snippet(
         """typedef test as string matching std::contains({"1234":"xxx"}, self)
