@@ -352,6 +352,7 @@ class CustomStrawberrySQLAlchemyMapper(StrawberrySQLAlchemyMapper[BaseModelType]
 # We set always_use_list to true because we don't support pagination for nested entities
 mapper: CustomStrawberrySQLAlchemyMapper[typing.Any] = CustomStrawberrySQLAlchemyMapper(always_use_list=True)
 DEFAULT_PER_PAGE: int = 50
+MAX_PER_PAGE: int = 1000
 
 
 def is_provided[T](value: T | None) -> typing.TypeGuard[T]:
@@ -1083,6 +1084,8 @@ async def get_connection[*Ts](
             per_page = last
         else:
             per_page = DEFAULT_PER_PAGE
+        if per_page > MAX_PER_PAGE:
+            raise Exception(f"`first` and `last` cannot be higher than {MAX_PER_PAGE}")
 
         # Check if we requested total_count
         total_count: int | None = None
