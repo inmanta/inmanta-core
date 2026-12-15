@@ -394,6 +394,18 @@ async def test_get_resource_on_invalid_resource_id(server, client, environment) 
     assert f"{invalid_resource_version_id} is not a valid resource version id" in result.result["message"]
 
 
+async def test_list_versions_limit(client, environment) -> None:
+    """
+    list_versions rejects a limit lower than 1.
+    """
+    result = await client.list_versions(tid=environment, start=0, limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.list_versions(tid=environment, start=0, limit=1)
+    assert result.code == 200
+
+
 async def get_module_code_row_counts(environment: str) -> dict[str, int]:
     """
     The number of rows that each of the tables holding the code of the inmanta modules has for the given environment.
@@ -1082,6 +1094,8 @@ async def test_get_resource_actions(postgresql_client, client, clienthelper, ser
     result = await client.get_resource_actions(tid=environment, first_timestamp=now - timedelta(minutes=1), action_id=action_id)
     assert result.code == 200
     assert len(result.result["data"]) == 3
+    result = await client.get_resource_actions(tid=environment, limit=0)
+    assert result.code == 400
 
     exclude_changes = [const.Change.nochange.value, const.Change.created.value]
     result = await client.get_resource_actions(tid=environment, exclude_changes=exclude_changes)
@@ -1230,6 +1244,59 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
     response = json.loads(response.body.decode("utf-8"))
     action_ids = [uuid.UUID(resource_action["action_id"]) for resource_action in response["data"]]
     assert action_ids == third_page_action_ids
+
+
+async def test_resource_action_default_limit(client, clienthelper, environment) -> None:
+    """
+    Without a limit, get_resource_actions and the logs of get_resource return the 1000 newest resource actions.
+    """
+    version = await clienthelper.get_version()
+    rvid = f"std::testing::NullResource[agent1,name=file1],v={version}"
+    await clienthelper.put_version_simple(
+        resources=[
+            {
+                "id": rvid,
+                "group": "root",
+                "hash": "89bf880a0dc5ffc1156c8d958b4960971370ee6a",
+                "owner": "root",
+                "path": "/tmp/file1",
+                "permissions": 644,
+                "purged": False,
+                "reload": False,
+                "requires": [],
+            }
+        ],
+        version=version,
+    )
+
+    # One action more than the default limit, all newer than the store action of put_version
+    env_id = uuid.UUID(environment)
+    start = datetime.now().astimezone()
+    action_ids = []
+    for i in range(1001):
+        action_id = uuid.uuid4()
+        await data.ResourceAction(
+            environment=env_id,
+            version=version,
+            resource_version_ids=[rvid],
+            action_id=action_id,
+            action=const.ResourceAction.deploy,
+            started=start + timedelta(seconds=i),
+        ).insert()
+        action_ids.append(action_id)
+    newest_action_ids = set(action_ids[1:])
+
+    result = await client.get_resource_actions(tid=environment)
+    assert result.code == 200
+    assert {uuid.UUID(action["action_id"]) for action in result.result["data"]} == newest_action_ids
+
+    result = await client.get_resource(tid=environment, id=rvid, logs=True)
+    assert result.code == 200
+    assert {uuid.UUID(action["action_id"]) for action in result.result["logs"]} == newest_action_ids
+
+    result = await client.get_resource(tid=environment, id=rvid, logs=True, log_limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
 
 
 @pytest.mark.parametrize("no_agent", [True])

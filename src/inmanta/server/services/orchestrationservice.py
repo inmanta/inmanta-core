@@ -35,7 +35,7 @@ import inmanta.util
 from inmanta import const, data
 from inmanta.const import ResourceState
 from inmanta.data import APILIMIT, AVAILABLE_VERSIONS_TO_KEEP, InvalidSort, ResourcePersistentState, RowLockMode
-from inmanta.data.dataview import DesiredStateVersionView
+from inmanta.data.dataview import DesiredStateVersionView, validate_limit
 from inmanta.db.repository.code import CodeRepository, ModulePin
 from inmanta.dto.agent import AgentName
 from inmanta.dto.code import InmantaModule as InmantaModuleDTO
@@ -444,8 +444,7 @@ class OrchestrationService(protocol.ServerSlice):
             start = 0
             limit = data.APILIMIT
 
-        if limit > APILIMIT:
-            raise BadRequest(f"limit parameter can not exceed {APILIMIT}, got {limit}.")
+        limit = validate_limit(limit)
 
         models = await data.ConfigurationModel.get_versions(env.id, start, limit)
         count = len(models)

@@ -740,7 +740,7 @@ def get_resource_actions(
     attribute: Optional[str] = None,
     attribute_value: Optional[str] = None,
     log_severity: Optional[str] = None,
-    limit: Optional[int] = 0,
+    limit: Optional[int] = None,
     action_id: Optional[uuid.UUID] = None,
     first_timestamp: Optional[datetime.datetime] = None,
     last_timestamp: Optional[datetime.datetime] = None,
@@ -755,7 +755,8 @@ def get_resource_actions(
     :param attribute: Attribute name used for filtering
     :param attribute_value: Attribute value used for filtering. Attribute and attribute value should be supplied together.
     :param log_severity: Only include ResourceActions which have a log message with this severity.
-    :param limit: Limit the number of resource actions included in the response, up to 1000
+    :param limit: Limit the number of resource actions included in the response, between 1 and 1000.
+            If None, a default limit (set to 1000) is applied.
     :param action_id: Start the query from this action_id.
             To be used in combination with either the first or last timestamp.
     :param first_timestamp: Limit the results to resource actions that started later
@@ -766,7 +767,7 @@ def get_resource_actions(
     :param exclude_changes: only return ResourceActions where the change type is different from the one in this list.
     :return: The list of matching Resource Actions.
             The order is ascending if first_timestamp is provided, otherwise descending.
-            If a limit is specified, also return links to the next and previous pages.
+            Also returns links to the next and previous pages.
             The "next" page refers to actions that started earlier, while the "prev" page refers to actions that started later.
 
 

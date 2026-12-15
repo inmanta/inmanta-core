@@ -807,7 +807,7 @@ def monitor_deploy(client: Client, environment: str) -> None:
     tid = client.to_environment_id(environment)
 
     def get_stats() -> tuple[int, int]:
-        deploy_status = client.do_request("resource_list", arguments=dict(tid=tid, deploy_summary=True, limit=0))
+        deploy_status = client.do_request("resource_list", arguments=dict(tid=tid, deploy_summary=True, limit=1))
 
         summary = deploy_status["metadata"]["deploy_summary"]
         done: int = (

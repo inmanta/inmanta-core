@@ -28,13 +28,14 @@ from pydantic import ValidationError
 from tornado.httputil import url_concat
 
 from inmanta import const, data, util
-from inmanta.data import APILIMIT, InvalidSort
+from inmanta.data import InvalidSort
 from inmanta.data.dataview import (
     DiscoveredResourceView,
     ResourceHistoryView,
     ResourceLogsView,
     ResourcesInVersionView,
     ResourceView,
+    validate_limit,
 )
 from inmanta.dto.diff import ResourceComplianceDiff
 from inmanta.dto.discovery import DiscoveredResourceInput, DiscoveredResourceOutput
@@ -172,7 +173,7 @@ class ResourceService(protocol.ServerSlice):
         resource_id: ResourceVersionIdStr,
         logs: bool,
         log_action: const.ResourceAction,
-        log_limit: int,
+        log_limit: Optional[int],
         connection: Optional[Connection] = None,
     ) -> Apireturn:
         # Validate resource version id
@@ -193,7 +194,11 @@ class ResourceService(protocol.ServerSlice):
                     action_name = log_action.name
 
                 actions = await data.ResourceAction.get_log(
-                    environment=env.id, resource_version_id=resource_id, action=action_name, limit=log_limit, connection=con
+                    environment=env.id,
+                    resource_version_id=resource_id,
+                    action=action_name,
+                    limit=validate_limit(log_limit),
+                    connection=con,
                 )
 
             return 200, {"resource": resv, "logs": actions}
@@ -221,7 +226,7 @@ class ResourceService(protocol.ServerSlice):
         attribute: Optional[str] = None,
         attribute_value: Optional[str] = None,
         log_severity: Optional[str] = None,
-        limit: Optional[int] = 0,
+        limit: Optional[int] = None,
         action_id: Optional[uuid.UUID] = None,
         first_timestamp: Optional[datetime.datetime] = None,
         last_timestamp: Optional[datetime.datetime] = None,
@@ -246,10 +251,7 @@ class ResourceService(protocol.ServerSlice):
                 f"Received action_id: {action_id}, first_timestamp: {first_timestamp}, last_timestamp: {last_timestamp}"
             )
 
-        if limit is None:
-            limit = APILIMIT
-        elif limit > APILIMIT:
-            raise BadRequest(f"limit parameter can not exceed {APILIMIT}, got {limit}.")
+        limit = validate_limit(limit)
 
         resource_actions = await data.ResourceAction.query_resource_actions(
             env.id,

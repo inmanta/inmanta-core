@@ -46,8 +46,8 @@ from asyncpg import Connection
 import inmanta.server.services.environmentlistener
 from inmanta import config, const, data, protocol, server, tracing
 from inmanta.config import Config
-from inmanta.data import APILIMIT, InvalidSort
-from inmanta.data.dataview import CompileReportView
+from inmanta.data import InvalidSort
+from inmanta.data.dataview import CompileReportView, validate_limit
 from inmanta.dto import compile as dto_compile
 from inmanta.dto import environment as dto_environment
 from inmanta.env import PipCommandBuilder, PythonEnvironment, VenvActivationFailedError, VirtualEnv
@@ -1290,10 +1290,7 @@ class CompilerService(ServerSlice, inmanta.server.services.environmentlistener.E
         if env is None:
             return 404, {"message": "The given environment id does not exist!"}
 
-        if limit is None:
-            limit = APILIMIT
-        elif limit > APILIMIT:
-            raise BadRequest(f"limit parameter can not exceed {APILIMIT}, got {limit}.")
+        limit = validate_limit(limit)
 
         start_time = None
         end_time = None

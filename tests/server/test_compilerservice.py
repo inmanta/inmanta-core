@@ -2048,6 +2048,14 @@ async def test_compileservice_api(client, environment):
     result = await client.get_reports(environment, limit=APILIMIT)
     assert result.code == 200
 
+    # Go below min value for limit
+    result = await client.get_reports(environment, limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.get_reports(environment, limit=1)
+    assert result.code == 200
+
 
 @pytest.mark.parametrize(
     "message",

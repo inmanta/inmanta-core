@@ -44,7 +44,7 @@ from inmanta import tracing
 from inmanta.agent import config as agent_cfg
 from inmanta.config import Config, scheduler_log_config
 from inmanta.const import AgentAction, AgentStatus, AllAgentAction
-from inmanta.data import APILIMIT, Environment, InvalidSort
+from inmanta.data import Environment, InvalidSort
 from inmanta.dto import agent as dto_agent
 from inmanta.dto import environment as dto_environment
 from inmanta.dto.status import DataBaseReport
@@ -65,7 +65,7 @@ from inmanta.server.server import Server
 from inmanta.server.services import environmentservice
 from inmanta.types import Apireturn, ArgumentTypes, ResourceIdStr, ReturnTupple
 
-from ..data.dataview import AgentView
+from ..data.dataview import AgentView, validate_limit
 from .validate_filter import InvalidFilter
 
 LOGGER = logging.getLogger(__name__)
@@ -579,7 +579,7 @@ class AgentManager(ServerSlice, websocket.SessionListener):
         :param limit: Whether to limit the number of returned entries, defaults to None
         :raises BadRequest: Limit, start and end can not be set together
         :raises NotFound: The given environment id does not exist!
-        :raises BadRequest: Limit parameter can not exceed 1000
+        :raises BadRequest: Limit parameter is lower than 1 or higher than 1000
         """
         query: dict[str, Any] = {}
         if environment is not None:
@@ -590,10 +590,7 @@ class AgentManager(ServerSlice, websocket.SessionListener):
         if not expired:
             query["expired"] = None
 
-        if limit is None:
-            limit = APILIMIT
-        elif limit > APILIMIT:
-            raise BadRequest(f"Limit parameter can not exceed {APILIMIT}, got {limit}.")
+        limit = validate_limit(limit)
 
         aps = await data.SchedulerSession.get_list_paged(
             page_by_column="sid",
@@ -628,7 +625,7 @@ class AgentManager(ServerSlice, websocket.SessionListener):
         :param end: The name all of the selected agent should be smaller than this, defaults to None
         :param limit: Whether to limit the number of returned entries, defaults to None
         :raises BadRequest: Limit, start and end can not be set together
-        :raises BadRequest: Limit parameter can not exceed 1000
+        :raises BadRequest: Limit parameter is lower than 1 or higher than 1000
         """
         if env is None:
             return 404, {"message": "The given environment id does not exist!"}

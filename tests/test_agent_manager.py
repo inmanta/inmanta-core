@@ -37,6 +37,7 @@ from inmanta.const import AgentAction, AgentStatus
 from inmanta.data import Environment
 from inmanta.data.dataview import AgentView
 from inmanta.protocol import Result
+from inmanta.protocol.exceptions import BadRequest
 from inmanta.server import SLICE_AGENT_MANAGER, SLICE_AUTOSTARTED_AGENT_MANAGER
 from inmanta.server.agentmanager import AgentManager, AutostartedAgentManager
 from utils import UNKWN, NullAgent, assert_equal_ish, retry_limited
@@ -198,6 +199,9 @@ async def test_api(init_dataclasses_and_load_schema):
     code, all_agents_processes = await am.list_agent_processes(environment=None, expired=True)
     assert code == 200
     assert len(all_agents_processes["processes"]) == 4
+
+    with pytest.raises(BadRequest, match="limit parameter must be at least 1, got 0"):
+        await am.list_agent_processes(environment=None, expired=True, limit=0)
 
     # Making fifth session expire
     expiration = datetime.datetime.now().astimezone()
