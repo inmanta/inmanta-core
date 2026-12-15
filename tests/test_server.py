@@ -1096,6 +1096,7 @@ async def test_get_resource_actions(postgresql_client, client, clienthelper, ser
     assert len(result.result["data"]) == 3
     result = await client.get_resource_actions(tid=environment, limit=0)
     assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
 
     exclude_changes = [const.Change.nochange.value, const.Change.created.value]
     result = await client.get_resource_actions(tid=environment, exclude_changes=exclude_changes)
