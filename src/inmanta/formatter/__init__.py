@@ -50,7 +50,7 @@ def format_string(source: str, *, config: FormatConfig | None = None, filename: 
     formatted = printer.format(cst)
 
     # Safety check: AST equivalence (like Black)
-    _assert_ast_equivalent(source, formatted, filename)
+    assert_ast_equivalent(source, formatted, filename)
 
     return formatted
 
@@ -100,7 +100,7 @@ def diff_file(path: str, *, config: FormatConfig | None = None) -> str:
     )
 
 
-def _assert_ast_equivalent(original: str, formatted: str, filename: str) -> None:
+def assert_ast_equivalent(original: str, formatted: str, filename: str) -> None:
     """Parse both original and formatted source, compare ASTs structurally.
 
     This is the core safety guarantee, the same approach as Black:
@@ -131,8 +131,8 @@ def _assert_ast_equivalent(original: str, formatted: str, filename: str) -> None
     # Structural comparison: compare the string representations of both ASTs.
     # This ignores source positions (which change after formatting) but catches
     # any semantic differences.
-    orig_repr = _ast_repr(ast_orig)
-    fmt_repr = _ast_repr(ast_fmt)
+    orig_repr = ast_repr(ast_orig)
+    fmt_repr = ast_repr(ast_fmt)
 
     if orig_repr != fmt_repr:
         raise FormatterError(
@@ -143,24 +143,24 @@ def _assert_ast_equivalent(original: str, formatted: str, filename: str) -> None
         )
 
 
-def _ast_repr(statements: Sequence[object]) -> str:
+def ast_repr(statements: Sequence[object]) -> str:
     """Generate a position-independent representation of an AST for comparison."""
     parts: list[str] = []
     for stmt in statements:
-        parts.append(_stmt_repr(stmt))
+        parts.append(stmt_repr(stmt))
     return "\n".join(parts)
 
 
-def _stmt_repr(node: object) -> str:
+def stmt_repr(node: object) -> str:
     """Recursively represent an AST node, ignoring source positions."""
     if node is None:
         return "None"
     if isinstance(node, (str, int, float, bool)):
         return repr(node)
     if isinstance(node, list):
-        return f"[{', '.join(_stmt_repr(item) for item in node)}]"
+        return f"[{', '.join(stmt_repr(item) for item in node)}]"
     if isinstance(node, tuple):
-        return f"({', '.join(_stmt_repr(item) for item in node)})"
+        return f"({', '.join(stmt_repr(item) for item in node)})"
 
     # Skip Location and Range objects entirely: formatting changes positions
     from inmanta.ast import Location
@@ -203,7 +203,7 @@ def _stmt_repr(node: object) -> str:
             continue
         if callable(val):
             continue
-        attrs[key] = _stmt_repr(val)
+        attrs[key] = stmt_repr(val)
 
     if attrs:
         attr_str = ", ".join(f"{k}={v}" for k, v in attrs.items())

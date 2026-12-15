@@ -24,14 +24,14 @@ from collections import abc
 from inmanta.command import CLIException, command
 
 
-def _format_parser_config(parser: argparse.ArgumentParser, parent_parsers: abc.Sequence[argparse.ArgumentParser]) -> None:
+def format_parser_config(parser: argparse.ArgumentParser, parent_parsers: abc.Sequence[argparse.ArgumentParser]) -> None:
     parser.add_argument("files", nargs="*", help="Files or directories to format. Defaults to all .cf files in current dir.")
     parser.add_argument("--check", action="store_true", help="Exit with code 1 if any file would change (for CI).")
     parser.add_argument("--diff", action="store_true", help="Print unified diff of changes.")
     parser.add_argument("--line-length", type=int, default=120, help="Maximum line length (default: 120).")
 
 
-@command("format", help_msg="Format Inmanta .cf files", parser_config=_format_parser_config)
+@command("format", help_msg="Format Inmanta .cf files", parser_config=format_parser_config)
 def format_command(options: argparse.Namespace) -> None:
     from inmanta.formatter import FormatterError, check_file, diff_file, format_file
     from inmanta.formatter.config import FormatConfig
@@ -40,7 +40,7 @@ def format_command(options: argparse.Namespace) -> None:
     config = FormatConfig.from_pyproject()
     if options.line_length != 120:  # CLI override
         config = config.model_copy(update={"line_length": options.line_length})
-    files = _resolve_files(options.files)
+    files = resolve_files(options.files)
 
     if not files:
         print("No .cf files found.")
@@ -92,7 +92,7 @@ def format_command(options: argparse.Namespace) -> None:
         raise CLIException(exitcode=2)
 
 
-def _resolve_files(paths: list[str]) -> list[str]:
+def resolve_files(paths: list[str]) -> list[str]:
     """Resolve file arguments to a list of .cf file paths."""
     import os
 

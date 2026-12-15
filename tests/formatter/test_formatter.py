@@ -31,11 +31,11 @@ TESTS_DATA = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file
 # ── Collect all .cf files in tests/data ─────────────────────────────────
 
 
-def _all_cf_files():
+def all_cf_files():
     return sorted(glob.glob(os.path.join(TESTS_DATA, "**", "*.cf"), recursive=True))
 
 
-@pytest.fixture(params=_all_cf_files(), ids=lambda p: os.path.relpath(p, TESTS_DATA))
+@pytest.fixture(params=all_cf_files(), ids=lambda p: os.path.relpath(p, TESTS_DATA))
 def cf_file(request):
     return request.param
 
@@ -49,7 +49,7 @@ def test_ast_equivalence(cf_file):
         source = f.read()
     if not source.strip():
         pytest.skip("empty file")
-    # format_string internally runs _assert_ast_equivalent
+    # format_string internally runs assert_ast_equivalent
     format_string(source, filename=cf_file)
 
 
@@ -481,7 +481,7 @@ def test_entity_body_keeps_blank_lines_of_plain_attributes():
     """Attributes without annotations keep the author's blank lines (at most 1) and get none added."""
     source = (
         "entity Foo:\n"
-        "    bool _purged = false\n"
+        "    bool purged = false\n"
         "    bool _restart = false\n"
         "\n"
         "    bool _reload = false\n"
@@ -492,7 +492,7 @@ def test_entity_body_keeps_blank_lines_of_plain_attributes():
     )
     expected = (
         "entity Foo:\n"
-        "    bool _purged = false\n"
+        "    bool purged = false\n"
         "    bool _restart = false\n"
         "\n"
         "    bool _reload = false\n"
@@ -632,7 +632,7 @@ def test_long_argument_keeps_author_line_breaks():
         '        : format == "containerlab"\n'
         '            ? std::template("labs/templates/containerlab.service.j2")\n'
         '            : "",\n'
-        "    purged=self._purged,\n"
+        "    purged=self.purged,\n"
         ")\n"
     )
     assert format_string(source, config=FormatConfig(line_length=80)) == source
@@ -663,7 +663,7 @@ def test_long_comprehension_condition_keeps_author_line_breaks():
     source = (
         "existing = [\n"
         "    trunk\n"
-        "    for trunk in self._sbc._trunks\n"
+        "    for trunk in self.sbc._trunks\n"
         '    if trunk._switch.vendor == "bics"\n'
         "    and not trunk._added\n"
         "    and trunk.desired_state.config_state != removed\n"
@@ -674,9 +674,9 @@ def test_long_comprehension_condition_keeps_author_line_breaks():
 
 def test_long_implement_is_split():
     """An implement statement that does not fit gets using and when on their own lines."""
-    source = "implement AccessTrunk using validate_switch_update when lsm::is_validating(self._parent.instance_id)\n"
+    source = "implement AccessTrunk using validate_switch_update when lsm::is_validating(self.parent.instance_id)\n"
     expected = (
-        "implement AccessTrunk\n" "    using validate_switch_update\n" "    when lsm::is_validating(self._parent.instance_id)\n"
+        "implement AccessTrunk\n" "    using validate_switch_update\n" "    when lsm::is_validating(self.parent.instance_id)\n"
     )
     assert format_string(source, config=FormatConfig(line_length=80)) == expected
     assert format_string(expected, config=FormatConfig(line_length=80)) == expected
@@ -687,7 +687,7 @@ def test_long_if_condition_keeps_author_line_breaks():
     source = (
         "implementation foo for Foo:\n"
         "    if (\n"
-        '        self._sbc.vendor == "ribbon"\n'
+        '        self.sbc.vendor == "ribbon"\n'
         '        and service.direction == "egress"\n'
         "        and self.desired_state.config_state != removed\n"
         "    ):\n"
@@ -713,15 +713,15 @@ def test_long_parenthesized_implement_condition_is_split():
     source = (
         "implement AccessTrunk\n"
         "    using access_peer_group\n"
-        '    when (self._sbc.vendor == "metaswitch" and self._parent.direction == "egress" and self._sbc.managed)\n'
+        '    when (self.sbc.vendor == "metaswitch" and self.parent.direction == "egress" and self.sbc.managed)\n'
     )
     expected = (
         "implement AccessTrunk\n"
         "    using access_peer_group\n"
         "    when (\n"
-        '        self._sbc.vendor == "metaswitch"\n'
-        '        and self._parent.direction == "egress"\n'
-        "        and self._sbc.managed\n"
+        '        self.sbc.vendor == "metaswitch"\n'
+        '        and self.parent.direction == "egress"\n'
+        "        and self.sbc.managed\n"
         "    )\n"
     )
     assert format_string(source, config=FormatConfig(line_length=80)) == expected

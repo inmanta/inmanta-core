@@ -26,7 +26,7 @@ def test_extract_inline_comment():
     source = "x = 5  # inline\n"
     cm = extract_comments(source)
     assert len(cm) == 1
-    c = cm._by_line[1]
+    c = cm.by_line[1]
     assert c.is_inline
     assert c.text == "# inline"
 
@@ -35,7 +35,7 @@ def test_extract_block_comment():
     source = "# block comment\nx = 5\n"
     cm = extract_comments(source)
     assert len(cm) == 1
-    c = cm._by_line[1]
+    c = cm.by_line[1]
     assert not c.is_inline
     assert c.text == "# block comment"
 

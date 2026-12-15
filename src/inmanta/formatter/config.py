@@ -53,7 +53,7 @@ class FormatConfig(pydantic.BaseModel):
         if *path* is not given.  Returns default config if no file is found.
         """
         if path is None:
-            path = _find_pyproject()
+            path = find_pyproject()
         if path is None:
             return FormatConfig()
 
@@ -67,7 +67,7 @@ class FormatConfig(pydantic.BaseModel):
         return FormatConfig.model_validate({key.replace("-", "_"): value for key, value in section.items()})
 
 
-def _find_pyproject() -> str | None:
+def find_pyproject() -> str | None:
     """Search current directory and parents for ``pyproject.toml``."""
     current = os.getcwd()
     while True:
