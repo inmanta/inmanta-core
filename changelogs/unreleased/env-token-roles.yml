@@ -1,0 +1,10 @@
+description: >-
+  Fixed that the default access policy denied almost every API call made with a token created using the
+  `POST /api/v1/environment_auth` or the `POST /api/v2/environment_auth` endpoint, because that token did not carry
+  the roles or the global admin status of its creator. The token now carries the roles its creator has in the
+  environment of the token and the global admin status of its creator. The default access policy only grants it
+  access on that environment.
+change-type: patch
+destination-branches: [master, iso9]
+sections:
+  bugfix: "{{description}}"

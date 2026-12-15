@@ -155,6 +155,11 @@ The default policy makes the following assumptions about the content of the acce
 * Environment-scoped roles are defined in the ``urn:inmanta:roles`` claim of the access token. The value must be a dictionary that maps the ID of the environment to a list of roles the user has in that environment.
 * Global admins must have the claim ``urn:inmanta:is_admin`` in the access token with the value set to ``true``.
 
+A token created using the ``POST /api/v1/environment_auth`` or the ``POST /api/v2/environment_auth`` endpoint is scoped to
+an environment (``urn:inmanta:env`` claim) and carries the roles its creator has in that environment and the
+``urn:inmanta:is_admin`` claim of its creator. The default policy only grants this token role-based or global admin access on
+that environment.
+
 
 Integration with database authentication
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
