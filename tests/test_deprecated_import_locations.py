@@ -49,7 +49,7 @@ def moved_names(module: str) -> list[tuple[str, str]]:
     [
         ("inmanta.agent", 1),
         ("inmanta.agent.agent", 2),
-        ("inmanta.data", 1),
+        ("inmanta.data", 2),
         ("inmanta.data.model", 84),
         ("inmanta.deploy.state", 6),
         ("inmanta.execute.proxy", 2),
@@ -104,7 +104,7 @@ def test_unknown_name() -> None:
 
 def test_core_uses_no_deprecated_import_location() -> None:
     """
-    Importing every module of core raises none of the deprecation warnings.
+    Importing every module of core raises none of the deprecation warnings for moved or deprecated names.
     """
     script = """
 import importlib
@@ -115,4 +115,6 @@ import inmanta
 for info in pkgutil.walk_packages(inmanta.__path__, "inmanta."):
     importlib.import_module(info.name)
 """
-    subprocess.check_call([sys.executable, "-W", "error:Importing:DeprecationWarning", "-c", script])
+    subprocess.check_call(
+        [sys.executable, "-W", "error:Importing:DeprecationWarning", "-W", "error:inmanta.:DeprecationWarning", "-c", script]
+    )

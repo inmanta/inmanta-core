@@ -95,15 +95,6 @@ class NonDeployingResourceState(str, Enum):
     non_compliant = ResourceState.non_compliant.value
 
 
-class DeprecatedResourceState(str, Enum):
-    """
-    Deprecated resource states kept for backwards compatibility.
-    """
-
-    # deprecated in iso5
-    processing_events = "processing_events"
-
-
 """
 The following consts are considered to be part of the stable API.
 Modifying them may break some libraries:

@@ -76,10 +76,6 @@ class BaseModel(DateTimeNormalizerModel):
     """
 
 
-# kept for backwards compatibility
-StrictNonIntBool = pydantic.StrictBool
-
-
 type AsyncioGenerator[R] = Generator[object, None, R]
 """
 Asyncio-compatible generator as returned from a sync function, e.g. __await__.

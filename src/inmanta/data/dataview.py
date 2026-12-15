@@ -28,7 +28,6 @@ from asyncpg import Record
 
 from inmanta import const, data
 from inmanta.data import (
-    PRIMITIVE_SQL_TYPES,
     Agent,
     AgentOrder,
     CompileReportOrder,
@@ -83,7 +82,7 @@ from inmanta.server.validate_filter import (
     InvalidFilter,
     LogLevelFilter,
 )
-from inmanta.types import BaseModel, ResourceIdStr, ResourceVersionIdStr, SimpleTypes
+from inmanta.types import PRIMITIVE_SQL_TYPES, BaseModel, ResourceIdStr, ResourceVersionIdStr, SimpleTypes
 from inmanta.util import datetime_iso_format
 
 T_ORDER = TypeVar("T_ORDER", bound=DatabaseOrderV2)
@@ -1231,12 +1230,14 @@ class DiscoveredResourceView(DataView[DiscoveredResourceOrder, dto_discovery.Dis
         start: Optional[str] = None,
         end: Optional[str] = None,
         filter: Optional[Mapping[str, Sequence[str]]] = None,
+        first_id: Optional[str] = None,
+        last_id: Optional[str] = None,
     ) -> None:
         super().__init__(
             order=DiscoveredResourceOrder.parse_from_string(sort),
             limit=limit,
-            first_id=None,
-            last_id=None,
+            first_id=first_id,
+            last_id=last_id,
             start=start,
             end=end,
             filter=filter,
