@@ -126,17 +126,22 @@ class RESTHandler(tornado.web.RequestHandler):
                             message.update(kwargs)
 
                         # add any url arguments
-                        for key, value in self.request.query_arguments.items():
-                            if len(value) == 1:
-                                message[key] = value[0].decode("latin-1")
-                            else:
-                                message[key] = [v.decode("latin-1") for v in value]
+                        # Tornado decodes the keys as Latin-1 and gives the values as bytes
+                        query_keys: set[str] = set()
+                        for raw_key, values in self.request.query_arguments.items():
+                            try:
+                                key = raw_key.encode("latin-1").decode("utf-8")
+                                decoded = [value.decode("utf-8") for value in values]
+                            except UnicodeDecodeError as e:
+                                raise exceptions.BadRequest(f"query parameter {raw_key} is not valid UTF-8") from e
+                            message[key] = decoded[0] if len(decoded) == 1 else decoded
+                            query_keys.add(key)
 
                         result = await self._transport._execute_call(
                             call_config,
                             message,
                             self.request.headers,
-                            query_string_arguments=self.request.query_arguments.keys(),
+                            query_string_arguments=query_keys,
                         )
                         self.respond(result.body, result.headers, result.status_code)
                     except JSONDecodeError as e:
