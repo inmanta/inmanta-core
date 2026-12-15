@@ -2405,7 +2405,7 @@ def test_dispatch_invalid_backend_raises_on_use() -> None:
 
 
 def test_trailing_comma_in_constant_list() -> None:
-    """R5: a trailing comma in a constant list (attribute default) is accepted, like PLY."""
+    """a trailing comma in a constant list (attribute default) is accepted, like PLY."""
     statements = parse_code('entity A:\n string[] s = ["a", "b",]\nend\n')
     assert statements  # parses without error
 
@@ -2417,13 +2417,13 @@ def test_leading_dot_float() -> None:
 
 
 def test_octal_string_escape() -> None:
-    """R8: octal escapes decode like Python/PLY ('\\033' is ESC)."""
+    """octal escapes decode like Python/PLY ('\\033' is ESC)."""
     statements = parse_code('x = "\\033[0m"\n')
     assert statements[0].value.value == "\x1b[0m"
 
 
 def test_backslash_newline_line_continuation() -> None:
-    """R8: a backslash before a newline in a multi-line string is a line continuation."""
+    """a backslash before a newline in a multi-line string is a line continuation."""
     statements = parse_code('x = """line1\\\nline2"""\n')
     assert statements[0].value.value == "line1line2"
 
@@ -2435,25 +2435,25 @@ def test_keyword_not_valid_in_is_defined() -> None:
 
 
 def test_empty_list_location_is_bracket_line() -> None:
-    """R11: an empty list literal anchors to the '[' line, not line 1."""
+    """an empty list literal anchors to the '[' line, not line 1."""
     statements = parse_code("\n\n\n\n\n\n\nx = []\n")
     assert statements[0].value.location.lnr == 8
 
 
 def test_empty_map_location_is_brace_line() -> None:
-    """R11: an empty map literal anchors to the '{' line, not line 1."""
+    """an empty map literal anchors to the '{' line, not line 1."""
     statements = parse_code("\n\ny = {}\n")
     assert statements[0].value.location.lnr == 3
 
 
 @pytest.mark.parametrize("code", ["x = 1 and", "a = not", "import", "for x in", "if"])
 def test_incomplete_input_reports_eof(code: str) -> None:
-    """R14: premature end of input is reported as EOF, not as a reserved-keyword misuse."""
+    """premature end of input is reported as EOF, not as a reserved-keyword misuse."""
     with pytest.raises(ParserException, match="Unexpected end of file"):
         parse_code(code + "\n")
 
 
 def test_keyword_in_identifier_position_reports_reserved_keyword() -> None:
-    """R14: a reserved keyword used where an identifier is expected still reports clearly."""
+    """a reserved keyword used where an identifier is expected still reports clearly."""
     with pytest.raises(ParserException, match="reserved keyword"):
         parse_code("index = 3\n")

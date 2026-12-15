@@ -193,12 +193,8 @@ a=1
     assert parser.cache_manager.failures >= 1
 
 
-def test_cache_load_wrong_shape_pickle(snippetcompiler):
-    """A valid-pickle-but-wrong-shape cache entry must degrade to a re-parse, not crash.
-
-    The payload below unpickles part-way then raises IndexError, an exception that the
-    previous narrow except tuple did not catch (R10).
-    """
+def test_cache_load_unpickling_error(snippetcompiler):
+    """A cache file whose unpickling raises an unexpected exception (here IndexError) is re-parsed, not a crash."""
     parser.cache_manager.reset_stats()
     snippetcompiler.setup_for_snippet("a=1\n", autostd=True)
 
@@ -220,7 +216,7 @@ def test_cache_load_wrong_shape_pickle(snippetcompiler):
 
 def test_cache_filename_includes_backend(tmp_path):
     """The .cfc cache filename includes the backend name so switching INMANTA_PARSER
-    never replays the other backend's cached AST (R7)."""
+    never replays the other backend's cached AST."""
     from inmanta.parser.cache import CacheManager
 
     root_ns = Namespace("__root__")
