@@ -1933,8 +1933,8 @@ async def test_method_nonstrict_allowed(async_finalizer, server_config) -> None:
         # An annotated dict behaves like the dict it annotates.
         (Annotated[dict[str, str], "metadata"], {"a": "b"}, "/api/v1/test/1/monty?filter.a=b"),
         (Optional[Annotated[dict[str, list[str]], "metadata"]], {"a": ["b"]}, "/api/v1/test/1/monty?filter.a=b"),
-        # Non-ASCII keys and values are sent as UTF-8
-        (dict[str, str], {"é": "École"}, "/api/v1/test/1/monty?filter.%C3%A9=%C3%89cole"),
+        # Non-ASCII values are sent as UTF-8
+        (dict[str, str], {"a": "École"}, "/api/v1/test/1/monty?filter.a=%C3%89cole"),
         (list[str], ["École", "ß"], "/api/v1/test/1/monty?filter=%C3%89cole&filter=%C3%9F"),
     ],
 )

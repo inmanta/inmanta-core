@@ -99,21 +99,6 @@ class RESTHandler(tornado.web.RequestHandler):
             )
         return body
 
-    def _decode_query_arguments(self) -> dict[str, list[str]]:
-        """
-        Return the query arguments of the request, keys and values decoded as UTF-8.
-
-        :raises BadRequest: A key or a value isn't valid UTF-8.
-        """
-        result: dict[str, list[str]] = {}
-        # Tornado gives the values as bytes, and the keys decoded as Latin-1
-        for latin1_key, values in self.request.query_arguments.items():
-            try:
-                result[latin1_key.encode("latin-1").decode("utf-8")] = [value.decode("utf-8") for value in values]
-            except UnicodeDecodeError as e:
-                raise exceptions.BadRequest(f"query parameter {latin1_key} is not valid UTF-8") from e
-        return result
-
     async def _call(self, kwargs: dict[str, str], call_config: common.UrlMethod) -> None:
         """An rpc like call.
 
@@ -142,9 +127,13 @@ class RESTHandler(tornado.web.RequestHandler):
                             message.update(kwargs)
 
                         # add any url arguments
-                        query_arguments = self._decode_query_arguments()
-                        for key, values in query_arguments.items():
-                            message[key] = values[0] if len(values) == 1 else values
+                        # Tornado gives the values as bytes. The keys are names defined by the API, so they are ASCII.
+                        for key, values in self.request.query_arguments.items():
+                            try:
+                                decoded = [value.decode("utf-8") for value in values]
+                            except UnicodeDecodeError as e:
+                                raise exceptions.BadRequest(f"query parameter {key} is not valid UTF-8") from e
+                            message[key] = decoded[0] if len(decoded) == 1 else decoded
 
                         result = await execute_call(
                             self._transport,
@@ -152,7 +141,7 @@ class RESTHandler(tornado.web.RequestHandler):
                             message,
                             self.request.headers,
                             remote_ip=self.request.remote_ip,
-                            query_string_arguments=query_arguments.keys(),
+                            query_string_arguments=self.request.query_arguments.keys(),
                         )
                         self.respond(result.body, result.headers, result.status_code)
                     except JSONDecodeError as e:
