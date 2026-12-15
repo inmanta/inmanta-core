@@ -28,14 +28,13 @@ from pydantic import ValidationError
 from tornado.httputil import url_concat
 
 from inmanta import const, data, util
-from inmanta.data import InvalidSort
+from inmanta.data import InvalidSort, validate_api_limit
 from inmanta.data.dataview import (
     DiscoveredResourceView,
     ResourceHistoryView,
     ResourceLogsView,
     ResourcesInVersionView,
     ResourceView,
-    validate_limit,
 )
 from inmanta.dto.diff import ResourceComplianceDiff
 from inmanta.dto.discovery import DiscoveredResourceInput, DiscoveredResourceOutput
@@ -197,7 +196,7 @@ class ResourceService(protocol.ServerSlice):
                     environment=env.id,
                     resource_version_id=resource_id,
                     action=action_name,
-                    limit=validate_limit(log_limit),
+                    limit=validate_api_limit(log_limit),
                     connection=con,
                 )
 
@@ -251,7 +250,7 @@ class ResourceService(protocol.ServerSlice):
                 f"Received action_id: {action_id}, first_timestamp: {first_timestamp}, last_timestamp: {last_timestamp}"
             )
 
-        limit = validate_limit(limit)
+        limit = validate_api_limit(limit)
 
         resource_actions = await data.ResourceAction.query_resource_actions(
             env.id,

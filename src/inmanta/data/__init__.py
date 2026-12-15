@@ -118,6 +118,22 @@ else:
 DBLIMIT = 100000
 APILIMIT = 1000
 
+
+def validate_api_limit(limit: int | None) -> int:
+    """
+    Return the limit to use for an API call: the given limit, or APILIMIT when it is None.
+
+    :raises BadRequest: The limit is lower than 1 or higher than APILIMIT.
+    """
+    if limit is None:
+        return APILIMIT
+    if limit < 1:
+        raise BadRequest(f"limit parameter must be at least 1, got {limit}.")
+    if limit > APILIMIT:
+        raise BadRequest(f"limit parameter can not exceed {APILIMIT}, got {limit}.")
+    return limit
+
+
 # TODO: disconnect
 # TODO: difference between None and not set
 

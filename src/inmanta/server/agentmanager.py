@@ -44,7 +44,7 @@ from inmanta import tracing
 from inmanta.agent import config as agent_cfg
 from inmanta.config import Config, scheduler_log_config
 from inmanta.const import AgentAction, AgentStatus, AllAgentAction
-from inmanta.data import Environment, InvalidSort
+from inmanta.data import Environment, InvalidSort, validate_api_limit
 from inmanta.dto import agent as dto_agent
 from inmanta.dto import environment as dto_environment
 from inmanta.dto.status import DataBaseReport
@@ -65,7 +65,7 @@ from inmanta.server.server import Server
 from inmanta.server.services import environmentservice
 from inmanta.types import Apireturn, ArgumentTypes, ResourceIdStr, ReturnTupple
 
-from ..data.dataview import AgentView, validate_limit
+from ..data.dataview import AgentView
 from .validate_filter import InvalidFilter
 
 LOGGER = logging.getLogger(__name__)
@@ -590,7 +590,7 @@ class AgentManager(ServerSlice, websocket.SessionListener):
         if not expired:
             query["expired"] = None
 
-        limit = validate_limit(limit)
+        limit = validate_api_limit(limit)
 
         aps = await data.SchedulerSession.get_list_paged(
             page_by_column="sid",
