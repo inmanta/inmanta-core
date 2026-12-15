@@ -112,8 +112,9 @@ LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from inmanta.dto.log import LogLine as LogLine  # noqa: F401
+    from inmanta.types import PRIMITIVE_SQL_TYPES as PRIMITIVE_SQL_TYPES  # noqa: F401
 else:
-    __getattr__ = deprecated_import_location(__name__, {"LogLine": "inmanta.dto.log"})
+    __getattr__ = deprecated_import_location(__name__, {"LogLine": "inmanta.dto.log", "PRIMITIVE_SQL_TYPES": "inmanta.types"})
 
 DBLIMIT = 100000
 APILIMIT = 1000
@@ -126,7 +127,6 @@ default_unset = object()
 
 # Defined in inmanta.types so that code that only needs the alias, such as the DTOs, does not have to import the database
 # access layer. Kept importable here because all its call sites are database code.
-PRIMITIVE_SQL_TYPES = inmanta.types.PRIMITIVE_SQL_TYPES
 
 # Building a TypeAdapter compiles a validator, so build the ones used per value once.
 BOOL_ADAPTER: pydantic.TypeAdapter[bool] = pydantic.TypeAdapter(bool)
@@ -326,7 +326,9 @@ class ColumnType:
     This implementation supports the PRIMITIVE_SQL_TYPES types, for more specific behavior, make a subclass.
     """
 
-    def __init__(self, base_type: type[PRIMITIVE_SQL_TYPES], nullable: bool, table_prefix: Optional[str] = None) -> None:
+    def __init__(
+        self, base_type: type[inmanta.types.PRIMITIVE_SQL_TYPES], nullable: bool, table_prefix: Optional[str] = None
+    ) -> None:
         self.base_type = base_type
         self.nullable = nullable
         self.table_prefix = table_prefix
@@ -351,7 +353,7 @@ class ColumnType:
         """
         return [(name, self, order)]
 
-    def get_value(self, value: object) -> Optional[PRIMITIVE_SQL_TYPES]:
+    def get_value(self, value: object) -> Optional[inmanta.types.PRIMITIVE_SQL_TYPES]:
         """
         Prepare the actual value for use as an argument in a prepared statement for this type
         """
@@ -457,8 +459,8 @@ class DatabaseOrderV2(ABC):
     def as_filter(
         self,
         offset: int,
-        column_value: Optional[PRIMITIVE_SQL_TYPES] = None,
-        id_value: Optional[PRIMITIVE_SQL_TYPES] = None,
+        column_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES] = None,
+        id_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES] = None,
         start: bool = True,
     ) -> tuple[list[str], list[object]]:
         """
@@ -563,8 +565,8 @@ class SingleDatabaseOrder(DatabaseOrderV2, ABC):
     def as_filter(
         self,
         offset: int,
-        column_value: Optional[PRIMITIVE_SQL_TYPES] = None,
-        id_value: Optional[PRIMITIVE_SQL_TYPES] = None,
+        column_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES] = None,
+        id_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES] = None,
         start: bool = True,
     ) -> tuple[list[str], list[object]]:
         """
@@ -619,7 +621,7 @@ class SingleDatabaseOrder(DatabaseOrderV2, ABC):
         order_column_name = self.order_by_column
         order_type: ColumnType = self.get_order_by_column_type()
 
-        def assert_not_null(in_value: Optional[PRIMITIVE_SQL_TYPES]) -> PRIMITIVE_SQL_TYPES:
+        def assert_not_null(in_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES]) -> inmanta.types.PRIMITIVE_SQL_TYPES:
             # Make mypy happy
             assert in_value is not None
             return in_value
@@ -652,8 +654,8 @@ class AbstractDatabaseOrderV2(SingleDatabaseOrder, ABC):
     def as_filter(
         self,
         offset: int,
-        column_value: Optional[PRIMITIVE_SQL_TYPES] = None,
-        id_value: Optional[PRIMITIVE_SQL_TYPES] = None,
+        column_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES] = None,
+        id_value: Optional[inmanta.types.PRIMITIVE_SQL_TYPES] = None,
         start: bool = True,
     ) -> tuple[list[str], list[object]]:
         """
@@ -888,7 +890,7 @@ class NotificationOrder(AbstractDatabaseOrderV2):
         return (ColumnNameStr("id"), UUIDColumn)
 
 
-class DiscoveredResourceOrder(SingleDatabaseOrder):
+class DiscoveredResourceOrder(AbstractDatabaseOrderV2):
     """Represents the ordering by which discovered resources should be sorted"""
 
     @classmethod
@@ -900,6 +902,11 @@ class DiscoveredResourceOrder(SingleDatabaseOrder):
             ColumnNameStr("resource_type"): StringColumn,
             ColumnNameStr("resource_id_value"): StringColumn,
         }
+
+    @property
+    def id_column(self) -> tuple[ColumnNameStr, ColumnType]:
+        """Name and type of the id column of this database order"""
+        return ColumnNameStr("discovered_resource_id"), StringColumn
 
 
 class BaseQueryBuilder(ABC):
@@ -1061,9 +1068,12 @@ class SimpleQueryBuilder(BaseQueryBuilder):
         return full_query, self.values
 
 
+@warnings.deprecated("Use inmanta.util.to_json instead")
 def json_encode(value: object) -> str:
-    # see json_encode in tornado.escape
-    return json.dumps(value, default=util.internal_json_encoder)
+    """
+    Deprecated: use inmanta.util.to_json. Encodes the value like to_json does.
+    """
+    return util.to_json(value).decode()
 
 
 T = TypeVar("T")
@@ -1909,10 +1919,10 @@ class BaseDocument(metaclass=DocumentMeta):
     @classmethod
     def _get_value(cls, value: object) -> object:
         if isinstance(value, dict):
-            return json_encode(value)
+            return util.to_json(value).decode()
 
         if isinstance(value, BaseModel):
-            return json_encode(value)
+            return util.to_json(value).decode()
 
         if isinstance(value, list):
             return [cls._get_value(x) for x in value]
@@ -5372,20 +5382,21 @@ class ResourceSet(BaseDocument):
             WHERE r.environment=$1
                 AND r.resource_set=ANY($4::uuid[])
         """
-        # The removed resources are passed as an array parameter, so that the membership test is a hashed filter on each
-        # requires relationship. A join is not used, because the planner can't estimate the size of the new version.
+        # The resources that require a removed resource are looked up through the resource_requires_index, so that the
+        # query doesn't read the requires relationships of every resource in the new version. The index returns these
+        # resources for every version that contains them, so the join with resource_set_configuration_model keeps the
+        # ones of the new version.
         requires_to_deleted_resources_query = """
             SELECT r.resource_id AS resource_id_dependent, req.resource_id_dependency
-            FROM public.resource_set_configuration_model AS rscm
-            INNER JOIN public.resource AS r
-                ON r.environment=rscm.environment
-                AND r.resource_set=rscm.resource_set
-            CROSS JOIN LATERAL jsonb_array_elements_text(
-                COALESCE(r.attributes->'requires', '[]'::jsonb)
-            ) AS req(resource_id_dependency)
-            WHERE rscm.environment=$1
+            FROM public.resource AS r
+            INNER JOIN public.resource_set_configuration_model AS rscm
+                ON rscm.environment=r.environment
+                AND rscm.resource_set=r.resource_set
                 AND rscm.model=$2
-                AND rscm.resource_set <> ALL($3::uuid[])
+            CROSS JOIN LATERAL jsonb_array_elements_text(r.attributes->'requires') AS req(resource_id_dependency)
+            WHERE r.environment=$1
+                AND r.attributes->'requires' ?| $4::text[]
+                AND r.resource_set <> ALL($3::uuid[])
                 AND req.resource_id_dependency = ANY($4::text[])
         """
         with pyformance.timer("sql.get_requires_on_removed_resources").time():
@@ -6745,7 +6756,7 @@ class DryRun(BaseDocument):
                         query,
                         dryrun_id,
                         [result.resource_id for result in results],
-                        [json_encode(result.changes) for result in results],
+                        [util.to_json(result.changes).decode() for result in results],
                         [result.diff_status.value if result.diff_status is not None else None for result in results],
                     )
             except asyncpg.ForeignKeyViolationError:
@@ -7274,7 +7285,7 @@ class DiscoveredResource(BaseDocument):
             [r.resource_type for r in discovered_resources],
             [r.resource_id_value for r in discovered_resources],
             [r.discovery_resource_id for r in discovered_resources],
-            [json_encode(r.values) for r in discovered_resources],
+            [util.to_json(r.values).decode() for r in discovered_resources],
             connection=connection,
         )
 

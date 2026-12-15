@@ -482,12 +482,23 @@ class ResourceService(protocol.ServerSlice):
         end: Optional[str] = None,
         sort: str = "discovered_resource_id.asc",
         filter: Optional[dict[str, list[str]]] = None,
+        first_id: Optional[ResourceIdStr] = None,
+        last_id: Optional[ResourceIdStr] = None,
     ) -> ReturnValue[Sequence[DiscoveredResourceOutput]]:
         if not self.feature_manager.enabled(resource_discovery):
             raise Forbidden(message="The resource discovery feature is not enabled.")
 
         try:
-            handler = DiscoveredResourceView(environment=env, limit=limit, sort=sort, start=start, end=end, filter=filter)
+            handler = DiscoveredResourceView(
+                environment=env,
+                limit=limit,
+                sort=sort,
+                start=start,
+                end=end,
+                filter=filter,
+                first_id=first_id,
+                last_id=last_id,
+            )
             out = await handler.execute()
 
             return out

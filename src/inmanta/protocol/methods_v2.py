@@ -346,20 +346,16 @@ def environment_clear(id: uuid.UUID) -> None:
     client_types=[ClientType.api, ClientType.compiler],
     api_version=2,
 )
-def environment_create_token(
-    tid: uuid.UUID, client_types: Sequence[str], idempotent: bool = False, expire: int | None = None
-) -> str:
+def environment_create_token(tid: uuid.UUID, client_types: Sequence[str], expire: int | None = None) -> str:
     """
-    Create or get a new token for the given client types. Tokens generated with this call are scoped to the current
-    environment.
+    Create a new token for the given client types. Tokens generated with this call are scoped to the current
+    environment, are tracked in the token registry and can be listed and revoked.
 
     :param tid: The environment id
-    :param client_types: The client types for which this token is valid (api, agent, compiler)
-    :param idempotent: The token should be idempotent, such tokens do not have an expire or issued at set so their
-                       value will not change, but they cannot be individually revoked. By default a unique token is
-                       created that is tracked in the token registry and can be listed and revoked.
+    :param client_types: The client types for which this token is valid (api, compiler). The client type agent
+                         is refused.
     :param expire: The lifetime of the token in seconds. When not set, the expiry configured on the signing
-                   configuration applies, if any. Cannot be combined with an idempotent token, which never expires.
+                   configuration applies, if any.
     """
 
 
@@ -373,10 +369,8 @@ def environment_create_token(
 )
 def environment_token_list(tid: uuid.UUID) -> list[Token]:
     """
-    List the registered, revocable tokens for an environment. Only non-idempotent tokens are tracked in
-    the registry; idempotent (reproducible) tokens are not listed. Expired and revoked tokens remain
-    listed for auditing until they are cleaned up, as configured by
-    :inmanta.config:option:`server.token-retention`.
+    List the registered, revocable tokens for an environment. Expired and revoked tokens remain listed for auditing
+    until they are cleaned up, as configured by :inmanta.config:option:`server.token-retention`.
 
     :param tid: The id of the environment.
     """
@@ -1956,6 +1950,8 @@ def discovered_resources_get_batch(
     end: Optional[str] = None,
     sort: str = "discovered_resource_id.asc",
     filter: Optional[Mapping[str, Sequence[str]]] = None,
+    first_id: Optional[ResourceIdStr] = None,
+    last_id: Optional[ResourceIdStr] = None,
 ) -> list[DiscoveredResourceOutput]:
     """
     Get a list of discovered resources.
@@ -1986,6 +1982,10 @@ def discovered_resources_get_batch(
             - filter.resource_type: filter by resource type.
             - filter.agent: filter by agent.
             - filter.resource_id_value: filter by resource id value.
+    :param first_id: The discovered resource id to use as a continuation token for paging, in combination with the 'start'
+            value, because the order by column might contain non-unique values
+    :param last_id: The discovered resource id to use as a continuation token for paging, in combination with the 'end'
+            value, because the order by column might contain non-unique values
 
     :return: A list of all matching released resources
     :raise NotFound: This exception is raised when the referenced environment is not found

@@ -21,6 +21,7 @@ import functools
 import itertools
 import logging
 import re
+import warnings
 from collections.abc import Sequence
 from typing import ItemsView, Optional, Protocol, TypeVar, Union, overload, runtime_checkable
 
@@ -217,6 +218,21 @@ class NullValue(DictPathValue):
         return None
 
 
+class _DeprecatedWildcard:
+    """
+    The deprecated WildDictPath.WILDCARD class attribute.
+    """
+
+    def __get__(self, instance: object, owner: Optional[type] = None) -> str:
+        warnings.warn(
+            "WildDictPath.WILDCARD is deprecated and will be removed in the next major version:"
+            " use WildCardValue.WILDCARD_CHARACTER instead.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
+        return WildCardValue.WILDCARD_CHARACTER
+
+
 @stable_api
 class WildDictPath(abc.ABC):
     """
@@ -243,8 +259,7 @@ class WildDictPath(abc.ABC):
     PATTERN_ESCAPED_SPECIAL_CHARACTER = re.compile(REGEX_ESCAPED_SPECIAL_CHARACTER)
     REGEX_NORMAL_CHARACTER = rf"[^{re.escape(''.join(SPECIAL_CHARACTERS))}]"
 
-    # Add the WILDCARD variable here for backwards compatibility
-    WILDCARD = WildCardValue.WILDCARD_CHARACTER
+    WILDCARD = _DeprecatedWildcard()
 
     @abc.abstractmethod
     def get_elements(self, container: object) -> list[object]:

@@ -211,3 +211,26 @@ def deprecated_import_location(
         return getattr(importlib.import_module(new_module), name)
 
     return module_getattr
+
+
+def deprecated_module_attribute(module: str, deprecated: Mapping[str, tuple[object, str]]) -> Callable[[str], object]:
+    """
+    Returns the __getattr__ of a module with deprecated names. It resolves a deprecated name and raises a
+    DeprecationWarning that points at its use.
+
+    :param module: The name of the module that holds the deprecated names.
+    :param deprecated: Maps each deprecated name to its value and to the name of its replacement.
+    """
+
+    def module_getattr(name: str) -> object:
+        if name not in deprecated:
+            raise AttributeError(f"module {module!r} has no attribute {name!r}")
+        value, replacement = deprecated[name]
+        warnings.warn(
+            f"{module}.{name} is deprecated and will be removed in the next major version: use {replacement} instead.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
+        return value
+
+    return module_getattr

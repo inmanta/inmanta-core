@@ -12,7 +12,7 @@ from uuid import UUID
 
 import psycopg2
 from inmanta.agent import handler
-from inmanta.agent.handler import CRUDHandlerGeneric as CRUDHandler
+from inmanta.agent.handler import CRUDHandler
 from inmanta.agent.handler import ResourcePurged, provider
 from inmanta.resources import PurgeableResource, resource
 from psycopg2.extensions import ISOLATION_LEVEL_SERIALIZABLE

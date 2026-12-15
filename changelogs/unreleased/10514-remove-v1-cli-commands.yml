@@ -1,13 +1,14 @@
 description: >-
   Removed the module commands that only worked on V1 modules: `inmanta module v1tov2`, `inmanta module freeze`,
-  `inmanta module status`, `inmanta module push` and `inmanta module create --v1`. In the Python API,
-  `ModuleTool.create` no longer has a `v1` parameter and its `no_input` parameter is keyword-only.
+  `inmanta module status`, `inmanta module push` and `inmanta module create --v1`. Removed the `--v2` option of
+  `inmanta module add`, which had no effect. In the Python API, `ModuleTool.create` no longer has a `v1` parameter and
+  its `no_input` parameter is keyword-only, and `ModuleTool.add` no longer has a `v2` parameter.
 issue-nr: 10514
 change-type: major
 destination-branches: [master]
 sections:
   upgrade-note: >-
     The `inmanta module v1tov2`, `inmanta module freeze`, `inmanta module status`, `inmanta module push` and
-    `inmanta module create --v1` commands are removed. To convert a V1 module to a V2 module, run
-    `inmanta module v1tov2` with inmanta-core 20 or older. Python code that calls `ModuleTool.create` must pass
-    `no_input` as a keyword argument.
+    `inmanta module create --v1` commands are removed. `inmanta module add` no longer accepts `--v2`: drop it from
+    your scripts. Python code that calls `ModuleTool.create` must pass `no_input` as a keyword argument, and code that
+    calls `ModuleTool.add` must not pass `v2`.
