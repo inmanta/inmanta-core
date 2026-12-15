@@ -31,7 +31,7 @@ import texttable
 
 from inmanta import protocol, util
 from inmanta.config import Config, cmdline_rest_transport
-from inmanta.const import AgentAction, DesiredStateVersionStatus, ResourceAction
+from inmanta.const import APILIMIT, AgentAction, DesiredStateVersionStatus, ResourceAction
 from inmanta.resources import Id
 from inmanta.types import JsonType, ResourceIdStr, ResourceVersionIdStr
 
@@ -904,11 +904,15 @@ def resource_action_log_list(client: Client, environment: str, rvid: ResourceVer
     List the resource action log for a specific Resource.
     """
     tid = client.to_environment_id(environment)
-    ra_logs = client.get_list("get_resource", "logs", arguments=dict(tid=tid, id=rvid, logs=True, log_action=action))
+    ra_logs = client.get_list(
+        "get_resource", "logs", arguments=dict(tid=tid, id=rvid, logs=True, log_action=action, log_limit=APILIMIT)
+    )
     headers = ["Action ID", "Action", "Started", "Finished", "Status"]
     rows = [[log["action_id"], log["action"], log["started"], log["finished"], log.get("status", "")] for log in ra_logs]
     if rows:
         print_table(headers, rows)
+        if len(rows) == APILIMIT:
+            click.echo(f"Only the {APILIMIT} most recent resource actions are shown.")
     else:
         click.echo("No resource action log entry found.")
 
@@ -928,13 +932,12 @@ def resource_action_log_show(client: Client, environment: str, rvid: ResourceVer
     Show the log messages for a specific entry in the resource action log.
     """
     tid = client.to_environment_id(environment)
-    action_logs = [
-        action_log
-        for action_log in client.get_list("get_resource", "logs", arguments=dict(tid=tid, id=rvid, logs=True))
-        if action_log["action_id"] == str(action_id)
-    ]
+    ra_logs = client.get_list("get_resource", "logs", arguments=dict(tid=tid, id=rvid, logs=True, log_limit=APILIMIT))
+    action_logs = [action_log for action_log in ra_logs if action_log["action_id"] == str(action_id)]
     if not action_logs:
         click.echo(f"No log messages found for action-id {action_id}")
+        if len(ra_logs) == APILIMIT:
+            click.echo(f"Only the {APILIMIT} most recent resource actions were searched.")
     else:
         for msg in action_logs[0]["messages"]:
             click.echo(f"{msg['timestamp']} {msg['level']} {msg['msg']}")

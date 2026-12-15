@@ -33,8 +33,8 @@ import inmanta.exceptions
 import inmanta.graphql.exceptions
 import inmanta.util
 from inmanta import const, data
-from inmanta.const import ResourceState
-from inmanta.data import APILIMIT, AVAILABLE_VERSIONS_TO_KEEP, InvalidSort, ResourcePersistentState, RowLockMode
+from inmanta.const import APILIMIT, ResourceState
+from inmanta.data import AVAILABLE_VERSIONS_TO_KEEP, InvalidSort, ResourcePersistentState, RowLockMode
 from inmanta.data.dataview import DesiredStateVersionView
 from inmanta.db.repository.code import CodeRepository, ModulePin
 from inmanta.dto.agent import AgentName
@@ -48,7 +48,7 @@ from inmanta.dto.resource import Resource as ResourceDTO
 from inmanta.dto.resource import ResourceMinimal
 from inmanta.dto.scheduler import SchedulerStatusReport
 from inmanta.protocol import handle, methods, methods_v2
-from inmanta.protocol.common import ReturnValue, attach_warnings
+from inmanta.protocol.common import ReturnValue, attach_warnings, validate_api_limit
 from inmanta.protocol.exceptions import BadRequest, BaseHttpException, Conflict, NotFound, ServerError, ServiceUnavailable
 from inmanta.resources import Id
 from inmanta.server import (
@@ -440,11 +440,10 @@ class OrchestrationService(protocol.ServerSlice):
         if (start is None and limit is not None) or (limit is None and start is not None):
             raise ServerError("Start and limit should always be set together.")
 
-        if start is None or limit is None:
+        if start is None:
             start = 0
-            limit = data.APILIMIT
 
-        limit = data.validate_api_limit(limit)
+        limit = validate_api_limit(limit)
 
         models = await data.ConfigurationModel.get_versions(env.id, start, limit)
         count = len(models)

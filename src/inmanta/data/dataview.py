@@ -52,7 +52,6 @@ from inmanta.data import (
     Scheduler,
     SimpleQueryBuilder,
     VersionedResourceOrder,
-    validate_api_limit,
 )
 from inmanta.dto import agent as dto_agent
 from inmanta.dto import compile as dto_compile
@@ -66,6 +65,7 @@ from inmanta.dto.log import ResourceLog
 from inmanta.dto.paging import PagingBoundaries
 from inmanta.dto.parameter import Fact
 from inmanta.dto.resource import LatestReleasedResource, ResourceHistory
+from inmanta.protocol.common import validate_api_limit
 from inmanta.protocol.exceptions import BadRequest
 from inmanta.protocol.return_value_meta import ReturnValueWithMeta
 from inmanta.resources import Id

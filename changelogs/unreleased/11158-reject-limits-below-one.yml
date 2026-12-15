@@ -7,6 +7,8 @@ description: >-
   `GET /api/v1/resource/<id>` defaults to 1000 instead of no limit and must be between 1 and 1000.
   The `first` and `last` arguments of the GraphQL `environments`, `notifications` and `resources` queries
   accept at most 1000 results. A query that asks for more returns an error.
+  A `first` or `last` below 1 also returns an error: use `first: 1` to read only `totalCount`.
+  `inmanta-cli action-log` shows at most the 1000 most recent resource actions, and says so when it reaches that limit.
 issue-nr: 11158
 change-type: major
 destination-branches: [master]

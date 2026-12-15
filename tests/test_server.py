@@ -1247,12 +1247,13 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
     assert action_ids == third_page_action_ids
 
 
-async def test_resource_action_default_limit(client, clienthelper, environment) -> None:
+async def test_resource_action_default_limit(postgresql_client, client, clienthelper, environment) -> None:
     """
     Without a limit, get_resource_actions and the logs of get_resource return the 1000 newest resource actions.
     """
     version = await clienthelper.get_version()
-    rvid = f"std::testing::NullResource[agent1,name=file1],v={version}"
+    resource_id = "std::testing::NullResource[agent1,name=file1]"
+    rvid = f"{resource_id},v={version}"
     await clienthelper.put_version_simple(
         resources=[
             {
@@ -1273,19 +1274,28 @@ async def test_resource_action_default_limit(client, clienthelper, environment) 
     # One action more than the default limit, all newer than the store action of put_version
     env_id = uuid.UUID(environment)
     start = datetime.now().astimezone()
-    action_ids = []
-    for i in range(1001):
-        action_id = uuid.uuid4()
-        await data.ResourceAction(
+    actions = [
+        data.ResourceAction(
             environment=env_id,
             version=version,
             resource_version_ids=[rvid],
-            action_id=action_id,
+            action_id=uuid.uuid4(),
             action=const.ResourceAction.deploy,
             started=start + timedelta(seconds=i),
-        ).insert()
-        action_ids.append(action_id)
-    newest_action_ids = set(action_ids[1:])
+        )
+        for i in range(1001)
+    ]
+    # Unlike ResourceAction.insert, insert_many doesn't link the actions to their resource
+    await data.ResourceAction.insert_many(actions)
+    await postgresql_client.execute(
+        "INSERT INTO public.resourceaction_resource (resource_id, resource_version, environment, resource_action_id)"
+        " SELECT $1, $2, $3, unnest($4::uuid[])",
+        resource_id,
+        version,
+        env_id,
+        [action.action_id for action in actions],
+    )
+    newest_action_ids = {action.action_id for action in actions[1:]}
 
     result = await client.get_resource_actions(tid=environment)
     assert result.code == 200
@@ -1298,6 +1308,10 @@ async def test_resource_action_default_limit(client, clienthelper, environment) 
     result = await client.get_resource(tid=environment, id=rvid, logs=True, log_limit=0)
     assert result.code == 400
     assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.get_resource(tid=environment, id=rvid, logs=True, log_limit=1001)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter can not exceed 1000, got 1001."
 
 
 @pytest.mark.parametrize("no_agent", [True])

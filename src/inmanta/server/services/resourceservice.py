@@ -28,7 +28,7 @@ from pydantic import ValidationError
 from tornado.httputil import url_concat
 
 from inmanta import const, data, util
-from inmanta.data import InvalidSort, validate_api_limit
+from inmanta.data import InvalidSort
 from inmanta.data.dataview import (
     DiscoveredResourceView,
     ResourceHistoryView,
@@ -49,7 +49,7 @@ from inmanta.dto.resource import (
     VersionedResourceDetails,
 )
 from inmanta.protocol import handle, methods, methods_v2
-from inmanta.protocol.common import ReturnValue
+from inmanta.protocol.common import ReturnValue, validate_api_limit
 from inmanta.protocol.exceptions import BadRequest, Forbidden, NotFound
 from inmanta.protocol.return_value_meta import ReturnValueWithMeta
 from inmanta.resources import Id
@@ -270,12 +270,12 @@ class ResourceService(protocol.ServerSlice):
         links = {}
 
         def _get_query_params(
-            resource_type: Optional[str] = None,
-            agent: Optional[str] = None,
-            attribute: Optional[str] = None,
-            attribute_value: Optional[str] = None,
-            log_severity: Optional[str] = None,
-            limit: Optional[int] = 0,
+            resource_type: Optional[str],
+            agent: Optional[str],
+            attribute: Optional[str],
+            attribute_value: Optional[str],
+            log_severity: Optional[str],
+            limit: int,
         ) -> dict[str, str]:
             query_params = {
                 "resource_type": resource_type,
@@ -283,11 +283,11 @@ class ResourceService(protocol.ServerSlice):
                 "attribute": attribute,
                 "attribute_value": attribute_value,
                 "log_severity": log_severity,
-                "limit": str(limit) if limit else None,
+                "limit": str(limit),
             }
             return {param_key: param_value for param_key, param_value in query_params.items() if param_value is not None}
 
-        if limit and resource_action_dtos:
+        if resource_action_dtos:
             base_url = "/api/v2/resource_actions"
             common_query_params = _get_query_params(resource_type, agent, attribute, attribute_value, log_severity, limit)
             # Next is always earlier with regards to 'started' time
