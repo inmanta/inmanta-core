@@ -158,8 +158,8 @@ def create_environment(
 
     :param project_id: The id of the project this environment belongs to
     :param name: The name of the environment.
-    :param repository: Optional. The URL of the git repository: an url with scheme http, https, ssh, git, ftp or ftps,
-                       or the scp-like syntax [user@]host:path.
+    :param repository: Optional. The URL of the git repository: an url with scheme http, https, ssh, git+ssh, ssh+git,
+                       git, ftp or ftps, or the scp-like syntax [user@]host:path.
     :param branch: Optional. The name of the branch in the repository.
     :param environment_id: Optional. A unique environment id, if none an id is allocated by the server.
     """
@@ -174,8 +174,8 @@ def modify_environment(id: uuid.UUID, name: str, repository: Optional[str] = Non
 
     :param id: The id of the environment to modify.
     :param name: The new name for the environment.
-    :param repository: Optional. The URL of the git repository: an url with scheme http, https, ssh, git, ftp or ftps,
-                       or the scp-like syntax [user@]host:path.
+    :param repository: Optional. The URL of the git repository: an url with scheme http, https, ssh, git+ssh, ssh+git,
+                       git, ftp or ftps, or the scp-like syntax [user@]host:path.
     :param branch: Optional. The name of the branch in the repository.
 
     If 'repository' or 'branch' is provided as None, the corresponding attribute of the environment remains unchanged.

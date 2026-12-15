@@ -434,6 +434,8 @@ async def test_create_env_same_name(client):
         ("https://github.com/inmanta/test.git", "master", 200),
         ("http://github.com/inmanta/test.git", "master", 200),
         ("ssh://git@github.com/inmanta/test.git", "master", 200),
+        ("git+ssh://git@github.com/inmanta/test.git", "master", 200),
+        ("ssh+git://git@github.com/inmanta/test.git", "master", 200),
         ("git@github.com:inmanta/test.git", "master", 200),
         ("github.com:inmanta/test.git", "master", 200),
         ("git://github.com/inmanta/test.git", "master", 200),

@@ -110,7 +110,7 @@ class EnvironmentService(protocol.ServerSlice):
     # do not overlap.
     environment_state_operation_lock: asyncio.Lock
     icon_regex: Pattern[str] = re.compile("^(image/png|image/jpeg|image/webp|image/svg\\+xml);(base64),(.+)$")
-    allowed_repository_url_schemes: Set[str] = frozenset({"https", "http", "ssh", "git", "ftp", "ftps"})
+    allowed_repository_url_schemes: Set[str] = frozenset({"https", "http", "ssh", "git+ssh", "ssh+git", "git", "ftp", "ftps"})
     # The scp-like syntax of git: [user@]host:path. Git only treats a value as scp-like when its first colon comes
     # before its first slash. Otherwise (e.g. /srv/repo:x) git treats it as a path on the local file system.
     scp_like_repository_url_regex: Pattern[str] = re.compile("^([^@/:]+@)?[^@/:]+:[^:].*$")
