@@ -305,17 +305,6 @@ class Scheduler:
 
         return range_to_anchor_target
 
-    def anchormap(
-        self, compiler: "Compiler", statements: Sequence["Statement"], blocks: Sequence["BasicBlock"]
-    ) -> Sequence[tuple[Location, Location]]:
-        """
-        This methode exists for backward compatibility with inmantals
-        """
-        range_to_anchor_target = self.get_anchormap(compiler, statements, blocks)
-        range_to_range = [(f, t.location) for f, t in range_to_anchor_target]
-
-        return range_to_range
-
     @staticmethod
     def _resolve_proxy(variable: VariableABC[object]) -> Optional[VariableABC[object]]:
         """Iteratively unwrap ResultVariableProxy chains to the underlying variable.

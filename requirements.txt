@@ -14,7 +14,7 @@ docstring-parser==0.18.0
 email-validator==2.4.0
 furo==2025.12.19
 graphviz==0.21
-inmanta-dev-dependencies==2.224.0
+inmanta-dev-dependencies==2.225.0
 inmanta-module-std
 inmanta-sphinx==2.4.0
 jinja2==3.1.6
@@ -44,9 +44,9 @@ sphinxcontrib.datatemplates==0.11.0
 sphinxcontrib-redoc==1.6.0
 sphinxcontrib-serializinghtml==2.0.0
 sphinx-design==0.8.0
-Sphinx-Substitution-Extensions==2026.10.9
+Sphinx-Substitution-Extensions==2026.12.12
 SQLAlchemy==2.1.10
-strawberry-graphql==0.345.3
+strawberry-graphql==0.345.4
 strawberry-sqlalchemy-mapper==0.9.0
 texttable==1.7.5
 time-machine==3.6.0

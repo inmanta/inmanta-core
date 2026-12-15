@@ -79,64 +79,6 @@ implement Test using a
     verify_anchor(23, 22, 23, 19)
 
 
-def test_anchors_basic_old(snippetcompiler):
-    """
-    this test verify that the old path to generate the Anchormap still works. This ensure that we remain
-    backward compatible with old Language servers.
-    """
-    snippetcompiler.setup_for_snippet(
-        """
-entity Test:
-    string a = "a"
-    string b
-end
-
-entity Test2 extends Test:
-    foo c
-end
-
-Test.relation [0:1] -- Test2.reverse [0:]
-
-typedef foo as string matching /^a+$/
-
-a = Test(b="xx")
-z = a.relation
-u = a.b
-
-implementation a for Test:
-
-end
-
-implement Test using a
-""",
-        autostd=False,
-    )
-    compiler = Compiler()
-    statements, blocks = compiler.compile()
-    sched = scheduler.Scheduler()
-    anchormap = sched.anchormap(compiler, statements, blocks)
-
-    assert len(anchormap) == 9
-    assert all(isinstance(item[0], Range) and isinstance(item[1], Range) for item in anchormap)
-
-    checkmap = {(r.lnr, r.start_char, r.end_char): t.lnr for r, t in anchormap}
-
-    def verify_anchor(flnr, s, e, tolnr):
-        assert checkmap[(flnr, s, e)] == tolnr
-
-    for f, t in sorted(anchormap, key=lambda x: x[0].lnr):
-        print("%s:%d -> %s" % (f, f.end_char, t))
-    verify_anchor(7, 22, 26, 2)
-    verify_anchor(8, 5, 8, 13)
-    verify_anchor(11, 1, 5, 2)
-    verify_anchor(11, 24, 29, 7)
-    verify_anchor(15, 5, 9, 2)
-    verify_anchor(15, 10, 11, 4)
-    verify_anchor(19, 22, 26, 2)
-    verify_anchor(23, 11, 15, 2)
-    verify_anchor(23, 22, 23, 19)
-
-
 def test_anchors_two(snippetcompiler):
     snippetcompiler.setup_for_snippet(
         """
@@ -339,13 +281,13 @@ def test_constructor_with_inferred_namespace(snippetcompiler):
     statements, blocks = compiler.compile()
     sched = scheduler.Scheduler()
 
-    anchormap = sched.anchormap(compiler, statements, blocks)
+    anchormap = sched.get_anchormap(compiler, statements, blocks)
     assert len(anchormap) == 5
     range_source = Range(os.path.join(snippetcompiler.project_dir, "main.cf"), 9, 16, 9, 20)
     target_path = os.path.join(module.Project.get().modules["tests"].model_dir, "_init.cf")
     range_target = Range(target_path, 1, 8, 1, 12)
 
-    assert (range_source, range_target) in anchormap
+    assert any(source == range_source and target.location == range_target for source, target in anchormap)
 
 
 def test_constructor_renamed_namespace(snippetcompiler):
@@ -372,13 +314,13 @@ def test_constructor_renamed_namespace(snippetcompiler):
     statements, blocks = compiler.compile()
     sched = scheduler.Scheduler()
 
-    anchormap = sched.anchormap(compiler, statements, blocks)
+    anchormap = sched.get_anchormap(compiler, statements, blocks)
     assert len(anchormap) == 5
     range_source = Range(os.path.join(snippetcompiler.project_dir, "main.cf"), 9, 16, 9, 23)
     target_path = os.path.join(module.Project.get().modules["tests"].model_dir, "subpack", "submod.cf")
     range_target = Range(target_path, 1, 8, 1, 12)
 
-    assert (range_source, range_target) in anchormap
+    assert any(source == range_source and target.location == range_target for source, target in anchormap)
 
 
 def test_project_loader_dynamic_modules(snippetcompiler, modules_v2_dir: str):
