@@ -54,7 +54,7 @@ import inmanta.protocol
 import inmanta.types
 from crontab import CronTab
 from inmanta import const, resources, util
-from inmanta.const import APILIMIT, AgentStatus, ResourceState
+from inmanta.const import AgentStatus, ResourceState
 from inmanta.data import schema
 from inmanta.db.repository.code import CodeRepository
 from inmanta.deploy import state
@@ -116,6 +116,7 @@ else:
     __getattr__ = deprecated_import_location(__name__, {"LogLine": "inmanta.dto.log"})
 
 DBLIMIT = 100000
+APILIMIT = 1000
 
 
 def validate_api_limit(limit: int | None) -> int:
