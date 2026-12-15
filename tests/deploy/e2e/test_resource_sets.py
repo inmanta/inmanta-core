@@ -2404,6 +2404,42 @@ async def test_cross_resource_set_requires_rejected(
     assert result.result["message"] == expected_error
 
 
+async def test_remove_resource_required_in_older_version(server, client, environment, clienthelper) -> None:
+    """
+    Verify that a partial export can remove a resource that is only required by a resource of an older version, and not
+    by any resource of the version the partial export is based on.
+
+    Initial state: version 1 has a1 requiring b2. Version 2, the base version, is a partial export that drops this
+    requires relationship. The resource set of a1 in version 1 still exists, because version 1 is retained.
+    Action: a partial export removes b2.
+    Expected end state: the partial export is accepted and the resulting model no longer contains b2.
+    """
+    result = await export_initial_model_and_partial_export(
+        client,
+        environment,
+        clienthelper,
+        initial_model=[SHARED, A1_REQUIRES_B2_AND_SHARED, B1_REQUIRES_SHARED, B2],
+        partial_export=[SHARED, A1_REQUIRES_SHARED],
+        removed_resource_sets=[],
+    )
+    assert result.code == 200, result.result
+
+    partial_export = [SHARED, B1_REQUIRES_SHARED]
+    result = await client.put_partial(
+        tid=environment,
+        resources=[res.to_resource_dict() for res in partial_export],
+        resource_state={},
+        unknowns=[],
+        version_info=None,
+        resource_sets=get_resource_id_to_non_shared_resource_set(partial_export),
+        module_version_info={},
+    )
+    assert result.code == 200, result.result
+    assert await get_resources_in_model_version(uuid.UUID(environment), result.result["data"]) == {
+        res.key: res for res in [SHARED, A1_REQUIRES_SHARED, B1_REQUIRES_SHARED]
+    }
+
+
 async def test_cross_resource_set_requires_undefined_propagation(
     server, client, environment, clienthelper, agent, resource_container
 ) -> None:

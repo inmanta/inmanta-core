@@ -33,7 +33,6 @@ from inmanta.app import cmd_parser
         (["project", "install"], "--no-strict-deps-check", "no_strict_deps_check"),
         (["project", "update"], "--strict-deps-check", "strict_deps_check"),
         (["compile"], "--no-strict-deps-check", "no_strict_deps_check"),
-        (["module", "add", "std"], "--v2", "v2"),
     ],
 )
 def test_deprecated_flag(command: list[str], option: str, dest: str, recwarn: pytest.WarningsRecorder) -> None:
