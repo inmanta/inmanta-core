@@ -1,6 +1,5 @@
 description: >
-  Fixed the list of discovered resources skipping resources when it is sorted on agent, resource type or resource id
-  value and spans several pages. Resources with the same value are listed in order of their resource id.
+  Fixed the paging of discovered resources when sorting on agent, resource type or resource id value.
 issue-nr: 11357
 change-type: patch
 destination-branches: [master, iso9, iso8]
