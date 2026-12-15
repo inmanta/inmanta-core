@@ -1,8 +1,0 @@
-description: >-
-  The `first` and `last` arguments of the GraphQL `environments`, `notifications` and `resources` queries accept at
-  most 1000 results. A query that asks for more returns an error.
-issue-nr: 11162
-change-type: major
-destination-branches: [master]
-sections:
-  upgrade-note: "{{description}}"

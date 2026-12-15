@@ -44,8 +44,8 @@ import inmanta.ast.export as ast_export
 import inmanta.util
 import utils
 from inmanta import config, const, data
-from inmanta.const import INMANTA_LAST_COMPILE_MARKER, INMANTA_REMOVED_SET_ID, ParameterSource
-from inmanta.data import APILIMIT, Compile, Report
+from inmanta.const import APILIMIT, INMANTA_LAST_COMPILE_MARKER, INMANTA_REMOVED_SET_ID, ParameterSource
+from inmanta.data import Compile, Report
 from inmanta.dto import compile as dto_compile
 from inmanta.dto import environment as dto_environment
 from inmanta.dto.install import PipConfig

@@ -33,8 +33,8 @@ import inmanta.exceptions
 import inmanta.graphql.exceptions
 import inmanta.util
 from inmanta import const, data
-from inmanta.const import ResourceState
-from inmanta.data import APILIMIT, AVAILABLE_VERSIONS_TO_KEEP, InvalidSort, ResourcePersistentState, RowLockMode
+from inmanta.const import APILIMIT, ResourceState
+from inmanta.data import AVAILABLE_VERSIONS_TO_KEEP, InvalidSort, ResourcePersistentState, RowLockMode
 from inmanta.data.dataview import DesiredStateVersionView
 from inmanta.db.repository.code import CodeRepository, ModulePin
 from inmanta.dto.agent import AgentName
@@ -442,7 +442,7 @@ class OrchestrationService(protocol.ServerSlice):
 
         if start is None or limit is None:
             start = 0
-            limit = data.APILIMIT
+            limit = APILIMIT
 
         limit = data.validate_api_limit(limit)
 
