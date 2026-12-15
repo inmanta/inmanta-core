@@ -295,30 +295,42 @@ async def test_roles_in_default_policy(server) -> None:
 )
 @pytest.mark.parametrize("api_version", [1, 2])
 @pytest.mark.parametrize(
-    "role, is_admin, env_scoped_token, expected_modify_env_response_code, expected_settings_set_response_code",
+    "repository, branch",
     [
-        ("environment-admin", False, False, 200, 200),
-        ("environment-expert-admin", False, False, 200, 200),
-        (None, True, False, 200, 200),
-        (None, False, True, 403, 403),
-        ("environment-admin", False, True, 403, 200),
-        ("environment-expert-admin", False, True, 403, 200),
-        (None, True, True, 403, 200),
+        ("https://github.com/inmanta/other-project.git", "master"),
+        ("https://github.com/inmanta/other-project.git", None),
+        (None, "master"),
+    ],
+)
+@pytest.mark.parametrize(
+    "role, is_admin, env_scoped_token, expected_modify_repo_or_branch_response_code, expected_modify_name_response_code,"
+    " expected_settings_set_response_code",
+    [
+        ("environment-admin", False, False, 200, 200, 200),
+        ("environment-expert-admin", False, False, 200, 200, 200),
+        (None, True, False, 200, 200, 200),
+        (None, False, True, 403, 403, 403),
+        ("environment-admin", False, True, 403, 200, 200),
+        ("environment-expert-admin", False, True, 403, 200, 200),
+        (None, True, True, 403, 200, 200),
     ],
 )
 async def test_default_policy_env_scoped_token_modify_environment(
     server,
     api_version: int,
+    repository: str | None,
+    branch: str | None,
     role: str | None,
     is_admin: bool,
     env_scoped_token: bool,
-    expected_modify_env_response_code: int,
+    expected_modify_repo_or_branch_response_code: int,
+    expected_modify_name_response_code: int,
     expected_settings_set_response_code: int,
 ) -> None:
     """
-    Verify that the default policy doesn't allow environment-scoped tokens to modify an environment, even when the
-    token has a role or the global admin claim that grants that permission, while the other permissions of that token
-    are not affected.
+    Verify that the default policy doesn't allow environment-scoped tokens to modify the repository or branch of an
+    environment, even when the token has a role or the global admin claim that grants that permission, while the other
+    permissions of that token, including modifying the name of the environment, are not affected.
     """
     global_admin_client = utils.get_auth_client(env_to_role_dct={}, is_admin=True, client_types=[const.ClientType.api])
     result = await global_admin_client.project_create(name="test")
@@ -335,12 +347,12 @@ async def test_default_policy_env_scoped_token_modify_environment(
         environment=env_id if env_scoped_token else None,
     )
 
-    repository = "https://github.com/inmanta/other-project.git"
-    if api_version == 1:
-        result = await client.modify_environment(id=env_id, name="test", repository=repository, branch="master")
-    else:
-        result = await client.environment_modify(id=env_id, name="test", repository=repository, branch="master")
-    assert result.code == expected_modify_env_response_code, result.result
+    modify_environment = client.modify_environment if api_version == 1 else client.environment_modify
+    result = await modify_environment(id=env_id, name="test", repository=repository, branch=branch)
+    assert result.code == expected_modify_repo_or_branch_response_code, result.result
+
+    result = await modify_environment(id=env_id, name="renamed")
+    assert result.code == expected_modify_name_response_code, result.result
 
     result = await client.environment_settings_set(tid=env_id, id=data.AUTO_DEPLOY, value=True)
     assert result.code == expected_settings_set_response_code, result.result

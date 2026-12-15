@@ -169,7 +169,8 @@ def create_environment(
 @method(path="/environment/<id>", operation="POST", client_types=[const.ClientType.api])
 def modify_environment(id: uuid.UUID, name: str, repository: Optional[str] = None, branch: Optional[str] = None):
     """
-    Modify the given environment. The default access policy refuses this call for environment-scoped tokens.
+    Modify the given environment. The default access policy refuses environment-scoped tokens when the repository or
+    branch parameter is set.
 
     :param id: The id of the environment to modify.
     :param name: The new name for the environment.
