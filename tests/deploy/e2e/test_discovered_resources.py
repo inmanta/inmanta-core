@@ -432,8 +432,9 @@ async def test_discovered_resource_get_paging(server, client, agent, environment
 )
 async def test_discovered_resource_paging_on_shared_values(server, client, agent, environment, sort, expected_order):
     """
-    Page through discovered resources sorted on a column that several resources share. Every resource is returned once,
-    in a fixed order: resources with the same sort value are ordered on their id.
+    Page through discovered resources sorted on a column that several resources share, forward with the next links and
+    back with the prev links. Every resource is returned once, in a fixed order: resources with the same sort value are
+    ordered on their id.
     """
     discovery_resource_id = "test::DiscoveryResource[agent1,key=key]"
     agents = {"a": "agent1", "b": "agent1", "c": "agent1", "d": "agent2", "e": "agent2"}
@@ -448,25 +449,34 @@ async def test_discovered_resource_paging_on_shared_values(server, client, agent
     ]
     await agent._client.discovered_resource_create_batch(environment, resources).value()
 
+    http_client = AsyncHTTPClient()
+    base_url = f"http://localhost:{config.server_bind_port.get()}"
+
+    async def get_page(link: str) -> tuple[list[str], dict[str, int], dict[str, str]]:
+        response = await http_client.fetch(HTTPRequest(url=f"{base_url}{link}", headers={"X-Inmanta-tid": environment}))
+        body = json.loads(response.body.decode("utf-8"))
+        return [r["discovered_resource_id"] for r in body["data"]], body["metadata"], body["links"]
+
     result = await client.discovered_resources_get_batch(environment, limit=2, sort=sort)
     assert result.code == 200
     pages = [[r["discovered_resource_id"] for r in result.result["data"]]]
     links = result.result["links"]
     assert result.result["metadata"] == {"total": 5, "before": 0, "after": 3, "page_size": 2}
 
-    http_client = AsyncHTTPClient()
-    base_url = f"http://localhost:{config.server_bind_port.get()}"
     while "next" in links:
         assert len(pages) < 3, f"Paging doesn't end: {pages}"
-        response = await http_client.fetch(
-            HTTPRequest(url=f"{base_url}{links['next']}", headers={"X-Inmanta-tid": environment})
-        )
-        body = json.loads(response.body.decode("utf-8"))
-        assert body["metadata"]["before"] == 2 * len(pages)
-        pages.append([r["discovered_resource_id"] for r in body["data"]])
-        links = body["links"]
+        page, metadata, links = await get_page(links["next"])
+        assert metadata["before"] == 2 * len(pages)
+        pages.append(page)
 
     assert [rid for page in pages for rid in page] == [f"test::Resource[{agents[key]},key={key}]" for key in expected_order]
+
+    # Back to the first page with the prev links
+    for index in reversed(range(len(pages) - 1)):
+        page, metadata, links = await get_page(links["prev"])
+        assert page == pages[index]
+        assert metadata["before"] == 2 * index
+    assert links.get("prev") is None
 
 
 async def test_discovery_resource_bad_res_id(server, client, agent, environment):
