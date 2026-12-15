@@ -26,10 +26,11 @@ default allow := false
 
 ### General rules ###
 
-# Every user can change their own password
+# Every user can change their own password, using a token that is not scoped to an environment.
 allow if {
     input.request.endpoint_id == "PATCH /api/v2/user/<username>/password"
     input.token.sub == input.request.parameters.username
+    not input.token["urn:inmanta:env"]
 }
 
 # Label for the endpoints that expose support archives. These archives contain server-wide

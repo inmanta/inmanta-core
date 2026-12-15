@@ -158,7 +158,7 @@ The default policy makes the following assumptions about the content of the acce
 A token created using the ``POST /api/v1/environment_auth`` or the ``POST /api/v2/environment_auth`` endpoint is scoped to
 an environment (``urn:inmanta:env`` claim) and carries the roles its creator has in that environment and the
 ``urn:inmanta:is_admin`` claim of its creator. The default policy only grants this token role-based or global admin access on
-that environment.
+that environment. An environment-scoped token can never be used to change the password of a user.
 
 
 Integration with database authentication

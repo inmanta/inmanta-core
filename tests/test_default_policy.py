@@ -191,6 +191,63 @@ async def test_default_policy_change_password(server, client) -> None:
         )
     ],
 )
+@pytest.mark.parametrize(
+    "environment_scoped,sub,is_admin,expected_response_code",
+    [
+        (False, "user1", False, 200),
+        (True, "user1", False, 403),
+        (False, None, True, 200),
+        (True, None, True, 403),
+    ],
+)
+async def test_default_policy_change_password_environment_scoped_token(
+    server, environment_scoped: bool, sub: str | None, is_admin: bool, expected_response_code: int
+) -> None:
+    """
+    Verify that the default policy only allows changing the password of a user using a token that is not scoped
+    to an environment, both for the user itself and for a global admin.
+    """
+    user = data.User(
+        username="user1",
+        password_hash=nacl.pwhash.str("password".encode()).decode(),
+        auth_method=AuthMethod.database,
+    )
+    await user.insert()
+
+    global_admin_client = utils.get_auth_client(env_to_role_dct={}, is_admin=True)
+    result = await global_admin_client.project_create(name="test")
+    assert result.code == 200
+    project_id = result.result["data"]["id"]
+    result = await global_admin_client.environment_create(project_id=project_id, name="test")
+    assert result.code == 200
+    env_id = result.result["data"]["id"]
+
+    custom_claims: dict[str, str | bool] = {const.INMANTA_IS_ADMIN_URN: is_admin}
+    if sub is not None:
+        custom_claims["sub"] = sub
+    token = auth.encode_token(
+        client_types=[const.ClientType.api.value],
+        environment=env_id if environment_scoped else None,
+        custom_claims=custom_claims,
+    )
+    config.Config.set("client_rest_transport", "token", token)
+    token_client = endpoints.Client("client")
+
+    result = await token_client.set_password(username="user1", password="Str0ng-Pass!", current_password="password")
+    assert result.code == expected_response_code
+
+
+@pytest.mark.parametrize("enable_auth", [True])
+@pytest.mark.parametrize("authentication_method", [AuthMethod.database])
+@pytest.mark.parametrize("authorization_provider", [AuthorizationProviderName.policy_engine])
+@pytest.mark.parametrize(
+    "access_policy",
+    [
+        utils.read_file(
+            os.path.join(os.path.dirname(__file__), "..", "src", "inmanta", "protocol", "auth", "default_policy.rego")
+        )
+    ],
+)
 async def test_default_policy_create_token(server) -> None:
     """
     Verify that users can only create tokens for the environment they are authorized for.
