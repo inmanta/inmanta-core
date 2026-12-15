@@ -57,10 +57,10 @@ contextual lexer. The LALR tables are built once per process.
   as `map_lookup`, not `index_lookup`. The grammar has an explicit `attr_ref "[" operand "]"`
   alternative in `map_lookup` to handle this.
 
-- **Filtered keyword terminals**: Keyword terminals that carry no information are named with a
-  `_` prefix (e.g. `_TYPEDEF`, `_AS`, `_END`) so Lark leaves them out of the transformer
-  arguments. `FOR` and `IF` are kept because their token is the source position of the
-  enclosing statement.
+- **Inline keywords**: Keywords that carry no information are written inline in the rules
+  (e.g. `"typedef"`, `"as"`, `"end"`), so Lark leaves them out of the transformer arguments.
+  Keywords the transformer needs are named terminals, e.g. `FOR` and `IF`, whose token is the
+  source position of the enclosing statement.
 
 - **Transparent rules**: Intermediate rules are marked `?` (e.g. `?statement`, `?operand`,
   `?relation`) so Lark inlines a single child instead of creating a tree node for it.

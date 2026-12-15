@@ -35,7 +35,7 @@ body: top_stmt*
 
 // ===== IMPORTS =====
 import_stmt: IMPORT ns_ref                -> import_ns
-           | IMPORT ns_ref _AS ID         -> import_as
+           | IMPORT ns_ref "as" ID         -> import_as
 
 // ===== STATEMENTS =====
 ?statement: assign
@@ -48,29 +48,29 @@ stmt_list: statement*
 assign: var_ref "=" operand              -> assign_eq
       | var_ref PEQ operand             -> assign_plus_eq
 
-for_stmt: FOR ID IN operand ":" stmt_list _END
+for_stmt: FOR ID IN operand ":" stmt_list "end"
 
 // if_stmt receives the IF token so the transformer can use its position directly.
-if_stmt: IF if_body _END
+if_stmt: IF if_body "end"
 
 if_body: expression ":" stmt_list if_next
 
 if_next:                                 -> if_next_empty
-       | _ELSE ":" stmt_list            -> if_next_else
-       | _ELIF if_body                  -> if_next_elif
+       | "else" ":" stmt_list            -> if_next_else
+       | "elif" if_body                  -> if_next_elif
 
 ?operand: expression
 
 // ===== ENTITY DEFINITIONS =====
 entity_def: ENTITY CID ":" entity_body_outer                                    -> entity_def
-          | ENTITY CID _EXTENDS class_ref_list ":" entity_body_outer            -> entity_def_extends
+          | ENTITY CID "extends" class_ref_list ":" entity_body_outer            -> entity_def_extends
           | ENTITY ID ":" entity_body_outer                                      -> entity_def_err
-          | ENTITY ID _EXTENDS class_ref_list ":" entity_body_outer             -> entity_def_err
+          | ENTITY ID "extends" class_ref_list ":" entity_body_outer             -> entity_def_err
 
-entity_body_outer: MLS entity_body _END                                         -> entity_body_outer_mls
-                 | entity_body _END                                             -> entity_body_outer_plain
-                 | MLS _END                                                     -> entity_body_outer_mls_only
-                 | _END                                                         -> entity_body_outer_empty
+entity_body_outer: MLS entity_body "end"                                         -> entity_body_outer_mls
+                 | entity_body "end"                                             -> entity_body_outer_plain
+                 | MLS "end"                                                     -> entity_body_outer_mls_only
+                 | "end"                                                         -> entity_body_outer_empty
 
 entity_body: attr+
 
@@ -89,11 +89,11 @@ attr_type_opt: attr_type_multi "?"                                              
 attr: attr_type ID                                                               -> attr_simple
     | attr_type ID "=" constant                                                  -> attr_cte
     | attr_type ID "=" constant_list                                             -> attr_cte
-    | attr_type ID "=" _UNDEF                                                    -> attr_undef
+    | attr_type ID "=" "undef"                                                    -> attr_undef
     | attr_type CID                                                              -> attr_err
     | attr_type CID "=" constant                                                 -> attr_err
     | attr_type CID "=" constant_list                                            -> attr_err
-    | attr_type CID "=" _UNDEF                                                   -> attr_err
+    | attr_type CID "=" "undef"                                                   -> attr_err
     | DICT ID                                                                    -> attr_dict
     | DICT ID "=" map_def                                                        -> attr_list_dict
     | DICT ID "=" NULL                                                           -> attr_list_dict_null_err
@@ -108,15 +108,15 @@ attr: attr_type ID                                                              
     | DICT "?" CID "=" NULL                                                      -> attr_dict_err
 
 // ===== IMPLEMENT =====
-implement_def: IMPLEMENT class_ref _USING implement_ns_list                      -> implement_def_simple
-             | IMPLEMENT class_ref _USING implement_ns_list MLS                 -> implement_def_comment
-             | IMPLEMENT class_ref _USING implement_ns_list _WHEN expression    -> implement_def_when
-             | IMPLEMENT class_ref _USING implement_ns_list _WHEN expression MLS -> implement_def_when_comment
+implement_def: IMPLEMENT class_ref "using" implement_ns_list                      -> implement_def_simple
+             | IMPLEMENT class_ref "using" implement_ns_list MLS                 -> implement_def_comment
+             | IMPLEMENT class_ref "using" implement_ns_list "when" expression    -> implement_def_when
+             | IMPLEMENT class_ref "using" implement_ns_list "when" expression MLS -> implement_def_when_comment
 
 implement_ns_list: implement_ns_item ("," implement_ns_item)*
 
 implement_ns_item: ns_ref                                                        -> impl_ns_ref
-                 | _PARENTS                                                      -> impl_parents
+                 | "parents"                                                      -> impl_parents
 
 // ===== IMPLEMENTATION DEFINITION =====
 // Use an intermediate impl_header rule to eagerly consume the optional doc comment.
@@ -125,7 +125,7 @@ implement_ns_item: ns_ref                                                       
 impl_header:                                                                     -> impl_header_plain
            | MLS                                                                 -> impl_header_doc
 
-implementation_def: IMPLEMENTATION ID FOR class_ref ":" impl_header stmt_list _END -> implementation_def
+implementation_def: IMPLEMENTATION ID FOR class_ref ":" impl_header stmt_list "end" -> implementation_def
 
 // ===== RELATION =====
 ?relation: relation_def MLS                                                      -> relation_comment
@@ -147,9 +147,9 @@ multi: "[" INT "]"                                                              
 ?typedef: typedef_inner MLS                                                      -> typedef_comment
         | typedef_inner
 
-typedef_inner: _TYPEDEF ID _AS ns_ref _MATCHING expression                      -> typedef_matching
-             | _TYPEDEF ID _AS ns_ref REGEX                                     -> typedef_regex
-             | _TYPEDEF CID _AS constructor                                      -> typedef_cls_err
+typedef_inner: "typedef" ID "as" ns_ref "matching" expression                      -> typedef_matching
+             | "typedef" ID "as" ns_ref REGEX                                     -> typedef_regex
+             | "typedef" CID "as" constructor                                      -> typedef_cls_err
 
 // ===== INDEX =====
 index: INDEX class_ref "(" id_list ")"
@@ -173,9 +173,9 @@ id_list: ID ("," ID)*
     | NOT not_expr                                                               -> not_expr
 
 ?is_defined_expr: cmp_expr
-    | attr_ref IS _DEFINED                                                       -> is_defined_attr
-    | ID IS _DEFINED                                                             -> is_defined_id
-    | map_lookup IS _DEFINED                                                     -> is_defined_map
+    | attr_ref IS "defined"                                                       -> is_defined_attr
+    | ID IS "defined"                                                             -> is_defined_id
+    | map_lookup IS "defined"                                                     -> is_defined_map
 
 ?cmp_expr: in_expr
     | cmp_expr CMP_OP in_expr                                                    -> cmp_expr
@@ -317,19 +317,12 @@ constants: constant ("," constant)* ","?
 // Keywords. ID matches them too: the lexer matches the longest ID and turns it into a keyword only when the
 // whole ID is one, so "int_value" and "in-use" stay identifiers.
 // Terminals beginning with _ are automatically filtered from the parse tree by Lark.
-_TYPEDEF: "typedef"
-_AS: "as"
 ENTITY: "entity"
-_EXTENDS: "extends"
-_END: "end"
 IN: "in"
 IMPLEMENTATION: "implementation"
 FOR: "for"
-_MATCHING: "matching"
 INDEX: "index"
 IMPLEMENT: "implement"
-_USING: "using"
-_WHEN: "when"
 AND: "and"
 OR: "or"
 NOT: "not"
@@ -337,17 +330,12 @@ TRUE: "true"
 FALSE: "false"
 IMPORT: "import"
 IS: "is"
-_DEFINED: "defined"
 DICT: "dict"
 NULL: "null"
-_UNDEF: "undef"
-_PARENTS: "parents"
 IF: "if"
-_ELSE: "else"
-_ELIF: "elif"
 
 // REGEX terminal: matches "matching <whitespace> /regex/"
-// Priority 3 so it is tried before the _MATCHING keyword
+// Priority 3 so it is tried before the "matching" keyword
 REGEX.3: /matching[ \t\r\n]+\/(?:[^\/\\\n]|\\.)+\//
 
 // Multi-character operators (defined before single-char to ensure correct matching)

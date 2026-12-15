@@ -67,23 +67,23 @@ LOGGER = logging.getLogger(__name__)
 
 # ---- Grammar loading ----
 
-_GRAMMAR_FILE = os.path.join(os.path.dirname(__file__), "inmanta.lark")
+GRAMMAR_FILE = os.path.join(os.path.dirname(__file__), "inmanta.lark")
 
-with open(_GRAMMAR_FILE, encoding="utf-8") as _f:
-    _GRAMMAR = _f.read()
+with open(GRAMMAR_FILE, encoding="utf-8") as fh:
+    GRAMMAR = fh.read()
 
 # Singleton parser: the LALR tables are built once per process.
-_lark_parser: Optional[Lark] = None
+cached_parser: Optional[Lark] = None
 
 cache_manager = CacheManager("lark")
 
 
-def _get_parser() -> Lark:
+def get_parser() -> Lark:
     """Return the singleton parser, building it on first use."""
-    global _lark_parser
-    if _lark_parser is None:
-        _lark_parser = Lark(_GRAMMAR, parser="lalr", maybe_placeholders=False)
-    return _lark_parser
+    global cached_parser
+    if cached_parser is None:
+        cached_parser = Lark(GRAMMAR, parser="lalr", maybe_placeholders=False)
+    return cached_parser
 
 
 def attach_to_project(project_dir: str) -> None:
@@ -98,15 +98,15 @@ def detach_from_project() -> None:
 # Set of reserved keywords – used to reject keywords used as identifiers.
 # Lark's contextual lexer matches keywords as ID when ID is valid in the grammar,
 # so we must validate at the transformer level.
-_RESERVED_KEYWORDS: frozenset[str] = frozenset(RESERVED_KEYWORDS)
-_RESERVED_KEYWORDS_UPPER: frozenset[str] = frozenset(k.upper() for k in _RESERVED_KEYWORDS)
+RESERVED_KEYWORD_SET: frozenset[str] = frozenset(RESERVED_KEYWORDS)
+RESERVED_KEYWORDS_UPPER: frozenset[str] = frozenset(k.upper() for k in RESERVED_KEYWORD_SET)
 
 
 # ---- Helper dataclasses (internal to transformer) ----
 
 
 @dataclass(slots=True)
-class _ForClause:
+class ForClause:
     """Internal: represents a 'for ID in expression' clause in a list comprehension.
 
     Kept as a dataclass (not NamedTuple) because .guard is set after construction.
@@ -117,20 +117,20 @@ class _ForClause:
     guard: Optional[ExpressionStatement] = None
 
 
-class _GuardClause(NamedTuple):
+class GuardClause(NamedTuple):
     """Internal: represents an 'if expression' clause in a list comprehension."""
 
     condition: ExpressionStatement
 
 
-class _ImplementNsItem(NamedTuple):
+class ImplementNsItem(NamedTuple):
     """Internal: one item in an implement using ... list."""
 
     inherit_parents: bool
     ns_ref: Optional[LocatableString]  # None when inherit_parents is True
 
 
-class _ParamListElement(NamedTuple):
+class ParamListElement(NamedTuple):
     """Internal: one element in a param_list (for constructors / index lookups)."""
 
     key: Optional[LocatableString]  # None for wrapped_kwargs
@@ -138,7 +138,7 @@ class _ParamListElement(NamedTuple):
     wrapped_kwargs: Optional[WrappedKwargs] = None
 
 
-class _FunctionParamElement(NamedTuple):
+class FunctionParamElement(NamedTuple):
     """Internal: one element in a function_param_list."""
 
     arg: Optional[ExpressionStatement] = None
@@ -150,7 +150,7 @@ class _FunctionParamElement(NamedTuple):
 # ---- String decoding ----
 
 
-_ESCAPE_MAP: dict[str, str] = {
+ESCAPE_MAP: dict[str, str] = {
     "\\": "\\",
     "'": "'",
     '"': '"',
@@ -165,10 +165,10 @@ _ESCAPE_MAP: dict[str, str] = {
 
 # Order matters: octal (\ooo) and line-continuation (\<newline>) are matched before the
 # single-character catch-all. Octal digits \0-\7 (1-3) decode like Python, so "\033" is ESC.
-_ESCAPE_RE = re.compile(r"\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2}|[0-7]{1,3}|\r?\n|.)")
+ESCAPE_RE = re.compile(r"\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2}|[0-7]{1,3}|\r?\n|.)")
 
 
-def _safe_decode(raw: str, warning_msg: str, location: Location) -> str:
+def safe_decode(raw: str, warning_msg: str, location: Location) -> str:
     """
     Decode backslash escape sequences in a string, raising ParserWarning for invalid escapes.
 
@@ -185,10 +185,10 @@ def _safe_decode(raw: str, warning_msg: str, location: Location) -> str:
         return raw
     has_invalid = False
 
-    def _replace(m: re.Match[str]) -> str:
+    def replace(m: re.Match[str]) -> str:
         nonlocal has_invalid
         ch = m.group(1)
-        replacement = _ESCAPE_MAP.get(ch)
+        replacement = ESCAPE_MAP.get(ch)
         if replacement is not None:
             return replacement
         if len(ch) > 1 and ch[0] in ("u", "U", "x"):
@@ -201,7 +201,7 @@ def _safe_decode(raw: str, warning_msg: str, location: Location) -> str:
         has_invalid = True
         return m.group(0)
 
-    value = _ESCAPE_RE.sub(_replace, raw)
+    value = ESCAPE_RE.sub(replace, raw)
     if has_invalid:
         warnings.warn(ParserWarning(location=location, msg=warning_msg, value=value))
     return value
@@ -225,6 +225,8 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         super().__init__()
         self.file = tfile
         self.namespace = namespace
+
+    # Helpers start with _: the class-level v_args skips those, and Lark never takes them for rule callbacks.
 
     # ---- Position helpers ----
 
@@ -275,7 +277,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         We enforce keyword rejection here to produce clear error messages.
         """
         value = str(token)
-        if value in _RESERVED_KEYWORDS:
+        if value in RESERVED_KEYWORD_SET:
             r = self._range(token)
             raise ParserException(r, value, f"invalid identifier, {value} is a reserved keyword")
 
@@ -433,7 +435,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         line = token.line or 1
         col = token.column or 1
         loc = Location(self.file, line)
-        decoded = _safe_decode(content, "Invalid escape sequence in multi-line string.", loc)
+        decoded = safe_decode(content, "Invalid escape sequence in multi-line string.", loc)
         # Calculate end position
         lines = raw.split("\n")
         end_line = line + len(lines) - 1
@@ -616,16 +618,16 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         self._attach(result, self._loc(impl_token), impl_token.start_pos or 0)
         return result
 
-    def implement_ns_list(self, *items: _ImplementNsItem) -> tuple[bool, list[LocatableString]]:
+    def implement_ns_list(self, *items: ImplementNsItem) -> tuple[bool, list[LocatableString]]:
         has_parents = any(item.inherit_parents for item in items)
         ns_refs = [item.ns_ref for item in items if not item.inherit_parents and item.ns_ref is not None]
         return (has_parents, ns_refs)
 
-    def impl_ns_ref(self, ns_ref: LocatableString) -> _ImplementNsItem:
-        return _ImplementNsItem(inherit_parents=False, ns_ref=ns_ref)
+    def impl_ns_ref(self, ns_ref: LocatableString) -> ImplementNsItem:
+        return ImplementNsItem(inherit_parents=False, ns_ref=ns_ref)
 
-    def impl_parents(self) -> _ImplementNsItem:
-        return _ImplementNsItem(inherit_parents=True, ns_ref=None)
+    def impl_parents(self) -> ImplementNsItem:
+        return ImplementNsItem(inherit_parents=True, ns_ref=None)
 
     # ---- Implementation definition ----
 
@@ -644,7 +646,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         docstr: Optional[LocatableString],
         stmts: list[DynamicStatement],
     ) -> DefineImplementation:
-        # Grammar: IMPLEMENTATION ID FOR class_ref ":" impl_header stmt_list _END
+        # Grammar: IMPLEMENTATION ID FOR class_ref ":" impl_header stmt_list "end"
         # ":" is anonymous => filtered
         self._validate_id(id_token)
         id_ls = self._locatable(id_token)
@@ -938,7 +940,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
 
     # ---- Constructors and function calls ----
 
-    def constructor(self, class_ref: LocatableString, params: Sequence[_ParamListElement]) -> Constructor:
+    def constructor(self, class_ref: LocatableString, params: Sequence[ParamListElement]) -> Constructor:
         # "(" and ")" are anonymous => filtered
         kwargs: list[tuple[LocatableString, ExpressionStatement]] = [
             (e.key, e.value) for e in params if e.key is not None  # type: ignore[misc]
@@ -947,7 +949,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         result = Constructor(class_ref, kwargs, wrapped, Location(self.file, class_ref.location.lnr), self.namespace)
         return result
 
-    def function_call(self, ns_ref: LocatableString, fparams: Sequence[_FunctionParamElement]) -> FunctionCall:
+    def function_call(self, ns_ref: LocatableString, fparams: Sequence[FunctionParamElement]) -> FunctionCall:
         # "(" and ")" are anonymous => filtered
         args = [e.arg for e in fparams if e.arg is not None]
         kwargs: list[tuple[LocatableString, ExpressionStatement]] = [
@@ -957,12 +959,12 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         result = FunctionCall(ns_ref, args, kwargs, wrapped, self.namespace)
         return result
 
-    def function_call_err_dot(self, attr_ref: AttributeReference, _fparams: Sequence[_FunctionParamElement]) -> NoReturn:
+    def function_call_err_dot(self, attr_ref: AttributeReference, _fparams: Sequence[FunctionParamElement]) -> NoReturn:
         raise InvalidNamespaceAccess(attr_ref.locatable_name)
 
     # ---- Index lookup ----
 
-    def index_lookup_class(self, class_ref: LocatableString, params: Sequence[_ParamListElement]) -> IndexLookup:
+    def index_lookup_class(self, class_ref: LocatableString, params: Sequence[ParamListElement]) -> IndexLookup:
         # "[" and "]" are anonymous => filtered
         kwargs: list[tuple[LocatableString, ExpressionStatement]] = [
             (e.key, e.value) for e in params if e.key is not None  # type: ignore[misc]
@@ -973,7 +975,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         result.namespace = self.namespace
         return result
 
-    def index_lookup_attr(self, attr_ref: AttributeReference, params: Sequence[_ParamListElement]) -> ShortIndexLookup:
+    def index_lookup_attr(self, attr_ref: AttributeReference, params: Sequence[ParamListElement]) -> ShortIndexLookup:
         # "[" and "]" are anonymous => filtered
         kwargs: list[tuple[LocatableString, ExpressionStatement]] = [
             (e.key, e.value) for e in params if e.key is not None  # type: ignore[misc]
@@ -999,11 +1001,11 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
     def list_comprehension(
         self,
         value_expr: ExpressionStatement,
-        *clauses: Union[_ForClause, _GuardClause],
+        *clauses: Union[ForClause, GuardClause],
     ) -> ExpressionStatement:
         # "[" and "]" are anonymous => filtered
-        for_clauses = [item for item in clauses if isinstance(item, _ForClause)]
-        guard_clauses = [item.condition for item in clauses if isinstance(item, _GuardClause)]
+        for_clauses = [item for item in clauses if isinstance(item, ForClause)]
+        guard_clauses = [item.condition for item in clauses if isinstance(item, GuardClause)]
 
         # Combine guard clauses with AND
         combined_guard: Optional[ExpressionStatement] = None
@@ -1025,7 +1027,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
 
         value_loc = Location(self.file, value_expr.location.lnr)
 
-        def create_list_comprehension(value: ExpressionStatement, clause: _ForClause) -> ListComprehension:
+        def create_list_comprehension(value: ExpressionStatement, clause: ForClause) -> ListComprehension:
             result = ListComprehension(value, clause.variable, clause.iterable, clause.guard)
             result.location = value_loc
             result.namespace = self.namespace
@@ -1039,15 +1041,15 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         )
         return result
 
-    def for_clause(self, _for_token: Token, id_token: Token, _in: Token, expression: ExpressionStatement) -> _ForClause:
+    def for_clause(self, _for_token: Token, id_token: Token, _in: Token, expression: ExpressionStatement) -> ForClause:
         # _for_token (FOR) is received from grammar but position is not needed here
         self._validate_id(id_token)
         id_ls = self._locatable(id_token)
-        return _ForClause(variable=id_ls, iterable=expression)
+        return ForClause(variable=id_ls, iterable=expression)
 
-    def guard_clause(self, _if_token: Token, expression: ExpressionStatement) -> _GuardClause:
+    def guard_clause(self, _if_token: Token, expression: ExpressionStatement) -> GuardClause:
         # _if_token (IF) is received from grammar but position is not needed here
-        return _GuardClause(condition=expression)
+        return GuardClause(condition=expression)
 
     def operand_list(self, *items: ExpressionStatement) -> list[ExpressionStatement]:
         return list(items)
@@ -1078,7 +1080,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         # Strip quotes and decode
         content = raw[1:-1]
         loc = Location(self.file, token.line or 1)
-        decoded = _safe_decode(content, "Invalid escape sequence in string.", loc)
+        decoded = safe_decode(content, "Invalid escape sequence in string.", loc)
         # Check for format strings in dict keys
         match_obj = strings.INTERPOLATION_REGEX.findall(decoded)
         if len(match_obj) != 0:
@@ -1100,36 +1102,36 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
 
     # ---- Param lists ----
 
-    def param_list(self, *items: _ParamListElement) -> list[_ParamListElement]:
+    def param_list(self, *items: ParamListElement) -> list[ParamListElement]:
         return list(items)
 
-    def param_explicit(self, id_token: Token, value: ExpressionStatement) -> _ParamListElement:
+    def param_explicit(self, id_token: Token, value: ExpressionStatement) -> ParamListElement:
         # "=" is anonymous => filtered
         self._validate_id(id_token)
         id_ls = self._locatable(id_token)
-        return _ParamListElement(key=id_ls, value=value)
+        return ParamListElement(key=id_ls, value=value)
 
-    def param_wrapped_kwargs(self, ds_token: Token, value: ExpressionStatement) -> _ParamListElement:
+    def param_wrapped_kwargs(self, ds_token: Token, value: ExpressionStatement) -> ParamListElement:
         wk = WrappedKwargs(value)
         self._attach(wk, self._loc(ds_token), ds_token.start_pos or 0)
-        return _ParamListElement(key=None, value=None, wrapped_kwargs=wk)
+        return ParamListElement(key=None, value=None, wrapped_kwargs=wk)
 
-    def function_param_list(self, *items: _FunctionParamElement) -> list[_FunctionParamElement]:
+    def function_param_list(self, *items: FunctionParamElement) -> list[FunctionParamElement]:
         return list(items)
 
-    def func_arg(self, value: ExpressionStatement) -> _FunctionParamElement:
-        return _FunctionParamElement(arg=value)
+    def func_arg(self, value: ExpressionStatement) -> FunctionParamElement:
+        return FunctionParamElement(arg=value)
 
-    def func_kwarg(self, id_token: Token, value: ExpressionStatement) -> _FunctionParamElement:
+    def func_kwarg(self, id_token: Token, value: ExpressionStatement) -> FunctionParamElement:
         # "=" is anonymous => filtered
         self._validate_id(id_token)
         id_ls = self._locatable(id_token)
-        return _FunctionParamElement(key=id_ls, value=value)
+        return FunctionParamElement(key=id_ls, value=value)
 
-    def func_wrapped_kwargs(self, ds_token: Token, value: ExpressionStatement) -> _FunctionParamElement:
+    def func_wrapped_kwargs(self, ds_token: Token, value: ExpressionStatement) -> FunctionParamElement:
         wk = WrappedKwargs(value)
         self._attach(wk, self._loc(ds_token), ds_token.start_pos or 0)
-        return _FunctionParamElement(wrapped_kwargs=wk)
+        return FunctionParamElement(wrapped_kwargs=wk)
 
     # ---- Variable and attribute references ----
 
@@ -1238,7 +1240,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         raw = str(token)
         content = raw[1:-1]
         loc = Location(self.file, token.line or 1)
-        decoded = _safe_decode(content, "Invalid escape sequence in string.", loc)
+        decoded = safe_decode(content, "Invalid escape sequence in string.", loc)
         ls = LocatableString(decoded, self._range(token), token.start_pos or 0, self.namespace)
         result = strings.get_string_ast_node(ls, False)
         result.location = self._loc(token)
@@ -1250,7 +1252,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         # Strip f" prefix and " suffix
         content = raw[2:-1]
         loc = Location(self.file, token.line or 1)
-        decoded = _safe_decode(content, "Invalid escape sequence in f-string.", loc)
+        decoded = safe_decode(content, "Invalid escape sequence in f-string.", loc)
         ls = LocatableString(decoded, self._range(token), token.start_pos or 0, self.namespace)
         result = strings.process_fstring(ls)
         result.location = self._range(token)
@@ -1295,7 +1297,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
 # ---- Error handling ----
 
 
-def _convert_lark_error(e: UnexpectedInput, tfile: str) -> ParserException:
+def convert_lark_error(e: UnexpectedInput, tfile: str) -> ParserException:
     """Convert a Lark parse error to a ParserException."""
     line = getattr(e, "line", 1) or 1
     # Column points at the start of the offending token (1-based), matching Python/LSP.
@@ -1328,14 +1330,14 @@ def _convert_lark_error(e: UnexpectedInput, tfile: str) -> ParserException:
         # Case 1: a reserved keyword is on top of the stack (e.g. "index = ...")
         if vs:
             top = vs[-1]
-            if isinstance(top, Token) and top.type.lstrip("_") in _RESERVED_KEYWORDS_UPPER:
+            if isinstance(top, Token) and top.type in RESERVED_KEYWORDS_UPPER:
                 kw_r = Range(tfile, top.line or line, top.column or col, top.line or line, (top.column or col) + len(str(top)))
                 return ParserException(kw_r, str(top), f"invalid identifier, {str(top)} is a reserved keyword")
 
         # Case 2: lowercase class name used in 'extends' (e.g. "entity Test extends test:")
         if token is not None and token.type == "COLON" and vs:
             top = vs[-1]
-            has_extends = any(isinstance(item, Token) and item.type == "_EXTENDS" for item in vs)
+            has_extends = any(isinstance(item, Token) and item.type == "EXTENDS" for item in vs)
             if has_extends:
                 if hasattr(top, "data") and top.data.startswith("ns_ref"):
                     # Tree-based: extract the last ID token from the ns_ref tree
@@ -1357,7 +1359,7 @@ def _convert_lark_error(e: UnexpectedInput, tfile: str) -> ParserException:
         if token is not None:
             token_str = str(token)
             # Failing token itself is a reserved keyword (rarely needed after above checks)
-            if token.type.lstrip("_") in _RESERVED_KEYWORDS_UPPER:
+            if token.type in RESERVED_KEYWORDS_UPPER:
                 return ParserException(r, token_str, f"invalid identifier, {token_str} is a reserved keyword")
             return ParserException(r, token_str)
         return ParserException(r, None, "Unexpected token")
@@ -1383,9 +1385,9 @@ def base_parse(ns: Namespace, tfile: str, content: Optional[str]) -> list[Statem
     data = data + "\n"
 
     try:
-        tree = _get_parser().parse(data)
+        tree = get_parser().parse(data)
     except UnexpectedInput as e:
-        raise _convert_lark_error(e, tfile) from e
+        raise convert_lark_error(e, tfile) from e
     except Exception as e:
         r = Range(tfile, 1, 1, 1, 1)
         raise ParserException(r, str(e), f"Parse error: {e}") from e

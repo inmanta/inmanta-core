@@ -886,7 +886,7 @@ a='\\\\'
 @pytest.mark.lark_only
 def test_string_non_ascii_with_backslash():
     """
-    Verify _safe_decode preserves non-ASCII strings containing backslashes.
+    Verify safe_decode preserves non-ASCII strings containing backslashes.
     The old unicode_escape codec misinterpreted UTF-8 bytes as Latin-1, garbling
     non-ASCII characters when they appeared alongside escape sequences.
     """
@@ -2343,7 +2343,7 @@ def test_pickle_concurrent_threads():
 
 def test_convert_lark_error_reserved_keyword_on_value_stack():
     """
-    _convert_lark_error inspects Lark's internal state.value_stack
+    convert_lark_error inspects Lark's internal state.value_stack
     (verified with lark 1.3.1) to produce friendly error messages when a reserved
     keyword is used as an identifier. If Lark changes this internal API, the
     defensive getattr chain falls back to generic messages silently. This test

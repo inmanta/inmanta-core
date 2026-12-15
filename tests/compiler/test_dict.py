@@ -412,7 +412,7 @@ dict_6 = {r'{{value}}': "not interpolation"}
         "dict_5",
         "dict_6",
     ]
-    # PLY's _safe_decode garbles non-ASCII in double-quoted strings with escape sequences;
+    # PLY's safe_decode garbles non-ASCII in double-quoted strings with escape sequences;
     # Lark preserves them correctly. Single-quoted strings and \uNNNN escapes work in both.
     if active_backend() == "lark":
         dict_3_expected = {"§": 3}
