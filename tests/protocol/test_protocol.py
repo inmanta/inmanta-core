@@ -19,6 +19,7 @@ Contact: code@inmanta.com
 import asyncio
 import base64
 import datetime
+import enum
 import json
 import logging
 import random
@@ -38,9 +39,11 @@ from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 from tornado.httputil import url_concat
 
 import utils
-from inmanta import config, const, protocol
+from inmanta import config, const, protocol, references, util
+from inmanta.agent.handler import LoggerABC
 from inmanta.const import ClientType
-from inmanta.protocol import VersionMatch, exceptions, json_encode
+from inmanta.execute.util import Unknown
+from inmanta.protocol import VersionMatch, exceptions
 from inmanta.protocol.auth.decorators import auth
 from inmanta.protocol.common import (
     HTML_CONTENT,
@@ -61,7 +64,7 @@ from inmanta.server import config as opt
 from inmanta.server.config import server_bind_port
 from inmanta.server.protocol import Server, ServerSlice
 from inmanta.types import Apireturn, BaseModel
-from inmanta.util import hash_file
+from inmanta.util import hash_file, parse_timestamp
 from utils import make_random_file
 
 
@@ -533,7 +536,7 @@ def test_pydantic_json():
     project = Project(id=uuid.uuid4(), name="test", opts="no")
     assert project.opts == Options.no
 
-    json_string = json_encode(project)
+    json_string = util.to_json(project)
     data = json.loads(json_string)
 
     assert "id" in data
@@ -546,6 +549,128 @@ def test_pydantic_json():
 
     assert project == new
     assert project is not new
+
+
+def test_to_json() -> None:
+    """
+    Test the serialization of the types API bodies contain on top of plain JSON types
+    """
+
+    class Project(BaseModel):
+        name: str = pydantic.Field(alias="projectName")
+        created: datetime.datetime
+
+    class Color(enum.Enum):
+        red = 1
+
+    utc = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc)
+    plus_two = datetime.datetime(2026, 1, 1, 14, 0, 0, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=2)))
+    project_id = uuid.uuid4()
+    value = {
+        "utc": utc,
+        "plus_two": plus_two,
+        "id": project_id,
+        # Naive timestamps in a model are normalized to UTC
+        "project": Project(projectName="test", created=datetime.datetime(2026, 1, 1, 12, 0)),
+        "unknown": [Unknown(source=None)],
+        "state": const.ResourceState.deployed,
+        "level": const.LogLevel.INFO,
+        "color": Color.red,
+        "error": ValueError("failed"),
+        "tags": {"a"},
+        "html": "</script>",
+        "big": 2**70,
+        "nan": float("nan"),
+        "surrogate": "a\ud800b",
+        1: "int key",
+    }
+    encoded = util.to_json(value)
+    assert b"<\\/script>" in encoded
+
+    assert json.loads(encoded) == {
+        "utc": "2026-01-01T12:00:00Z",
+        "plus_two": "2026-01-01T14:00:00.000005+02:00",
+        "id": str(project_id),
+        "project": {"projectName": "test", "created": "2026-01-01T12:00:00Z"},
+        "unknown": [const.UNKNOWN_STRING],
+        "state": "deployed",
+        "level": "INFO",
+        "color": 1,
+        "error": "failed",
+        "tags": ["a"],
+        "html": "</script>",
+        "big": 2**70,
+        "nan": None,
+        "surrogate": "a\ufffdb",
+        "1": "int key",
+    }
+    assert parse_timestamp("2026-01-01T12:00:00Z") == utc
+    assert parse_timestamp("2026-01-01T14:00:00.000005+02:00") == plus_two
+
+    # json.dumps keeps writing the text, only the values it can not encode go through to_json
+    assert json.dumps({"b": {1, 2}, "a": utc}, default=util.to_jsonable, sort_keys=True) == (
+        '{"a": "2026-01-01T12:00:00Z", "b": [1, 2]}'
+    )
+
+    with pytest.raises(TypeError):
+        util.to_json({"value": object()})
+
+    @references.reference("test::Test")
+    class TestReference(references.Reference[str]):
+        def resolve(self, logger: LoggerABC) -> str:
+            return "test"
+
+    with pytest.raises(ValueError, match="is a reference"):
+        util.to_json({"value": TestReference()})
+
+
+def test_deprecated_json_encoders() -> None:
+    """
+    Test that the deprecated json encoders warn and encode like to_json
+    """
+    from inmanta import data
+
+    value = {"timestamp": datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.timezone.utc), "tags": {"a"}}
+    expected = json.loads(util.to_json(value))
+
+    with pytest.deprecated_call():
+        assert json.loads(protocol.json_encode(value)) == expected
+    with pytest.deprecated_call():
+        assert json.loads(json.dumps(value, default=protocol.common.custom_json_encoder)) == expected
+    with pytest.deprecated_call():
+        assert json.loads(json.dumps(value, default=util.api_boundary_json_encoder)) == expected
+    with pytest.deprecated_call():
+        assert json.loads(json.dumps(value, default=util.internal_json_encoder)) == expected
+    with pytest.deprecated_call():
+        assert json.loads(data.json_encode(value)) == expected
+
+
+async def test_api_body_big_int(server_config, async_finalizer):
+    """
+    Test that integers above 64 bit are sent exactly in requests and responses
+    """
+
+    class ProjectServer(ServerSlice):
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+        @protocol.typedmethod(path="/test", operation="POST", client_types=[const.ClientType.api])
+        def test_method(value: int) -> int:  # NOQA
+            pass
+
+        @protocol.handle(test_method)
+        async def test_method(self, value: int) -> int:  # NOQA
+            return value + 1
+
+    rs = Server()
+    server = ProjectServer(name="projectserver")
+    rs.add_slice(server)
+    await rs.start()
+    async_finalizer.add(server.stop)
+    async_finalizer.add(rs.stop)
+
+    client = protocol.Client("client")
+    response = await client.test_method(value=2**70)
+    assert response.code == 200
+    assert response.result["data"] == 2**70 + 1
 
 
 async def test_pydantic_alias(server_config, async_finalizer):
@@ -1334,7 +1459,7 @@ async def test_multi_version_method(server_config, async_finalizer):
     port = opt.server_bind_port.get()
 
     request = HTTPRequest(
-        url=f"http://localhost:{port}/api/v1/test", method="POST", body=json_encode({"project": {"name": "a", "value": "b"}})
+        url=f"http://localhost:{port}/api/v1/test", method="POST", body=util.to_json({"project": {"name": "a", "value": "b"}})
     )
     client = AsyncHTTPClient()
     response = await client.fetch(request)
@@ -1343,7 +1468,7 @@ async def test_multi_version_method(server_config, async_finalizer):
     assert "project" in body
 
     request = HTTPRequest(
-        url=f"http://localhost:{port}/api/v2/test", method="POST", body=json_encode({"project": {"name": "a", "value": "b"}})
+        url=f"http://localhost:{port}/api/v2/test", method="POST", body=util.to_json({"project": {"name": "a", "value": "b"}})
     )
     client = AsyncHTTPClient()
     response = await client.fetch(request)
@@ -1352,7 +1477,7 @@ async def test_multi_version_method(server_config, async_finalizer):
     assert "data" in body
 
     request = HTTPRequest(
-        url=f"http://localhost:{port}/api/v3/test2", method="POST", body=json_encode({"project": {"name": "a", "value": "b"}})
+        url=f"http://localhost:{port}/api/v3/test2", method="POST", body=util.to_json({"project": {"name": "a", "value": "b"}})
     )
     client = AsyncHTTPClient()
     response = await client.fetch(request)
@@ -1733,7 +1858,7 @@ async def test_2151_method_header_parameter_in_body(async_finalizer, unused_tcp_
     request = tornado.httpclient.HTTPRequest(
         url=f"http://localhost:{opt.server_bind_port.get()}/api/v1/testmethod",
         method="POST",
-        body=json_encode({"body_param": "body_param_value"}),
+        body=util.to_json({"body_param": "body_param_value"}),
         headers={"X-Inmanta-Header-Param": param_value},
     )
     response: tornado.httpclient.HTTPResponse = await client.fetch(request)
@@ -1743,7 +1868,7 @@ async def test_2151_method_header_parameter_in_body(async_finalizer, unused_tcp_
     request = tornado.httpclient.HTTPRequest(
         url=f"http://localhost:{opt.server_bind_port.get()}/api/v1/testmethod",
         method="POST",
-        body=json_encode({"header_param": param_value, "body_param": "body_param_value"}),
+        body=util.to_json({"header_param": param_value, "body_param": "body_param_value"}),
     )
     response: tornado.httpclient.HTTPResponse = await client.fetch(request)
     assert response.code == 200
@@ -1752,7 +1877,7 @@ async def test_2151_method_header_parameter_in_body(async_finalizer, unused_tcp_
     request = tornado.httpclient.HTTPRequest(
         url=f"http://localhost:{opt.server_bind_port.get()}/api/v1/testmethod",
         method="POST",
-        body=json_encode({"header_param": param_value, "body_param": "body_param_value"}),
+        body=util.to_json({"header_param": param_value, "body_param": "body_param_value"}),
         headers={"X-Inmanta-Header-Param": param_value},
     )
     response: tornado.httpclient.HTTPResponse = await client.fetch(request)
@@ -1763,7 +1888,7 @@ async def test_2151_method_header_parameter_in_body(async_finalizer, unused_tcp_
     request = tornado.httpclient.HTTPRequest(
         url=f"http://localhost:{opt.server_bind_port.get()}/api/v1/testmethod",
         method="POST",
-        body=json_encode({"header_param": param_value, "body_param": "body_param_value"}),
+        body=util.to_json({"header_param": param_value, "body_param": "body_param_value"}),
         headers={"X-Inmanta-Header-Param": param_different_value},
     )
     response = await client.fetch(request, raise_error=False)

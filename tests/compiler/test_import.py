@@ -33,15 +33,14 @@ def test_issue_120_bad_import_extra(snippetcompiler):
     assert excinfo.value.location.lnr == 1
 
 
-def test_1480_1767_invalid_repo(snippetcompiler_clean):
-    snippetcompiler_clean.repo = "some_invalid_url"
+def test_1480_1767_missing_module(snippetcompiler_clean):
     snippetcompiler_clean.setup_for_error(
         """
         import net
         """,
         "Failed to load module net (reported in import net ({dir}/main.cf:2))"
         "\ncaused by:"
-        "\n  Could not find module net. Please make sure to add any module v2 requirements with `inmanta module add --v2` and"
+        "\n  Could not find module net. Please make sure to add any module requirements with `inmanta module add` and"
         " to install all the project's dependencies with `inmanta project install`.",
         autostd=True,
     )

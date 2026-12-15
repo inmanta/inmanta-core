@@ -22,27 +22,21 @@ import pytest
 
 from inmanta import protocol
 from inmanta.agent import handler
-from inmanta.module import InstallMode
 from inmanta.util import dict_path
 
 
-@pytest.mark.parametrize(
-    "module, name, replacement, expected",
-    [
-        ("inmanta.agent.handler", "CRUDHandlerGeneric", "CRUDHandler", handler.CRUDHandler),
-        ("inmanta.module", "INSTALL_OPTS", "InstallMode", [mode.value for mode in InstallMode]),
-    ],
-)
-def test_deprecated_module_attribute(module: str, name: str, replacement: str, expected: object) -> None:
+def test_deprecated_module_attribute() -> None:
     """
     A deprecated name of a module still resolves, with a deprecation warning that points at its use.
     """
-    with pytest.warns(DeprecationWarning, match=f"{module}.{name} is deprecated.*use {replacement} instead") as record:
-        value = getattr(importlib.import_module(module), name)
-    assert value == expected
+    with pytest.warns(
+        DeprecationWarning, match="inmanta.agent.handler.CRUDHandlerGeneric is deprecated.*use CRUDHandler instead"
+    ) as record:
+        value = getattr(importlib.import_module("inmanta.agent.handler"), "CRUDHandlerGeneric")
+    assert value == handler.CRUDHandler
     assert record[0].filename == __file__
     with pytest.raises(AttributeError):
-        importlib.import_module(module).does_not_exist
+        handler.does_not_exist
 
 
 def test_deprecated_wildcard() -> None:
