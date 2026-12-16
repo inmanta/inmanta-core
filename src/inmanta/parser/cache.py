@@ -24,7 +24,7 @@ import logging
 import os
 
 from inmanta import __version__ as inmanta_version
-from inmanta.ast import Namespace
+from inmanta.ast import LocatableString, Namespace
 from inmanta.ast.statements import Statement
 from inmanta.const import CF_CACHE_DIR, LogLevel
 from inmanta.parser.pickle import ASTPickler, ASTUnpickler
@@ -37,7 +37,7 @@ class CacheEnvelope:
 
     __slots__ = ("timestamp", "statements")
 
-    def __init__(self, timestamp: float, statements: list[Statement]) -> None:
+    def __init__(self, timestamp: float, statements: list[Statement | LocatableString]) -> None:
         self.timestamp = timestamp
         self.statements = statements
 
@@ -86,7 +86,7 @@ class CacheManager:
     def detach_from_project(self) -> None:
         self.root_cache_dir = None
 
-    def un_cache(self, namespace: Namespace, filename: str) -> list[Statement] | None:
+    def un_cache(self, namespace: Namespace, filename: str) -> list[Statement | LocatableString] | None:
         if not self.cache_enabled.get():
             return None
         if not self.is_attached_to_project():
@@ -119,7 +119,7 @@ class CacheManager:
             )
             return None
 
-    def cache(self, namespace: Namespace, filename: str, statements: list[Statement]) -> None:
+    def cache(self, namespace: Namespace, filename: str, statements: list[Statement | LocatableString]) -> None:
         if not self.cache_enabled.get():
             return
         if not self.is_attached_to_project():

@@ -265,7 +265,7 @@ class DefineImplementation(TypeDefinitionStatement):
         name: LocatableString,
         target_type: LocatableString,
         statements: BasicBlock,
-        comment: LocatableString,
+        comment: Optional[LocatableString],
     ):
         TypeDefinitionStatement.__init__(self, namespace, str(name))
         self.name = str(name)
@@ -521,7 +521,7 @@ class DefineRelation(BiStatement):
         self.left: Relationside = left
         self.right: Relationside = right
 
-        self.comment = None
+        self.comment: Optional[str] = None
 
     def __repr__(self) -> str:
         """

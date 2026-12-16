@@ -25,7 +25,7 @@ this module rather than directly from lark_parser or plyInmantaParser.
 import os
 from typing import NoReturn, Optional
 
-from inmanta.ast import Namespace
+from inmanta.ast import LocatableString, Namespace
 from inmanta.ast.statements import Statement
 
 __all__ = ["active_backend", "attach_to_project", "base_parse", "cache_manager", "detach_from_project", "parse"]
@@ -73,10 +73,10 @@ else:
     def _raise_unknown_backend() -> NoReturn:
         raise _unknown_backend_error(_PARSER_BACKEND)
 
-    def parse(namespace: Namespace, filename: str, content: Optional[str] = None) -> list[Statement]:
+    def parse(namespace: Namespace, filename: str, content: Optional[str] = None) -> list[Statement | LocatableString]:
         _raise_unknown_backend()
 
-    def base_parse(ns: Namespace, tfile: str, content: Optional[str]) -> list[Statement]:
+    def base_parse(ns: Namespace, tfile: str, content: Optional[str]) -> list[Statement | LocatableString]:
         _raise_unknown_backend()
 
     def attach_to_project(project_dir: str) -> None:

@@ -344,7 +344,7 @@ class Not(UnaryOperator):
     __slots__ = ()
     __op = "not"
 
-    def __init__(self, arg):
+    def __init__(self, arg: ExpressionStatement) -> None:
         UnaryOperator.__init__(self, "negation", arg)
 
     def _un_op(self, arg: object) -> object:

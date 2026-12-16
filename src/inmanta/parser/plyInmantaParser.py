@@ -1166,8 +1166,8 @@ lexer = plyInmantaLex.lexer
 parser = yacc.yacc()
 
 
-def base_parse(ns: Namespace, tfile: str, content: Optional[str]) -> list[Statement]:
-    """Actual parsing code"""
+def base_parse(ns: Namespace, tfile: str, content: Optional[str]) -> list[Statement | LocatableString]:
+    """Parse Inmanta DSL content into its statements, preceded by the module docstring if the file has one."""
     global file
     file = tfile
     lexer.inmfile = tfile
@@ -1200,7 +1200,7 @@ def base_parse(ns: Namespace, tfile: str, content: Optional[str]) -> list[Statem
 cache_manager = CacheManager("ply")
 
 
-def parse(namespace: Namespace, filename: str, content: Optional[str] = None) -> list[Statement]:
+def parse(namespace: Namespace, filename: str, content: Optional[str] = None) -> list[Statement | LocatableString]:
     statements = cache_manager.un_cache(namespace, filename)
     if statements is not None:
         return statements

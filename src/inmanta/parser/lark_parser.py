@@ -24,7 +24,7 @@ import os
 import re
 import threading
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from re import error as RegexError
 from typing import NamedTuple, NoReturn, Optional, Union, cast
@@ -34,7 +34,27 @@ from lark.exceptions import UnexpectedToken
 
 from inmanta.ast import LocatableString, Location, Namespace, Range, RuntimeException
 from inmanta.ast.blocks import BasicBlock
-from inmanta.ast.constraint.expression import And, In, IsDefined, Not, NotEqual, Operator, Regex
+from inmanta.ast.constraint.expression import (
+    And,
+    BinaryOperator,
+    Division,
+    Equals,
+    Exponentiation,
+    GreaterThan,
+    GreaterThanOrEqual,
+    In,
+    IsDefined,
+    LessThan,
+    LessThanOrEqual,
+    Minus,
+    Modulo,
+    Multiplication,
+    Not,
+    NotEqual,
+    Or,
+    Plus,
+    Regex,
+)
 from inmanta.ast.statements import DynamicStatement, ExpressionStatement, Literal, Statement
 from inmanta.ast.statements.assign import (
     CreateDict,
@@ -157,21 +177,37 @@ class ImplementNsItem(NamedTuple):
     ns_ref: Optional[LocatableString]  # None when inherit_parents is True
 
 
-class ParamListElement(NamedTuple):
-    """Internal: one element in a param_list (for constructors / index lookups)."""
+class Kwarg(NamedTuple):
+    """A keyword argument: key=value."""
 
-    key: Optional[LocatableString]  # None for wrapped_kwargs
-    value: Optional[ExpressionStatement]  # None for wrapped_kwargs
-    wrapped_kwargs: Optional[WrappedKwargs] = None
+    key: LocatableString
+    value: ExpressionStatement
 
 
-class FunctionParamElement(NamedTuple):
-    """Internal: one element in a function_param_list."""
+# An argument of a constructor or index lookup.
+ParamListElement = Union[Kwarg, WrappedKwargs]
+# An argument of a function call: a plain ExpressionStatement is a positional argument. WrappedKwargs is an
+# ExpressionStatement too, so test for it first.
+FunctionParamElement = Union[Kwarg, WrappedKwargs, ExpressionStatement]
 
-    arg: Optional[ExpressionStatement] = None
-    key: Optional[LocatableString] = None
-    value: Optional[ExpressionStatement] = None
-    wrapped_kwargs: Optional[WrappedKwargs] = None
+# The operator classes of the comparison tokens.
+COMPARISON_OPERATORS: Mapping[str, Callable[[ExpressionStatement, ExpressionStatement], BinaryOperator]] = {
+    "==": Equals,
+    "!=": NotEqual,
+    "<": LessThan,
+    ">": GreaterThan,
+    "<=": LessThanOrEqual,
+    ">=": GreaterThanOrEqual,
+}
+
+
+def split_kwargs(
+    params: Sequence[FunctionParamElement],
+) -> tuple[list[tuple[LocatableString, ExpressionStatement]], list[WrappedKwargs]]:
+    """The keyword arguments and the wrapped keyword arguments of an argument list."""
+    kwargs = [(e.key, e.value) for e in params if isinstance(e, Kwarg)]
+    wrapped = [e for e in params if isinstance(e, WrappedKwargs)]
+    return kwargs, wrapped
 
 
 # ---- String decoding ----
@@ -238,7 +274,7 @@ def safe_decode(raw: str, warning_msg: str, location: Location) -> str:
 
 
 @v_args(inline=True)
-class InmantaTransformer(Transformer[Token, list[Statement]]):
+class InmantaTransformer(Transformer[Token, list[Statement | LocatableString]]):
     """
     Builds the AST used by the compiler from the Inmanta DSL grammar rules.
 
@@ -279,16 +315,16 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
             self.namespace,
         )
 
-    def _attach(self, node: object, location: Location, lexpos: int = 0) -> None:
+    def _attach(self, node: Statement, location: Location, lexpos: int = 0) -> None:
         """Set location and namespace on an AST node."""
-        node.location = location  # type: ignore[attr-defined]
-        node.namespace = self.namespace  # type: ignore[attr-defined]
-        node.lexpos = lexpos  # type: ignore[attr-defined]
+        node.location = location
+        node.namespace = self.namespace
+        node.lexpos = lexpos
 
-    def _attach_from_string(self, node: object, ls: LocatableString) -> None:
+    def _attach_from_string(self, node: Statement, ls: LocatableString) -> None:
         """Copy location and namespace from a LocatableString to a node."""
-        node.location = ls.location  # type: ignore[attr-defined]
-        node.namespace = ls.namespace  # type: ignore[attr-defined]
+        node.location = ls.location
+        node.namespace = ls.namespace
 
     def _make_none(self, location: Location, lexpos: int = 0) -> Literal:
         """Create a Literal(NoneValue()) with given location."""
@@ -311,10 +347,10 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
 
     # ---- Top-level ----
 
-    def start(self, head: Optional[LocatableString], body: list[Statement]) -> list[Statement]:
-        if head is not None:
-            body.insert(0, head)  # type: ignore[arg-type]
-        return body
+    def start(self, head: Optional[LocatableString], body: list[Statement]) -> list[Statement | LocatableString]:
+        result: list[Statement | LocatableString] = [] if head is None else [head]
+        result.extend(body)
+        return result
 
     def head(self, *args: Token) -> Optional[LocatableString]:
         # Grammar: head: MLS?  →  0 or 1 items
@@ -341,7 +377,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
 
     # ---- Statements ----
 
-    def stmt_list(self, *stmts: Statement) -> list[Statement]:
+    def stmt_list(self, *stmts: DynamicStatement) -> list[DynamicStatement]:
         # PLY used a right-recursive rule: `stmt_list : statement stmt_list`
         # with `p[2].append(p[1])`, which builds the list from last statement
         # to first (each new statement is appended, so the first source-level
@@ -369,11 +405,11 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         id_token: Token,
         _in: Token,
         operand: ExpressionStatement,
-        stmts: list[Statement],
+        stmts: list[DynamicStatement],
     ) -> For:
         self._validate_id(id_token)
         id_ls = self._locatable(id_token)
-        result = For(operand, id_ls, BasicBlock(self.namespace, stmts))  # type: ignore[arg-type]
+        result = For(operand, id_ls, BasicBlock(self.namespace, stmts))
         self._attach(result, self._loc(for_token), for_token.start_pos or 0)
         return result
 
@@ -679,7 +715,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         self._validate_id(id_token)
         id_ls = self._locatable(id_token)
         block = BasicBlock(self.namespace, stmts)
-        result = DefineImplementation(self.namespace, id_ls, class_ref, block, docstr)  # type: ignore[arg-type]
+        result = DefineImplementation(self.namespace, id_ls, class_ref, block, docstr)
         # DefineImplementation.__init__ sets location from name.get_location() (a Range)
         # and namespace from TypeDefinitionStatement.__init__.
         # Do not call _attach here — it would overwrite the Range location with a bare Location.
@@ -689,7 +725,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
     # ---- Relations ----
 
     def relation_comment(self, relation_def: DefineRelation, mls_token: Token) -> DefineRelation:
-        relation_def.comment = str(self._process_mls(mls_token))  # type: ignore[assignment]
+        relation_def.comment = str(self._process_mls(mls_token))
         return relation_def
 
     def relation_bidir(
@@ -871,13 +907,13 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         return result
 
     def or_expr(self, left: ExpressionStatement, op_token: Token, right: ExpressionStatement) -> ExpressionStatement:
-        return self._binary_op(left, op_token, right, "or")
+        return self._binary_op(Or, left, op_token, right)
 
     def and_expr(self, left: ExpressionStatement, op_token: Token, right: ExpressionStatement) -> ExpressionStatement:
-        return self._binary_op(left, op_token, right, "and")
+        return self._binary_op(And, left, op_token, right)
 
     def not_expr(self, not_token: Token, expr: ExpressionStatement) -> ExpressionStatement:
-        result = Not(expr)  # type: ignore[no-untyped-call]
+        result = Not(expr)
         self._attach(result, self._loc(not_token), not_token.start_pos or 0)
         return result
 
@@ -911,54 +947,47 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         return out
 
     def cmp_expr(self, left: ExpressionStatement, op_token: Token, right: ExpressionStatement) -> ExpressionStatement:
-        operator = Operator.get_operator_class(str(op_token))
-        if operator is None:
-            raise ParserException(
-                left.location if hasattr(left, "location") else self._range(op_token),
-                str(op_token),
-                f"Invalid operator {str(op_token)}",
-            )
-        result: ExpressionStatement = operator(left, right)  # type: ignore[arg-type]
-        self._attach(result, self._loc(op_token), op_token.start_pos or 0)
-        return result
+        # The grammar's CMP_OP terminal only matches the keys of COMPARISON_OPERATORS
+        return self._binary_op(COMPARISON_OPERATORS[str(op_token)], left, op_token, right)
 
     def in_expr(self, left: ExpressionStatement, op_token: Token, right: ExpressionStatement) -> ExpressionStatement:
-        return self._binary_op(left, op_token, right, "in")
+        return self._binary_op(In, left, op_token, right)
 
     def not_in_expr(
         self, left: ExpressionStatement, not_token: Token, _in: Token, right: ExpressionStatement
     ) -> ExpressionStatement:
-        result = Not(In(left, right))  # type: ignore[no-untyped-call]
+        result = Not(In(left, right))
         self._attach(result, self._loc(not_token), not_token.start_pos or 0)
         return result
 
     def _binary_op(
-        self, left: ExpressionStatement, op_token: Token, right: ExpressionStatement, op_str: str
+        self,
+        operator: Callable[[ExpressionStatement, ExpressionStatement], BinaryOperator],
+        left: ExpressionStatement,
+        op_token: Token,
+        right: ExpressionStatement,
     ) -> ExpressionStatement:
-        operator = Operator.get_operator_class(op_str)
-        if operator is None:
-            raise ParserException(self._range(op_token), str(op_token), f"Invalid operator {op_str}")
-        result: ExpressionStatement = operator(left, right)  # type: ignore[arg-type]
+        result = operator(left, right)
         self._attach(result, self._loc(op_token), op_token.start_pos or 0)
         return result
 
     def add_expr(self, left: ExpressionStatement, op: Token, right: ExpressionStatement) -> ExpressionStatement:
-        return self._binary_op(left, op, right, "+")
+        return self._binary_op(Plus, left, op, right)
 
     def sub_expr(self, left: ExpressionStatement, op: Token, right: ExpressionStatement) -> ExpressionStatement:
-        return self._binary_op(left, op, right, "-")
+        return self._binary_op(Minus, left, op, right)
 
     def mul_expr(self, left: ExpressionStatement, op: Token, right: ExpressionStatement) -> ExpressionStatement:
-        return self._binary_op(left, op, right, "*")
+        return self._binary_op(Multiplication, left, op, right)
 
     def div_expr(self, left: ExpressionStatement, op: Token, right: ExpressionStatement) -> ExpressionStatement:
-        return self._binary_op(left, op, right, "/")
+        return self._binary_op(Division, left, op, right)
 
     def mod_expr(self, left: ExpressionStatement, op: Token, right: ExpressionStatement) -> ExpressionStatement:
-        return self._binary_op(left, op, right, "%")
+        return self._binary_op(Modulo, left, op, right)
 
     def pow_expr(self, left: ExpressionStatement, op: Token, right: ExpressionStatement) -> ExpressionStatement:
-        return self._binary_op(left, op, right, "**")
+        return self._binary_op(Exponentiation, left, op, right)
 
     # ---- Map lookup ----
 
@@ -970,20 +999,14 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
 
     def constructor(self, class_ref: LocatableString, params: Sequence[ParamListElement]) -> Constructor:
         # "(" and ")" are anonymous => filtered
-        kwargs: list[tuple[LocatableString, ExpressionStatement]] = [
-            (e.key, e.value) for e in params if e.key is not None  # type: ignore[misc]
-        ]
-        wrapped = [e.wrapped_kwargs for e in params if e.wrapped_kwargs is not None]
+        kwargs, wrapped = split_kwargs(params)
         result = Constructor(class_ref, kwargs, wrapped, Location(self.file, class_ref.location.lnr), self.namespace)
         return result
 
     def function_call(self, ns_ref: LocatableString, fparams: Sequence[FunctionParamElement]) -> FunctionCall:
         # "(" and ")" are anonymous => filtered
-        args = [e.arg for e in fparams if e.arg is not None]
-        kwargs: list[tuple[LocatableString, ExpressionStatement]] = [
-            (e.key, e.value) for e in fparams if e.key is not None  # type: ignore[misc]
-        ]
-        wrapped = [e.wrapped_kwargs for e in fparams if e.wrapped_kwargs is not None]
+        args = [e for e in fparams if not isinstance(e, (Kwarg, WrappedKwargs))]
+        kwargs, wrapped = split_kwargs(fparams)
         result = FunctionCall(ns_ref, args, kwargs, wrapped, self.namespace)
         return result
 
@@ -994,10 +1017,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
 
     def index_lookup_class(self, class_ref: LocatableString, params: Sequence[ParamListElement]) -> IndexLookup:
         # "[" and "]" are anonymous => filtered
-        kwargs: list[tuple[LocatableString, ExpressionStatement]] = [
-            (e.key, e.value) for e in params if e.key is not None  # type: ignore[misc]
-        ]
-        wrapped = [e.wrapped_kwargs for e in params if e.wrapped_kwargs is not None]
+        kwargs, wrapped = split_kwargs(params)
         result = IndexLookup(class_ref, kwargs, wrapped)
         result.location = Location(self.file, class_ref.location.lnr)
         result.namespace = self.namespace
@@ -1005,10 +1025,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
 
     def index_lookup_attr(self, attr_ref: AttributeReference, params: Sequence[ParamListElement]) -> ShortIndexLookup:
         # "[" and "]" are anonymous => filtered
-        kwargs: list[tuple[LocatableString, ExpressionStatement]] = [
-            (e.key, e.value) for e in params if e.key is not None  # type: ignore[misc]
-        ]
-        wrapped = [e.wrapped_kwargs for e in params if e.wrapped_kwargs is not None]
+        kwargs, wrapped = split_kwargs(params)
         result = ShortIndexLookup(attr_ref.instance, attr_ref.attribute, kwargs, wrapped)
         result.location = Location(self.file, attr_ref.location.lnr)
         result.namespace = self.namespace
@@ -1087,7 +1104,7 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
     def map_def(
         self, lbrace: Token, pairs: list[tuple[str, ExpressionStatement]], _rbrace: Token
     ) -> Union[CreateDict, Literal]:
-        node: Union[CreateDict, Literal] = CreateDict(pairs)  # type: ignore[arg-type]
+        node: Union[CreateDict, Literal] = CreateDict(pairs)
         try:
             node = Literal({k: v.as_constant() for k, v in pairs})
         except RuntimeException:
@@ -1137,29 +1154,29 @@ class InmantaTransformer(Transformer[Token, list[Statement]]):
         # "=" is anonymous => filtered
         self._validate_id(id_token)
         id_ls = self._locatable(id_token)
-        return ParamListElement(key=id_ls, value=value)
+        return Kwarg(id_ls, value)
 
     def param_wrapped_kwargs(self, ds_token: Token, value: ExpressionStatement) -> ParamListElement:
         wk = WrappedKwargs(value)
         self._attach(wk, self._loc(ds_token), ds_token.start_pos or 0)
-        return ParamListElement(key=None, value=None, wrapped_kwargs=wk)
+        return wk
 
     def function_param_list(self, *items: FunctionParamElement) -> list[FunctionParamElement]:
         return list(items)
 
     def func_arg(self, value: ExpressionStatement) -> FunctionParamElement:
-        return FunctionParamElement(arg=value)
+        return value
 
     def func_kwarg(self, id_token: Token, value: ExpressionStatement) -> FunctionParamElement:
         # "=" is anonymous => filtered
         self._validate_id(id_token)
         id_ls = self._locatable(id_token)
-        return FunctionParamElement(key=id_ls, value=value)
+        return Kwarg(id_ls, value)
 
     def func_wrapped_kwargs(self, ds_token: Token, value: ExpressionStatement) -> FunctionParamElement:
         wk = WrappedKwargs(value)
         self._attach(wk, self._loc(ds_token), ds_token.start_pos or 0)
-        return FunctionParamElement(wrapped_kwargs=wk)
+        return wk
 
     # ---- Variable and attribute references ----
 
@@ -1384,8 +1401,8 @@ def convert_lark_error(e: UnexpectedInput, tfile: str) -> ParserException:
 # ---- Parse entry point ----
 
 
-def base_parse(ns: Namespace, tfile: str, content: Optional[str]) -> list[Statement]:
-    """Parse Inmanta DSL content and return a list of AST statements."""
+def base_parse(ns: Namespace, tfile: str, content: Optional[str]) -> list[Statement | LocatableString]:
+    """Parse Inmanta DSL content into its statements, preceded by the module docstring if the file has one."""
     if content is None:
         with open(tfile, encoding="utf-8") as f:
             data = f.read()
@@ -1404,7 +1421,7 @@ def base_parse(ns: Namespace, tfile: str, content: Optional[str]) -> list[Statem
         transformer.namespace = ns
         try:
             # Lark annotates parse() as returning a tree; with an embedded transformer it returns the start rule's value
-            result = cast(Optional[list[Statement]], parser.parse(data))
+            result = cast(Optional[list[Statement | LocatableString]], parser.parse(data))
         except UnexpectedInput as e:
             raise convert_lark_error(e, tfile) from e
 
@@ -1413,7 +1430,7 @@ def base_parse(ns: Namespace, tfile: str, content: Optional[str]) -> list[Statem
     return result
 
 
-def parse(namespace: Namespace, filename: str, content: Optional[str] = None) -> list[Statement]:
+def parse(namespace: Namespace, filename: str, content: Optional[str] = None) -> list[Statement | LocatableString]:
     """Parse an Inmanta file, using the AST cache when available."""
     if content is None:
         stmts = cache_manager.un_cache(namespace, filename)
