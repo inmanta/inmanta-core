@@ -2206,6 +2206,10 @@ async def test_put_partial_dep_on_specific_set_removed(server, client, environme
     # Make sure dryrun succeeds after a put_partial call
     result = await client.dryrun_trigger(tid=environment, version=2)
     assert result.code == 200
+    # The dryrun includes the resources that the partial compile didn't update
+    result = await client.list_dryruns(tid=environment, version=2)
+    assert result.code == 200
+    assert [dryrun["total"] for dryrun in result.result["data"]] == [3]
 
 
 async def test_put_partial_dep_on_non_existing_resource(server, client, environment, clienthelper) -> None:
