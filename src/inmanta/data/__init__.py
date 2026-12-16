@@ -442,7 +442,10 @@ class ForcedStringColumn(ColumnType):
 
 
 class LowercaseStringColumn(ColumnType):
-    """A string column that is compared on its lowercase form."""
+    """
+    The lowercase form of a string column: the first of the two sort terms of a NaturalStringColumn. Sorted lists use it in
+    their ORDER BY and in their paging boundaries.
+    """
 
     def __init__(self, nullable: bool, table_prefix: Optional[str] = None) -> None:
         super().__init__(base_type=str, nullable=nullable, table_prefix=table_prefix)
