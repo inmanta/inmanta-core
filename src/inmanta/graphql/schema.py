@@ -1039,7 +1039,7 @@ class ResourceFilterComponents:
         ids_stmt = (
             None
             if any(extension.handles_version() for extension in self.extensions)
-            else self.apply_filter_fast_mode(all_ids_stmt, self.extensions)
+            else self._apply_filter_fast_mode(all_ids_stmt, self.extensions)
         )
 
         # Go for the fast mode only if it is possible and only if the extensions actually have a filter to apply.
@@ -1065,12 +1065,15 @@ class ResourceFilterComponents:
         # select versions in fast mode.
         return self.core.apply_filter(stmt)
 
+    def apply_filter_fast_mode[*Ts](self, stmt: Select[*Ts]) -> Select[*Ts] | None:
+        """
+        Apply every component's `apply_filter_fast_mode` to `stmt`, a statement on ResourcePersistentState alone. Return
+        None when a component can't express its filters there.
+        """
+        return self._apply_filter_fast_mode(stmt, self.components)
+
     @staticmethod
-    def apply_filter_fast_mode[*Ts](stmt: Select[*Ts], components: Sequence[ResourceFilterABC]) -> Select[*Ts] | None:
-        """
-        Apply each component's `apply_filter_fast_mode` to `stmt`, a statement on ResourcePersistentState alone. Return
-        None when one of them can't express its filters there.
-        """
+    def _apply_filter_fast_mode[*Ts](stmt: Select[*Ts], components: Sequence[ResourceFilterABC]) -> Select[*Ts] | None:
         for component in components:
             filtered = component.apply_filter_fast_mode(stmt)
             if filtered is None:
@@ -1600,8 +1603,8 @@ def get_schema(
             # Try to build the optimized count statement: ResourcePersistentState holds exactly one row per
             # resource, so any request that only filters on ResourcePersistentState fields can be counted without
             # joining any other tables.
-            count_stmt = ResourceFilterComponents.apply_filter_fast_mode(
-                select(func.count()).select_from(models.ResourcePersistentState), decomposed_filter.components
+            count_stmt = decomposed_filter.apply_filter_fast_mode(
+                select(func.count()).select_from(models.ResourcePersistentState)
             )
 
             return await get_connection(
