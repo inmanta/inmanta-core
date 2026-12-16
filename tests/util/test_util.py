@@ -690,23 +690,3 @@ def test_datetime_iso_format(time_machine):
     assert timestamp_iso_str == "2023-12-03T09:00:00.000000+01:00"
     timestamp_iso_str = util.datetime_iso_format(timestamp=timestamp, tz_aware=False)
     assert timestamp_iso_str == "2023-12-03T08:00:00.000000"
-
-
-def test_natural_sort_key() -> None:
-    """
-    Verify that natural_sort_key sorts on the lowercase form first and on the value itself second, and that it only
-    lowercases the letters A to Z.
-    """
-    names = ["agent1", "Agent2", "agent-a", "agent_b", "Zeta", "alpha", "Alpha", "éa", "Éb"]
-    # "Éb" sorts before "éa": "É" isn't lowercased, and it sorts before "é"
-    assert sorted(names, key=util.natural_sort_key) == [
-        "agent-a",
-        "agent1",
-        "Agent2",
-        "agent_b",
-        "Alpha",
-        "alpha",
-        "Zeta",
-        "Éb",
-        "éa",
-    ]

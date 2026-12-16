@@ -32,7 +32,6 @@ import pathlib
 import pkgutil
 import re
 import socket
-import string
 import threading
 import time
 import typing
@@ -105,17 +104,6 @@ def password_policy_violation(password: str) -> Optional[str]:
             "character classes: a lowercase letter, an uppercase letter, a digit, and a special character"
         )
     return None
-
-
-_ASCII_TO_LOWERCASE: typing.Final = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
-
-
-def natural_sort_key(value: str) -> tuple[str, str]:
-    """
-    The key to sort text the way the API sorts it: on its lowercase form first, then on the value itself. Only the letters
-    A to Z are lowercased, like PostgreSQL's lower() does under the C collation.
-    """
-    return value.translate(_ASCII_TO_LOWERCASE), value
 
 
 def groupby(mylist: list[T], f: Callable[[T], S]) -> Iterator[tuple[S, Iterator[T]]]:
