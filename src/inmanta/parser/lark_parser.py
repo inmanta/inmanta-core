@@ -22,14 +22,15 @@ import functools
 import logging
 import os
 import re
+import threading
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from re import error as RegexError
-from typing import NamedTuple, NoReturn, Optional, Union
+from typing import NamedTuple, NoReturn, Optional, Union, cast
 
 from lark import Lark, Token, Transformer, UnexpectedCharacters, UnexpectedEOF, UnexpectedInput, v_args
-from lark.exceptions import UnexpectedToken, VisitError
+from lark.exceptions import UnexpectedToken
 
 from inmanta.ast import LocatableString, Location, Namespace, Range, RuntimeException
 from inmanta.ast.blocks import BasicBlock
@@ -72,17 +73,21 @@ GRAMMAR_FILE = os.path.join(os.path.dirname(__file__), "inmanta.lark")
 with open(GRAMMAR_FILE, encoding="utf-8") as fh:
     GRAMMAR = fh.read()
 
-# Singleton parser: the LALR tables are built once per process.
-cached_parser: Optional[Lark] = None
+# Singleton parser: the LALR tables are built once per process. The transformer is embedded in the parser:
+# Lark runs its rule callbacks on each LALR reduce, so no parse tree is built. The transformer holds the file
+# and namespace of the parse in progress, so parse_lock serializes parses.
+cached_parser: Optional[tuple[Lark, "InmantaTransformer"]] = None
+parse_lock = threading.Lock()
 
 cache_manager = CacheManager("lark")
 
 
-def get_parser() -> Lark:
-    """Return the singleton parser, building it on first use."""
+def get_parser() -> tuple[Lark, "InmantaTransformer"]:
+    """Return the singleton parser and its embedded transformer, building them on first use."""
     global cached_parser
     if cached_parser is None:
-        cached_parser = Lark(GRAMMAR, parser="lalr", maybe_placeholders=False)
+        transformer = InmantaTransformer("", Namespace("__root__"))
+        cached_parser = (Lark(GRAMMAR, parser="lalr", maybe_placeholders=False, transformer=transformer), transformer)
     return cached_parser
 
 
@@ -213,9 +218,10 @@ def safe_decode(raw: str, warning_msg: str, location: Location) -> str:
 @v_args(inline=True)
 class InmantaTransformer(Transformer[Token, list[Statement]]):
     """
-    Transforms a Lark parse tree for the Inmanta DSL into the AST used by the compiler.
+    Builds the AST used by the compiler from the Inmanta DSL grammar rules.
 
-    Each method corresponds to one grammar rule alias.
+    Each method corresponds to one grammar rule alias. The transformer is embedded in the parser: Lark calls the
+    method of a rule when the LALR parser reduces it, so no parse tree is built.
 
     The class-level @v_args(inline=True) decorator makes every rule callback receive
     its children as individual positional arguments (instead of a single list[object]).
@@ -1338,23 +1344,9 @@ def convert_lark_error(e: UnexpectedInput, tfile: str) -> ParserException:
         if token is not None and token.type == "COLON" and vs:
             top = vs[-1]
             has_extends = any(isinstance(item, Token) and item.type == "EXTENDS" for item in vs)
-            if has_extends:
-                if hasattr(top, "data") and top.data.startswith("ns_ref"):
-                    # Tree-based: extract the last ID token from the ns_ref tree
-                    id_tokens = [t for t in top.children if isinstance(t, Token)]
-                    if id_tokens:
-                        id_tok = id_tokens[-1]
-                        id_r = Range(
-                            tfile,
-                            id_tok.line or line,
-                            id_tok.column or col,
-                            id_tok.line or line,
-                            (id_tok.column or col) + len(str(id_tok)),
-                        )
-                        return ParserException(id_r, str(id_tok), "Invalid identifier: Entity names must start with a capital")
-                elif isinstance(top, LocatableString):
-                    # Inline transformer: top is already the LocatableString from ns_ref
-                    return ParserException(top.location, str(top), "Invalid identifier: Entity names must start with a capital")
+            if has_extends and isinstance(top, LocatableString):
+                # top is the class reference the ns_ref rule callback already built
+                return ParserException(top.location, str(top), "Invalid identifier: Entity names must start with a capital")
 
         if token is not None:
             token_str = str(token)
@@ -1384,26 +1376,15 @@ def base_parse(ns: Namespace, tfile: str, content: Optional[str]) -> list[Statem
     # Add trailing newline to prevent issues with EOF
     data = data + "\n"
 
-    try:
-        tree = get_parser().parse(data)
-    except UnexpectedInput as e:
-        raise convert_lark_error(e, tfile) from e
-    except Exception as e:
-        r = Range(tfile, 1, 1, 1, 1)
-        raise ParserException(r, str(e), f"Parse error: {e}") from e
-
-    transformer = InmantaTransformer(tfile, ns)
-    try:
-        result = transformer.transform(tree)
-    except ParserException:
-        raise
-    except VisitError as e:
-        # Lark wraps exceptions from transformer methods in VisitError.
-        # Always unwrap to propagate the original exception unchanged.
-        raise e.orig_exc from e
-    except Exception as e:
-        r = Range(tfile, 1, 1, 1, 1)
-        raise ParserException(r, str(e), f"Transform error: {e}") from e
+    parser, transformer = get_parser()
+    with parse_lock:
+        transformer.file = tfile
+        transformer.namespace = ns
+        try:
+            # Lark annotates parse() as returning a tree; with an embedded transformer it returns the start rule's value
+            result = cast(Optional[list[Statement]], parser.parse(data))
+        except UnexpectedInput as e:
+            raise convert_lark_error(e, tfile) from e
 
     if result is None:
         return []
