@@ -6,6 +6,7 @@ from typing import Any, Optional, TypeVar, Generic, List
 
 from ply.lex import Lexer
 
+from inmanta.ast import LocatableString
 from inmanta.ast.statements import Statement
 
 __tabversion__: str
@@ -206,4 +207,4 @@ def yacc(
     debuglog: Optional[Any] = ...,
     errorlog: Optional[Any] = ...,
     picklefile: Optional[Any] = ...
-) -> LRParser[Statement]: ...
+) -> LRParser[Statement | LocatableString]: ...

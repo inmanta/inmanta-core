@@ -1,0 +1,4 @@
+---
+description: Type the AST building in the Lark parser without type ignores.
+change-type: patch
+destination-branches: [master]
