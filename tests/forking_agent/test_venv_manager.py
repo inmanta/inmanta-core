@@ -27,7 +27,7 @@ import pytest
 from inmanta import config, const, data
 from inmanta.agent import config as agent_config
 from inmanta.agent import executor
-from inmanta.data import PipConfig
+from inmanta.dto.install import PipConfig
 from utils import PipIndex, make_inmanta_module, retry_limited, wait_until_deployment_finishes
 
 

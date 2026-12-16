@@ -57,7 +57,9 @@ from inmanta.execute.runtime import (
 )
 
 if TYPE_CHECKING:
-    from inmanta.ast import BasicBlock, NamedType, Statement  # noqa: F401
+    from inmanta.ast import BasicBlock  # noqa: F401
+    from inmanta.ast.statements import Statement  # noqa: F401
+    from inmanta.ast.type import NamedType  # noqa: F401
     from inmanta.compiler import Compiler  # noqa: F401
     from inmanta.module import RelationPrecedenceRule
 
@@ -302,17 +304,6 @@ class Scheduler:
         LOGGER.debug("Anchormap took %f seconds", now - prev)
 
         return range_to_anchor_target
-
-    def anchormap(
-        self, compiler: "Compiler", statements: Sequence["Statement"], blocks: Sequence["BasicBlock"]
-    ) -> Sequence[tuple[Location, Location]]:
-        """
-        This methode exists for backward compatibility with inmantals
-        """
-        range_to_anchor_target = self.get_anchormap(compiler, statements, blocks)
-        range_to_range = [(f, t.location) for f, t in range_to_anchor_target]
-
-        return range_to_range
 
     @staticmethod
     def _resolve_proxy(variable: VariableABC[object]) -> Optional[VariableABC[object]]:

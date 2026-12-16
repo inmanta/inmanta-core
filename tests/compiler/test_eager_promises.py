@@ -25,7 +25,7 @@ import pytest
 from inmanta import compiler
 from inmanta.ast import Namespace
 from inmanta.ast.type import Type
-from inmanta.data.model import PipConfig
+from inmanta.dto.install import PipConfig
 from inmanta.execute.runtime import DelayedResultVariable, Instance, ListVariable, ProgressionPromise, ResultVariable
 from inmanta.module import InmantaModuleRequirement
 from utils import module_from_template

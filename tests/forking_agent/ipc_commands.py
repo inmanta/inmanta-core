@@ -23,7 +23,6 @@ import logging
 import inmanta.agent
 import inmanta.agent.executor
 import inmanta.config
-import inmanta.data
 import inmanta.loader
 import inmanta.protocol.ipc_light
 import inmanta.util

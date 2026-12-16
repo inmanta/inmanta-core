@@ -29,9 +29,10 @@ from asyncpg import Connection, UniqueViolationError
 from inmanta import const, data
 from inmanta.agent import executor
 from inmanta.const import TRANSIENT_STATES, VALID_STATES_ON_STATE_UPDATE, Change, ResourceState
-from inmanta.data import LogLine
 from inmanta.deploy import state
+from inmanta.dto import resource_state as dto_resource_state
 from inmanta.dto.diff import ResourceDiffStatus
+from inmanta.dto.log import LogLine
 from inmanta.protocol import Client
 from inmanta.resources import Id
 from inmanta.types import ResourceIdStr, ResourceVersionIdStr
@@ -66,7 +67,7 @@ class StateUpdateManager(abc.ABC):
         self,
         attribute_hash: str,
         result: executor.DeployReport,
-        state: Optional[state.ResourceState],
+        state: Optional[dto_resource_state.ResourceState],
         *,
         started: datetime.datetime,
         finished: datetime.datetime,
@@ -104,7 +105,7 @@ class StateUpdateManager(abc.ABC):
     async def update_resource_intent(
         self,
         environment: UUID,
-        intent: dict[ResourceIdStr, tuple[state.ResourceState, state.ResourceIntent]],
+        intent: dict[ResourceIdStr, tuple[dto_resource_state.ResourceState, state.ResourceIntent]],
         update_blocked_state: bool,
         connection: Optional[Connection] = None,
     ) -> None:
@@ -150,7 +151,7 @@ class ToDbUpdateManager(StateUpdateManager):
         """
         Update the db to reflect that deployment has started for a given resource.
         """
-        log_line = data.LogLine.log(
+        log_line = LogLine.log(
             logging.INFO,
             "Resource deploy started on agent %(agent)s, setting status to deploying",
             agent=resource_id.agent_name,
@@ -186,7 +187,7 @@ class ToDbUpdateManager(StateUpdateManager):
         self,
         attribute_hash: str,
         result: executor.DeployReport,
-        state: Optional[state.ResourceState],
+        state: Optional[dto_resource_state.ResourceState],
         *,
         started: datetime.datetime,
         finished: datetime.datetime,
@@ -389,7 +390,7 @@ class ToDbUpdateManager(StateUpdateManager):
     async def update_resource_intent(
         self,
         environment: UUID,
-        intent: dict[ResourceIdStr, tuple[state.ResourceState, state.ResourceIntent]],
+        intent: dict[ResourceIdStr, tuple[dto_resource_state.ResourceState, state.ResourceIntent]],
         update_blocked_state: bool,
         connection: Optional[Connection] = None,
     ) -> None:

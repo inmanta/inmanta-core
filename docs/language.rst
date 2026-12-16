@@ -22,15 +22,6 @@ The source is organized in modules. Each module is a git repository with the fol
     +-- pyproject.toml
     +-- setup.cfg
 
-.. note::
-    The module format shown above is the V2 module format, which is the current standard.
-    For more details on module formats and migration see :ref:`moddev-module`.
-
-.. note::
-    The legacy V1 module format used ``module.yml`` for metadata and a ``plugins/`` directory
-    for Python code. V1 modules are no longer supported. If you encounter V1 modules, migrate them
-    to V2 format.
-
 The ``model`` directory and the ``model/_init.cf`` file are required. The ``setup.cfg`` file
 defines the module's metadata and dependencies.
 

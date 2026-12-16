@@ -30,7 +30,8 @@ import inmanta
 from inmanta import const
 from inmanta.agent import executor, forking_executor
 from inmanta.const import PLUGINS_PACKAGE
-from inmanta.data.model import ModuleSource, ModuleSourceMetadata, PipConfig
+from inmanta.dto.code import ModuleSource, ModuleSourceMetadata
+from inmanta.dto.install import PipConfig
 from inmanta.signals import dump_ioloop_running, dump_threads
 from packaging import version
 from utils import PipIndex, log_contains, log_doesnt_contain, make_editable_inmanta_module, retry_limited

@@ -22,8 +22,8 @@ import uuid
 
 from inmanta.agent.executor import DeployReport, DryrunReport
 from inmanta.const import Change, HandlerResourceState
-from inmanta.data import LogLine
-from inmanta.data.model import AttributeStateChange
+from inmanta.dto.diff import AttributeStateChange
+from inmanta.dto.log import LogLine
 
 
 def test_risky_objects():

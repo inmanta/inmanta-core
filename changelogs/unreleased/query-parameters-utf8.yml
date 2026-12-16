@@ -1,0 +1,8 @@
+description: >
+  Fixed REST API calls with non-ASCII characters in a query parameter, such as `filter.name=École`. The server
+  decoded these characters wrongly, so the filter matched nothing and paging links past such a value returned the
+  wrong page. A query parameter that isn't valid UTF-8 gets a 400 response.
+change-type: patch
+destination-branches: [master, iso9, iso8]
+sections:
+  bugfix: "{{description}}"

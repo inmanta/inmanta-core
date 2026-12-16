@@ -405,7 +405,7 @@ class Agent(SessionEndpoint):
 
         """
 
-        state_dir = cfg.state_dir.get()
+        state_dir = config.state_dir.get()
         if not os.path.exists(state_dir):
             os.mkdir(state_dir)
 

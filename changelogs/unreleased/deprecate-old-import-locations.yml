@@ -1,0 +1,5 @@
+description: Importing a name from a module it moved away from now raises a deprecation warning that names the new module.
+change-type: minor
+destination-branches: [master]
+sections:
+  deprecation-note: "Importing a name from a module it moved away from is deprecated and stops working in the next major version. This covers `inmanta.data.model`, `inmanta.data.sqlalchemy`, `inmanta.agent.agent`, `inmanta.server.compilerservice` and the moved names in `inmanta.data`, `inmanta.agent`, `inmanta.deploy.state`, `inmanta.execute.proxy`, `inmanta.plugins` and `inmanta.server.services.environmentservice`. The deprecation warning names the module to import from."

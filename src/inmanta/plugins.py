@@ -49,9 +49,7 @@ from inmanta.ast import (
     UnsetException,
     WithComment,
 )
-from inmanta.ast.type import NamedType
-from inmanta.ast.type import Null as Null  # Moved, part of stable api
-from inmanta.ast.type import ReferenceType
+from inmanta.ast.type import NamedType, ReferenceType
 from inmanta.config import Config
 from inmanta.execute import proxy
 from inmanta.execute.proxy import DynamicProxy
@@ -59,7 +57,7 @@ from inmanta.execute.runtime import QueueScheduler, Resolver, ResultVariable
 from inmanta.execute.util import NoneValue, Unknown
 from inmanta.references import Reference
 from inmanta.stable_api import stable_api
-from inmanta.warnings import InmantaWarning
+from inmanta.warnings import InmantaWarning, deprecated_import_location
 
 T = TypeVar("T")
 T_FUNC = TypeVar("T_FUNC", bound=Callable[..., object])
@@ -68,7 +66,15 @@ if TYPE_CHECKING:
     from inmanta.ast.entity import Entity
     from inmanta.ast.statements import DynamicStatement
     from inmanta.ast.statements.call import FunctionCall
+    from inmanta.ast.type import Null as Null  # noqa: F401
     from inmanta.compiler import Compiler
+else:
+    __getattr__ = deprecated_import_location(
+        __name__,
+        {
+            "Null": "inmanta.ast.type",
+        },
+    )
 
 
 LOGGER = logging.getLogger(__name__)
@@ -262,8 +268,8 @@ class UnConvertibleEntity(inmanta_type.Type):
 PLUGIN_TYPES = {
     "any": inmanta_type.Any(),  # Any value will pass validation
     "expression": inmanta_type.Any(),  # Any value will pass validation
-    "null": Null(),  # Only NoneValue will pass validation
-    None: Null(),  # Only NoneValue will pass validation
+    "null": inmanta_type.Null(),  # Only NoneValue will pass validation
+    None: inmanta_type.Null(),  # Only NoneValue will pass validation
 }
 
 python_to_model = {
@@ -392,7 +398,7 @@ def to_dsl_type(python_type: type[object], location: Range, resolver: Namespace)
 
     # None to None
     if python_type is type(None) or python_type is None:
-        return Null()
+        return inmanta_type.Null()
 
     # Unions and optionals
     if typing_inspect.is_union_type(python_type):
@@ -402,10 +408,12 @@ def to_dsl_type(python_type: type[object], location: Range, resolver: Namespace)
             other_types = [tt for tt in typing.get_args(python_type) if not typing_inspect.is_optional_type(tt)]
             if len(other_types) == 0:
                 # Probably not possible
-                return Null()
+                return inmanta_type.Null()
             if len(other_types) == 1:
                 return inmanta_type.NullableType(to_dsl_type(other_types[0], location, resolver))
-            return inmanta_type.create_union([to_dsl_type(arg, location, resolver) for arg in other_types] + [Null()])
+            return inmanta_type.create_union(
+                [to_dsl_type(arg, location, resolver) for arg in other_types] + [inmanta_type.Null()]
+            )
         else:
             bases = [to_dsl_type(arg, location, resolver) for arg in typing.get_args(python_type)]
             return inmanta_type.create_union(bases)
