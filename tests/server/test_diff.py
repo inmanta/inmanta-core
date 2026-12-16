@@ -23,7 +23,7 @@ import uuid
 import pytest
 
 from inmanta import data
-from inmanta.types import ResourceIdStr, ResourceVersionIdStr
+from inmanta.types import ResourceVersionIdStr
 from utils import insert_with_link_to_configuration_model
 
 
@@ -389,33 +389,3 @@ async def test_validate_versions(client, environment, env_with_versions):
     assert result.code == 404
     result = await client.get_diff_of_versions(environment, 110, 100)
     assert result.code == 400
-
-
-async def test_diffs_sorted_case_insensitively(client, environment, env_with_versions):
-    """
-    Verify that the version diff and the dry-run diff sort resources on the lowercase form of their resource id first and
-    on the resource id itself second, like the resource lists do.
-    """
-    env_id = uuid.UUID(environment)
-    names = ["agent1", "Agent2", "agent-a", "agent_b", "internal", "Internal2", "Zeta", "alpha", "Alpha"]
-
-    def resource_id(name: str) -> ResourceIdStr:
-        return ResourceIdStr(f"std::testing::NullResource[internal,name={name}]")
-
-    # "internal2]" sorts before "internal]" because "2" sorts before "]"
-    expected = [
-        resource_id(name)
-        for name in ["agent-a", "agent1", "Agent2", "agent_b", "Alpha", "alpha", "Internal2", "internal", "Zeta"]
-    ]
-
-    for name in names:
-        await create_resource_in_multiple_versions(env_id, name, {2: {"value": 1}})
-    result = await client.get_diff_of_versions(environment, 1, 2)
-    assert result.code == 200
-    assert [resource_diff["resource_id"] for resource_diff in result.result["data"]] == expected
-
-    dryrun = await data.DryRun.create(env_id, 2, total=len(names))
-    await data.DryRun.add_results(dryrun.id, [data.DryRunResult(resource_id=resource_id(name), changes={}) for name in names])
-    result = await client.get_dryrun_diff(environment, 2, dryrun.id)
-    assert result.code == 200
-    assert [resource_diff["resource_id"] for resource_diff in result.result["data"]["diff"]] == expected

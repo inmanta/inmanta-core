@@ -22,7 +22,6 @@ from typing import Optional
 from inmanta import resources
 from inmanta.dto.diff import AttributeDiff, ResourceDiff, ResourceDiffStatus
 from inmanta.types import ResourceIdStr
-from inmanta.util import natural_sort_key
 
 
 class Attribute:
@@ -175,7 +174,7 @@ class Version:
             elif include_unmodified:
                 result.append(self._resources[res].unmodified())
 
-        return sorted(result, key=lambda r: natural_sort_key(r.resource_id))
+        return sorted(result, key=lambda r: r.resource_id)
 
 
 def generate_diff(
