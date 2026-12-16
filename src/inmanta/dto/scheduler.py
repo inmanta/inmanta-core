@@ -59,7 +59,7 @@ class SchedulerStatusReport(BaseModel):
     """
 
     # Can't type properly because of current module structure
-    scheduler_state: Mapping[ResourceIdStr, object]  # "True" type is deploy.state.ResourceState
+    scheduler_state: Mapping[ResourceIdStr, object]  # "True" type is dto.resource_state.ResourceState
     db_state: Mapping[ResourceIdStr, object]  # "True" type is deploy.state.ResourceIntent
     resource_states: Mapping[ResourceIdStr, const.ResourceState]
     discrepancies: list[Discrepancy] | dict[ResourceIdStr, list[Discrepancy]]

@@ -102,9 +102,6 @@ class LogLine(BaseModel):
     def to_dict(self) -> JsonType:
         """
         The dict representation used when writing these to the database and over the API.
-
-        This has to be built from the model rather than a fixed set of keys, because util._encode_common_types prefers
-        to_dict over pydantic serialization, so a subclass such as ResourceLog would otherwise lose its own fields.
         """
         return self.model_dump(by_alias=True)
 
@@ -123,7 +120,7 @@ class LogLine(BaseModel):
         # represent but pickle cannot, such as a type from handler code that is only imported on one side of the wire,
         # survive the round trip.
         # The json is carried inside a dict because pydantic types __getstate__ as returning one.
-        return {"json": util.json_encode(self.to_dict())}
+        return {"json": util.to_json(self.to_dict()).decode()}
 
     def __setstate__(self, state: Mapping[str, object]) -> None:
         encoded = state["json"]

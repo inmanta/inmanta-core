@@ -23,11 +23,13 @@ import gzip
 import importlib
 import inspect
 import io
+import json
 import logging
 import re
 import time
 import typing
 import uuid
+import warnings
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from datetime import datetime
@@ -56,10 +58,21 @@ if TYPE_CHECKING:
     from inmanta.protocol.rest.client import RESTClient
 
 
-# These live in inmanta.util so that low level code, in particular the DTOs, can encode itself without depending on the
-# protocol layer. Kept importable here because that is where they have always been part of the API.
-custom_json_encoder = util.protocol_json_encoder
-json_encode = util.json_encode
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def custom_json_encoder(o: object, tz_aware: bool = True) -> object:
+    """
+    Deprecated json.dumps default hook: encodes o like inmanta.util.to_json does, tz_aware is ignored.
+    """
+    return json.loads(util.to_json(o))
+
+
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def json_encode(value: object, tz_aware: bool = True) -> str:
+    """
+    Deprecated: use inmanta.util.to_json. Encodes the value like to_json does, tz_aware is ignored.
+    """
+    return util.to_json(value).decode()
+
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
@@ -1176,15 +1189,15 @@ def attach_warnings(code: int, value: Optional[JsonType], warnings: Optional[lis
     return code, value
 
 
-def gzipped_json(value: JsonType) -> tuple[bool, Union[bytes, str]]:
-    json_string = json_encode(value)
-    if len(json_string) < web.GZipContentEncoding.MIN_LENGTH:
-        return False, json_string
+def gzipped_json(value: JsonType) -> tuple[bool, bytes]:
+    json_bytes = util.to_json(value)
+    if len(json_bytes) < web.GZipContentEncoding.MIN_LENGTH:
+        return False, json_bytes
 
     gzip_value = io.BytesIO()
     gzip_file = gzip.GzipFile(mode="w", fileobj=gzip_value, compresslevel=web.GZipContentEncoding.GZIP_LEVEL)
 
-    gzip_file.write(json_string.encode())
+    gzip_file.write(json_bytes)
     gzip_file.close()
 
     return True, gzip_value.getvalue()

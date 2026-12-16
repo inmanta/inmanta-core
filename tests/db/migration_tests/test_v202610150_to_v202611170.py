@@ -26,7 +26,7 @@ import asyncpg
 import pytest
 
 from inmanta import data
-from inmanta.data.model import ResourceDiffStatus
+from inmanta.dto.diff import ResourceDiffStatus
 from inmanta.resources import Id
 
 file_name_regex = re.compile("test_v([0-9]{9})_to_v[0-9]{9}")

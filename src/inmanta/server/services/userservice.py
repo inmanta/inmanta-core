@@ -28,8 +28,7 @@ from pydantic import SecretStr
 import nacl.exceptions
 import nacl.pwhash
 from inmanta import const, data, protocol, util
-from inmanta.data import AuthMethod
-from inmanta.dto.auth import CurrentUser, LoginReturn, RoleAssignmentsPerEnvironment, User, UserWithRoles
+from inmanta.dto.auth import AuthMethod, CurrentUser, LoginReturn, RoleAssignmentsPerEnvironment, User, UserWithRoles
 from inmanta.protocol import common, exceptions
 from inmanta.protocol.auth import auth
 from inmanta.server import SLICE_DATABASE, SLICE_TRANSPORT, SLICE_USER

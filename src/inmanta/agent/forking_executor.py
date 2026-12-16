@@ -85,7 +85,6 @@ import inmanta.agent.executor
 import inmanta.agent.in_process_executor
 import inmanta.config
 import inmanta.const
-import inmanta.data
 import inmanta.dto.code
 import inmanta.env
 import inmanta.loader

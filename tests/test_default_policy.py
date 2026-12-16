@@ -24,7 +24,7 @@ import pytest
 import nacl
 import utils
 from inmanta import config, const, data
-from inmanta.data.model import AuthMethod
+from inmanta.dto.auth import AuthMethod
 from inmanta.protocol import endpoints
 from inmanta.server.config import AuthorizationProviderName
 

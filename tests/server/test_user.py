@@ -17,6 +17,7 @@ Contact: code@inmanta.com
 """
 
 import base64
+import dataclasses
 import datetime
 import logging
 import uuid
@@ -26,10 +27,12 @@ import pytest
 
 import nacl.pwhash
 from inmanta import config, const, data
-from inmanta.data.model import AuthMethod
-from inmanta.data.sqlalchemy import Token, TokenRepository
+from inmanta.db.models import Token
+from inmanta.db.repository.token import TokenRepository
+from inmanta.dto.auth import AuthMethod
 from inmanta.protocol import endpoints
 from inmanta.protocol.auth import auth
+from inmanta.protocol.endpoints import Client
 from inmanta.server import SLICE_USER, protocol
 
 
@@ -51,8 +54,43 @@ def server_pre_start(server_config, tmpdir):
 def auth_client(server_pre_start):
     token = auth.encode_token([str(const.ClientType.api.value)], expire=None)
     config.Config.set("client_rest_transport", "token", token)
-    auth_client = protocol.Client("client")
+    auth_client = Client("client")
     return auth_client
+
+
+@dataclasses.dataclass(frozen=True)
+class AdminEnvironment:
+    """
+    An environment together with a client that is logged in as the admin user that created it.
+    """
+
+    client: endpoints.Client
+    project_id: str
+    environment_id: str
+
+
+@pytest.fixture
+async def admin_environment(server: protocol.Server, auth_client: endpoints.Client) -> AdminEnvironment:
+    """
+    Create the admin user, log in as that user and create a project and environment with the resulting session.
+    """
+    user = data.User(
+        username="admin",
+        password_hash=nacl.pwhash.str("adminadmin".encode()).decode(),
+        auth_method=AuthMethod.database,
+    )
+    await user.insert()
+    response = await auth_client.login("admin", "adminadmin")
+    assert response.code == 200
+    config.Config.set("client_rest_transport", "token", response.result["data"]["token"])
+    admin_client = Client("client")
+
+    response = await admin_client.project_create(name="test")
+    assert response.code == 200
+    project_id = response.result["data"]["id"]
+    response = await admin_client.environment_create(project_id=project_id, name="test")
+    assert response.code == 200
+    return AdminEnvironment(client=admin_client, project_id=project_id, environment_id=response.result["data"]["id"])
 
 
 async def test_create_and_delete_user(server: protocol.Server, auth_client: endpoints.Client) -> None:
@@ -128,7 +166,7 @@ async def test_login(server: protocol.Server, client: endpoints.Client, auth_cli
     token = response.result["data"]["token"]
     config.Config.set("client_rest_transport", "token", token)
 
-    new_auth_client = protocol.Client("client")
+    new_auth_client = Client("client")
     response = await new_auth_client.list_users()
     assert response.code == 200
     assert response.result["data"][0]["username"] == "admin"
@@ -226,7 +264,7 @@ async def test_login_renew(server: protocol.Server, auth_client: endpoints.Clien
 
     # A client holding the session token can renew it (no password), getting a new token and lifetime.
     config.Config.set("client_rest_transport", "token", session_token)
-    session_client = protocol.Client("client")
+    session_client = Client("client")
     renew = await session_client.login_renew()
     assert renew.code == 200
     assert renew.result["data"]["expires_in"] == 3600
@@ -236,7 +274,7 @@ async def test_login_renew(server: protocol.Server, auth_client: endpoints.Clien
 
     # The renewed token authenticates subsequent calls.
     config.Config.set("client_rest_transport", "token", new_token)
-    renewed_client = protocol.Client("client")
+    renewed_client = Client("client")
     assert (await renewed_client.list_users()).code == 200
 
 
@@ -252,7 +290,7 @@ async def test_login_renew_reflects_current_admin_status(server: protocol.Server
     # Promote the user, then renew: the fresh token must reflect the new admin status.
     assert (await auth_client.set_is_admin("admin", True)).code == 200
     config.Config.set("client_rest_transport", "token", session_token)
-    session_client = protocol.Client("client")
+    session_client = Client("client")
     renew = await session_client.login_renew()
     assert renew.code == 200
     assert jwt.decode(renew.result["data"]["token"], options={"verify_signature": False})[const.INMANTA_IS_ADMIN_URN] is True
@@ -294,7 +332,7 @@ async def test_login_renew_rejects_external_issuer_token(server: protocol.Server
         algorithm="HS256",
     )
     config.Config.set("client_rest_transport", "token", external_token)
-    external_client = protocol.Client("client")
+    external_client = Client("client")
 
     response = await external_client.login_renew()
     assert response.code == 400
@@ -353,7 +391,7 @@ async def test_environment_create_token(server: protocol.Server, auth_client: en
     assert response.code == 200
     token = response.result["data"]["token"]
     config.Config.set("client_rest_transport", "token", token)
-    auth_client = protocol.Client("client")
+    auth_client = Client("client")
 
     response = await auth_client.project_create(name="test")
     assert response.code == 200
@@ -374,8 +412,7 @@ async def test_environment_create_token(server: protocol.Server, auth_client: en
     assert claims[const.INMANTA_CREATED_BY_URN] == "admin"
     assert "sub" not in claims
 
-    # By default the token is non-idempotent: it carries a jti and is tracked in the registry so it
-    # can be listed and revoked.
+    # The token carries a jti and is tracked in the registry so it can be listed and revoked.
     assert "jti" in claims
     response = await auth_client.environment_token_list(tid=env_id)
     assert response.code == 200
@@ -383,7 +420,7 @@ async def test_environment_create_token(server: protocol.Server, auth_client: en
 
     # A call made with that token is attributed to its creator in the access log, instead of user=<>.
     config.Config.set("client_rest_transport", "token", api_token)
-    token_client = protocol.Client("client")
+    token_client = Client("client")
     caplog.clear()
     with caplog.at_level(logging.DEBUG, logger="inmanta.protocol.rest"):
         response = await token_client.environment_create_token(tid=env_id, client_types=["api"])
@@ -444,7 +481,7 @@ async def test_set_password_self_service_requires_current(
     response = await auth_client.login("carol", old)
     assert response.code == 200
     config.Config.set("client_rest_transport", "token", response.result["data"]["token"])
-    carol_client = protocol.Client("client")
+    carol_client = Client("client")
 
     # Self-service without the current password is refused.
     response = await carol_client.set_password("carol", new)
@@ -509,40 +546,16 @@ async def test_password_nfkc(server: protocol.Server, auth_client: endpoints.Cli
     assert (await auth_client.login("olof", composed)).code == 200
 
 
-async def test_token_registry(server: protocol.Server, auth_client: endpoints.Client) -> None:
+async def test_token_registry(admin_environment: AdminEnvironment) -> None:
     """
-    Non-idempotent tokens are registered in the token registry and can be listed and revoked; idempotent
-    tokens stay stateless (no jti, not tracked). A revoked token is rejected on subsequent requests.
+    Ensure tokens created through the environment_auth API are registered in the token registry and can be
+    listed and revoked. A revoked token is rejected on subsequent requests.
     """
-    user = data.User(
-        username="admin",
-        password_hash=nacl.pwhash.str("adminadmin".encode()).decode(),
-        auth_method=AuthMethod.database,
-    )
-    await user.insert()
+    admin_client = admin_environment.client
+    env_id = admin_environment.environment_id
 
-    response = await auth_client.login("admin", "adminadmin")
-    assert response.code == 200
-    config.Config.set("client_rest_transport", "token", response.result["data"]["token"])
-    admin_client = protocol.Client("client")
-
-    response = await admin_client.project_create(name="test")
-    assert response.code == 200
-    project_id = response.result["data"]["id"]
-    response = await admin_client.environment_create(project_id=project_id, name="test")
-    assert response.code == 200
-    env_id = response.result["data"]["id"]
-
-    # An idempotent token is stateless: no jti and not tracked in the registry.
-    response = await admin_client.environment_create_token(tid=env_id, client_types=["api"], idempotent=True)
-    assert response.code == 200
-    assert "jti" not in jwt.decode(response.result["data"], options={"verify_signature": False})
-    response = await admin_client.environment_token_list(tid=env_id)
-    assert response.code == 200
-    assert response.result["data"] == []
-
-    # A non-idempotent token gets a jti and is registered.
-    response = await admin_client.environment_create_token(tid=env_id, client_types=["api"], idempotent=False)
+    # The token gets a jti and is registered.
+    response = await admin_client.environment_create_token(tid=env_id, client_types=["api"])
     assert response.code == 200
     revocable_token = response.result["data"]
     jti = jwt.decode(revocable_token, options={"verify_signature": False})["jti"]
@@ -556,7 +569,7 @@ async def test_token_registry(server: protocol.Server, auth_client: endpoints.Cl
 
     # The registered token works for authenticated calls.
     config.Config.set("client_rest_transport", "token", revocable_token)
-    token_client = protocol.Client("client")
+    token_client = Client("client")
     response = await token_client.environment_token_list(tid=env_id)
     assert response.code == 200
 
@@ -583,7 +596,7 @@ async def test_token_registry(server: protocol.Server, auth_client: endpoints.Cl
     legacy_token = auth.encode_token([str(const.ClientType.api.value)], environment=str(env_id))
     assert "jti" not in jwt.decode(legacy_token, options={"verify_signature": False})
     config.Config.set("client_rest_transport", "token", legacy_token)
-    legacy_client = protocol.Client("client")
+    legacy_client = Client("client")
     response = await legacy_client.environment_token_list(tid=env_id)
     assert response.code == 200
 
@@ -592,10 +605,10 @@ async def test_token_registry(server: protocol.Server, auth_client: endpoints.Cl
     assert response.code == 404
 
     # A token cannot be revoked through a different environment (no cross-environment revoke).
-    response = await admin_client.environment_create_token(tid=env_id, client_types=["api"], idempotent=False)
+    response = await admin_client.environment_create_token(tid=env_id, client_types=["api"])
     assert response.code == 200
     other_jti = jwt.decode(response.result["data"], options={"verify_signature": False})["jti"]
-    response = await admin_client.environment_create(project_id=project_id, name="other")
+    response = await admin_client.environment_create(project_id=admin_environment.project_id, name="other")
     assert response.code == 200
     other_env = response.result["data"]["id"]
     response = await admin_client.environment_token_revoke(tid=other_env, jti=other_jti)
@@ -609,7 +622,7 @@ async def test_token_registry(server: protocol.Server, auth_client: endpoints.Cl
         [str(const.ClientType.api.value)], environment=str(env_id), custom_claims={"jti": "not-a-uuid"}
     )
     config.Config.set("client_rest_transport", "token", bad_token)
-    bad_client = protocol.Client("client")
+    bad_client = Client("client")
     response = await bad_client.environment_token_list(tid=env_id)
     assert response.code == 403
 
@@ -636,7 +649,7 @@ async def test_token_registry_external_issuer(server: protocol.Server, auth_clie
             algorithm="HS256",
         )
         config.Config.set("client_rest_transport", "token", token)
-        return protocol.Client("client")
+        return Client("client")
 
     # Keycloak-style jti (not a UUID) and a UUID jti that is not in the registry are both accepted.
     for jti in ["onrtac:e529b20d-0b0e-4d6e-9f3a-3c8f1b2a7d11", str(uuid.uuid4())]:
@@ -646,31 +659,17 @@ async def test_token_registry_external_issuer(server: protocol.Server, auth_clie
     # A token from the signing configuration with an unknown jti is still rejected.
     unknown_token = auth.encode_token([str(const.ClientType.api.value)], custom_claims={"jti": str(uuid.uuid4())})
     config.Config.set("client_rest_transport", "token", unknown_token)
-    response = await protocol.Client("client").project_list()
+    response = await Client("client").project_list()
     assert response.code == 403
 
 
-async def test_token_expire_param(server: protocol.Server, auth_client: endpoints.Client) -> None:
+async def test_token_expire_param(admin_environment: AdminEnvironment) -> None:
     """
     An explicit expire on environment_create_token drives both the JWT exp claim and the registry
-    expires_at; a non-positive expire and the idempotent+expire combination are rejected.
+    expires_at; a non-positive expire is rejected.
     """
-    user = data.User(
-        username="admin",
-        password_hash=nacl.pwhash.str("Str0ng-Pass!".encode()).decode(),
-        auth_method=AuthMethod.database,
-    )
-    await user.insert()
-    response = await auth_client.login("admin", "Str0ng-Pass!")
-    assert response.code == 200
-    config.Config.set("client_rest_transport", "token", response.result["data"]["token"])
-    admin_client = protocol.Client("client")
-
-    response = await admin_client.project_create(name="test")
-    assert response.code == 200
-    response = await admin_client.environment_create(project_id=response.result["data"]["id"], name="test")
-    assert response.code == 200
-    env_id = response.result["data"]["id"]
+    admin_client = admin_environment.client
+    env_id = admin_environment.environment_id
 
     # The expire argument drives the exp claim and the registry expires_at.
     response = await admin_client.environment_create_token(tid=env_id, client_types=["api"], expire=3600)
@@ -687,7 +686,7 @@ async def test_token_expire_param(server: protocol.Server, auth_client: endpoint
 
     # The expiring token authenticates as long as it has not expired.
     config.Config.set("client_rest_transport", "token", expiring_token)
-    token_client = protocol.Client("client")
+    token_client = Client("client")
     response = await token_client.environment_token_list(tid=env_id)
     assert response.code == 200
 
@@ -697,9 +696,32 @@ async def test_token_expire_param(server: protocol.Server, auth_client: endpoint
     response = await admin_client.environment_create_token(tid=env_id, client_types=["api"], expire=-5)
     assert response.code == 400
 
-    # An idempotent token carries no time-based claims, so it cannot have an expiry.
-    response = await admin_client.environment_create_token(tid=env_id, client_types=["api"], idempotent=True, expire=3600)
-    assert response.code == 400
+
+@pytest.mark.parametrize(
+    "api_version, client_types, expected_status_code",
+    [
+        (1, ["agent"], 400),
+        (1, ["api", "agent"], 400),
+        (1, ["api", "compiler"], 200),
+        (2, ["agent"], 400),
+        (2, ["api", "agent"], 400),
+        (2, ["api", "compiler"], 200),
+    ],
+)
+async def test_create_token_refuses_agent_client_type(
+    admin_environment: AdminEnvironment, api_version: int, client_types: list[str], expected_status_code: int
+) -> None:
+    """
+    Verify that the POST /api/v1/environment_auth and POST /api/v2/environment_auth endpoints refuse to create a
+    token for the agent client type, while they still create tokens for the other client types.
+    """
+    client = admin_environment.client
+    env_id = admin_environment.environment_id
+    if api_version == 1:
+        response = await client.create_token(tid=env_id, client_types=client_types)
+    else:
+        response = await client.environment_create_token(tid=env_id, client_types=client_types)
+    assert response.code == expected_status_code, response.result
 
 
 async def test_token_registry_cleanup(server: protocol.Server) -> None:

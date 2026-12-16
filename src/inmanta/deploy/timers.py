@@ -26,8 +26,8 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from inmanta import data, util
-from inmanta.deploy.state import Blocked, Compliance, ResourceState
 from inmanta.deploy.work import TaskPriority
+from inmanta.dto.resource_state import Blocked, Compliance, ResourceState
 from inmanta.types import ResourceIdStr
 
 if TYPE_CHECKING:

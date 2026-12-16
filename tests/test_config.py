@@ -24,9 +24,8 @@ import psutil
 import pytest
 from tornado import netutil
 
-import inmanta.agent.config as cfg
 from inmanta import const, protocol
-from inmanta.config import Config, Option, option_as_default
+from inmanta.config import Config, Option, is_list, is_lower_bounded_int, option_as_default
 from inmanta.const import ClientType
 from inmanta.protocol.auth.decorators import auth
 from inmanta.server.protocol import Server, ServerSlice
@@ -320,20 +319,20 @@ async def test_bind_port(unused_tcp_port, async_finalizer):
 
 
 def test_option_is_list():
-    option: Option = Option("test", "list", "default,values", "documentation", cfg.is_list)
+    option: Option = Option("test", "list", "default,values", "documentation", is_list)
     option.set("some,values")
     assert option.get() == ["some", "values"]
 
 
 def test_option_is_list_empty():
-    option: Option = Option("test", "list", "default,values", "documentation", cfg.is_list)
+    option: Option = Option("test", "list", "default,values", "documentation", is_list)
     option.set("")
     assert option.get() == []
 
 
 def test_option_is_lower_bounded_int():
     lower_bound = 1
-    option: Option = Option("test", "lb_int", lower_bound, "documentation", cfg.is_lower_bounded_int(lower_bound))
+    option: Option = Option("test", "lb_int", lower_bound, "documentation", is_lower_bounded_int(lower_bound))
     option.set("2")
     assert option.get() == 2
 
