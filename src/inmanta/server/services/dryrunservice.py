@@ -99,18 +99,14 @@ class DyrunService(protocol.ServerSlice):
         if model is None:
             raise NotFound("The requested version does not exist.")
 
-        # fetch the resources of this cm that are part of the dryrun
-        if resources is None:
-            rvs = await data.Resource.get_resources_for_version(environment=env.id, version=version_id)
-            in_scope = {res.resource_id for res in rvs}
-        else:
-            in_scope = set(resources)
+        in_scope = set(resources) if resources is not None else None
 
         # Create a dryrun document
         dryrun = await data.DryRun.create(
             environment=env.id,
             model=version_id,
-            total=len(in_scope),
+            # The total of a version is the number of resources it contains
+            total=len(in_scope) if in_scope is not None else model.total,
             resource_filter=resource_filter,
             context=context,
         )
@@ -125,7 +121,7 @@ class DyrunService(protocol.ServerSlice):
                     dryrun.id,
                     const.AGENT_SCHEDULER_ID,
                     version_id,
-                    list(in_scope) if resources is not None else None,
+                    list(in_scope) if in_scope is not None else None,
                 )
             )
         else:
