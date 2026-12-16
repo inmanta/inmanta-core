@@ -97,7 +97,6 @@ async def test_text_columns_use_c_collation(
     collations_before = await get_collations(postgresql_client)
     assert "C" not in collations_before.values()
     table_files_before = await get_table_files(postgresql_client)
-    # The dump predates an earlier migration that changes other columns, so only the text values are compared
     text_values_before = await get_text_values(postgresql_client, collations_before)
     assert text_values_before["resource_persistent_state"]
     rps_indexes_before = await get_indexes(postgresql_client, "resource_persistent_state")
