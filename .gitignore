@@ -48,6 +48,7 @@ coverage.xml
 # Generated
 src/*/parser/parser.out
 src/*/parser/parsetab.py
+.hypothesis
 
 # Venv
 .env
