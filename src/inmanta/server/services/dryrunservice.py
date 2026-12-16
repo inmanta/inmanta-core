@@ -39,6 +39,7 @@ from inmanta.server import (
 )
 from inmanta.server.agentmanager import AgentManager, AutostartedAgentManager
 from inmanta.types import Apireturn, ResourceIdStr, ResourceVersionIdStr
+from inmanta.util import natural_sort_key
 
 LOGGER = logging.getLogger(__name__)
 
@@ -209,7 +210,7 @@ class DyrunService(protocol.ServerSlice):
                     to_resources.pop(resource_id)
 
         version_diff += diff.generate_diff(from_resources, to_resources, include_unmodified=True)
-        version_diff.sort(key=lambda r: r.resource_id)
+        version_diff.sort(key=lambda r: natural_sort_key(r.resource_id))
         dto = DryRunReport(summary=dryrun, diff=version_diff)
 
         return dto
