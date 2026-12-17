@@ -181,6 +181,7 @@ allow if {
 
 # Allow access to everything. This admin role is not scoped to a specific environment.
 # Users with this privilege can also create/delete project and environments and add/delete users, etc.
+# A token that is scoped to an environment only gets this access on that environment.
 
 allow if {
     input.token["urn:inmanta:is_admin"] == true

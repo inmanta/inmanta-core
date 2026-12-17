@@ -333,6 +333,7 @@ async def test_default_policy_create_token(server) -> None:
             None,
         ),
         ({}, True, None, True),
+        ({"env2": ["environment-expert-admin"]}, True, None, True),
     ],
 )
 async def test_default_policy_environment_scoped_token(
