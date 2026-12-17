@@ -32,8 +32,7 @@ async def update(connection: Connection) -> None:
 
     The lists that users see sort text on (lower(col), col), and resource lists break ties on the resource id in the same
     way. The indexes that only served to sort the resource lists are replaced by indexes in that order, and discovered
-    resources get one for their default sort. The resource list indexes end on lower(resource_id): the database only
-    sorts on resource_id itself among resource ids that differ only in case, so it doesn't need to be in the index.
+    resources get one for their default sort.
     """
     schema = """
         DROP INDEX public.resource_persistent_state_environment_agent_resource_id_idx;
@@ -171,6 +170,8 @@ async def update(connection: Connection) -> None:
             ALTER COLUMN source TYPE varchar COLLATE "C",
             ALTER COLUMN resource_id TYPE varchar COLLATE "C";
 
+        -- The next three indexes end on lower(resource_id), without resource_id itself. The sort on resource_id only
+        -- orders resource ids that differ only in case: the database sorts those few rows itself.
         CREATE INDEX resource_persistent_state_env_lower_agent_index
             ON public.resource_persistent_state (environment, lower(agent), agent, lower(resource_id));
         CREATE INDEX resource_persistent_state_env_lower_resource_type_index
