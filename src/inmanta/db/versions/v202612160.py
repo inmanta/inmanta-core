@@ -170,8 +170,9 @@ async def update(connection: Connection) -> None:
             ALTER COLUMN source TYPE varchar COLLATE "C",
             ALTER COLUMN resource_id TYPE varchar COLLATE "C";
 
-        -- The next three indexes end on lower(resource_id), without resource_id itself. The sort on resource_id only
-        -- orders resource ids that differ only in case: the database sorts those few rows itself.
+        -- The resource list sorts on (lower(col), col, lower(resource_id), resource_id). The next three indexes leave out the
+        -- final resource_id to stay smaller: it only orders resource ids that differ only in case, and PostgreSQL sorts those
+        -- few rows itself.
         CREATE INDEX resource_persistent_state_env_lower_agent_index
             ON public.resource_persistent_state (environment, lower(agent), agent, lower(resource_id));
         CREATE INDEX resource_persistent_state_env_lower_resource_type_index
