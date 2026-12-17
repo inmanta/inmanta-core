@@ -330,6 +330,9 @@ async def test_api(init_dataclasses_and_load_schema):
     shouldbe = {"agents": [{"name": "agent4", "paused": False, "environment": env2.id, "state": "down"}]}
     assert_equal_ish(shouldbe, all_agents)
 
+    with pytest.raises(BadRequest, match="limit parameter must be at least 1, got 0"):
+        await am.list_agents(env=env, limit=0)
+
 
 async def test_expire_all_sessions_in_db(init_dataclasses_and_load_schema):
     project = data.Project(name="test")
