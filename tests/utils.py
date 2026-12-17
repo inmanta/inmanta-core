@@ -22,6 +22,7 @@ import configparser
 import datetime
 import enum
 import functools
+import hashlib
 import json
 import logging
 import math
@@ -31,6 +32,7 @@ import queue
 import random
 import re
 import shutil
+import sys
 import uuid
 from collections import abc
 from collections.abc import Sequence
@@ -39,8 +41,8 @@ from datetime import timezone
 from logging import LogRecord
 from typing import TYPE_CHECKING, Any, Collection, Mapping, Optional, Set, TypeVar, Union
 
+import pydantic
 import pytest
-import yaml
 from tornado import httpclient
 from tornado.httpclient import HTTPRequest
 
@@ -50,23 +52,19 @@ import inmanta.util
 import packaging.requirements
 import packaging.version
 from _pytest.mark import MarkDecorator
-from inmanta import config, const, data, env, module, protocol, util
+from inmanta import config, const, data, env, loader, module, protocol, util
 from inmanta.agent import config as cfg
 from inmanta.agent.code_manager import CodeManager
-from inmanta.agent.executor import ExecutorBlueprint, InmantaModuleInstallSpec
-from inmanta.data.model import (
-    LEGACY_PIP_DEFAULT,
-    AuthMethod,
-    InmantaModule,
-    ModuleFileMetadata,
-    ModuleSourceMetadata,
-    PipConfig,
-    SchedulerStatusReport,
-)
-from inmanta.deploy import state
+from inmanta.agent.executor import EditableModuleInstall, ExecutorBlueprint, InmantaModuleInstallSpec
 from inmanta.deploy.scheduler import ResourceScheduler
 from inmanta.deploy.state import ResourceIntent
-from inmanta.moduletool import ModuleTool
+from inmanta.dto.auth import AuthMethod
+from inmanta.dto.code import InmantaModule, ModuleFileMetadata
+from inmanta.dto.install import LEGACY_PIP_DEFAULT, PipConfig
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult
+from inmanta.dto.scheduler import SchedulerStatusReport
+from inmanta.env import CommandRunner
+from inmanta.moduletool import BUILD_FILE_IGNORE_PATTERN, ModuleTool
 from inmanta.protocol import Client, SessionEndpoint, methods, methods_v2
 from inmanta.protocol.auth import auth, policy_engine
 from inmanta.server.bootloader import InmantaBootloader
@@ -80,6 +78,12 @@ from inmanta.vendor import libpip2pi
 T = TypeVar("T")
 
 LOGGER = logging.getLogger(__name__)
+
+# The pyproject.toml of a test module whose files are registered directly with the server
+MODULE_PYPROJECT_TOML: bytes = b"""[build-system]
+requires = ["setuptools>=70.1"]
+build-backend = "setuptools.build_meta"
+"""
 
 if TYPE_CHECKING:
     from conftest import CompileRunnerMock
@@ -560,13 +564,13 @@ class ClientHelper:
         )
         assert res.code == 200, res.result
         if wait_for_released:
-            await retry_limited(functools.partial(self.is_released, version), timeout=1, interval=0.05)
+            await self.wait_for_released(version)
 
     async def wait_for_released(self, version: int | None = None):
         """
         Version None means latest
         """
-        await retry_limited(functools.partial(self.is_released, version), timeout=1, interval=0.05)
+        await retry_limited(functools.partial(self.is_released, version), timeout=2, interval=0.05)
 
     async def is_released(self, version: int | None = None) -> bool:
         """Version None means latest"""
@@ -648,8 +652,6 @@ def create_python_package(
     path: str,
     *,
     requirements: Optional[Sequence[inmanta.util.CanonicalRequirement]] = None,
-    install: bool = False,
-    editable: bool = False,
     publish_index: Optional[PipIndex] = None,
     optional_dependencies: Optional[dict[str, Sequence[inmanta.util.CanonicalRequirement]]] = None,
 ) -> None:
@@ -660,9 +662,6 @@ def create_python_package(
     :param pkg_version: The version of the package.
     :param path: The path to an empty or non-existant directory to create the package in.
     :param requirements: The requirements for the package, if any.
-    :param install: Install the newly created package in the active Python environment. Requires virtualenv to be installed in
-        the Python environment unless editable is True.
-    :param editable: Whether to install the package in editable mode, ignored if install is False.
     :param publish_index: Publish to the given local path index. Requires virtualenv to be installed in the python environment.
     """
     if os.path.exists(path):
@@ -707,12 +706,6 @@ author = Inmanta <code@inmanta.com>
                 requirements_as_string = "".join(f"\n  {req}" for req in requirements)
                 fd.write(f"\n{option_name} ={requirements_as_string}")
 
-    if install:
-        env.process_env.install_for_config(
-            requirements=[],
-            paths=[env.LocalPackagePath(path=path, editable=editable)],
-            config=PipConfig(use_system_config=True),
-        )
     if publish_index is not None:
         with build.env.DefaultIsolatedEnv() as build_env:
             builder = build.ProjectBuilder(source_dir=path, python_executable=build_env.python_executable)
@@ -734,6 +727,7 @@ def module_from_template(
     ] = None,
     install: bool = False,
     editable: bool = False,
+    pip_config: Optional[PipConfig] = None,
     publish_index: Optional[PipIndex] = None,
     new_content_init_cf: Optional[str] = None,
     new_content_init_py: Optional[str] = None,
@@ -752,6 +746,7 @@ def module_from_template(
     :param install: Install the newly created module with the module tool. Requires virtualenv to be installed in the
         python environment unless editable is True.
     :param editable: Whether to install the module in editable mode, ignored if install is False.
+    :param pip_config: The pip config to install the module and its dependencies with. Required if install is True.
     :param publish_index: Publish to the given local path index. Requires virtualenv to be installed in the python environment.
     :param new_content_init_cf: The new content of the _init.cf file.
     :param new_content_init_py: The new content of the __init__.py file.
@@ -820,82 +815,25 @@ def module_from_template(
     with open(config_file, "w") as fh:
         config.write(fh)
     if install:
+        assert pip_config is not None, "pip_config must be set when install is True"
         if editable:
             env.process_env.install_for_config(
                 requirements=[],
                 paths=[env.LocalPackagePath(path=dest_dir, editable=True)],
-                config=PipConfig(use_system_config=True),
+                config=pip_config,
             )
         else:
             mod_artifact_paths = ModuleTool().build(path=dest_dir, wheel=True)
             env.process_env.install_for_config(
                 requirements=[],
                 paths=[env.LocalPackagePath(path=mod_artifact_paths[0])],
-                config=PipConfig(use_system_config=True),
+                config=pip_config,
             )
     if publish_index is not None:
         ModuleTool().build(path=dest_dir, output_dir=publish_index.artifact_dir, wheel=True)
         publish_index.publish()
     with open(config_file) as fh:
         return module.ModuleV2Metadata.parse(fh)
-
-
-def v1_module_from_template(
-    source_dir: str,
-    dest_dir: str,
-    *,
-    new_version: Optional[packaging.version.Version] = None,
-    new_name: Optional[str] = None,
-    new_requirements: Optional[Sequence[Union[module.InmantaModuleRequirement, inmanta.util.CanonicalRequirement]]] = None,
-    new_content_init_cf: Optional[str] = None,
-    new_content_init_py: Optional[str] = None,
-) -> module.ModuleV2Metadata:
-    """
-    Creates a v1 module from a template.
-
-    :param source_dir: The directory where the original module lives.
-    :param dest_dir: The directory to use to copy the original to and to stage any changes in.
-    :param new_version: The new version for the module, if any.
-    :param new_name: The new name of the inmanta module, if any.
-    :param new_requirements: The new Python requirements for the module, if any.
-    :param new_content_init_cf: The new content of the _init.cf file.
-    :param new_content_init_py: The new content of the __init__.py file.
-    """
-    shutil.copytree(source_dir, dest_dir)
-    config_file: str = os.path.join(dest_dir, module.ModuleV1.MODULE_FILE)
-    config: dict[str, object] = configparser.ConfigParser()
-    with open(config_file) as fd:
-        config = yaml.safe_load(fd)
-    if new_version is not None:
-        config["version"] = str(new_version)
-    if new_name is not None:
-        config["name"] = new_name
-    if new_content_init_cf is not None:
-        init_cf_file = os.path.join(dest_dir, "model", "_init.cf")
-        with open(init_cf_file, "w", encoding="utf-8") as fd:
-            fd.write(new_content_init_cf)
-    if new_content_init_py is not None:
-        plugins_dir: str = os.path.join(dest_dir, "plugins")
-        os.makedirs(plugins_dir, exist_ok=True)
-        init_py_file: str = os.path.join(plugins_dir, "__init__.py")
-        with open(init_py_file, "w", encoding="utf-8") as fd:
-            fd.write(new_content_init_py)
-    with open(config_file, "w") as fd:
-        yaml.dump(config, fd)
-    if new_requirements:
-        with open(os.path.join(dest_dir, "requirements.txt"), "w") as fd:
-            fd.write(
-                "\n".join(
-                    (
-                        str(req)
-                        if isinstance(req, packaging.requirements.Requirement)
-                        else str(req.get_python_package_requirement())
-                    )
-                    for req in new_requirements
-                )
-            )
-    with open(config_file) as fd:
-        return module.ModuleV1Metadata.parse(fd)
 
 
 def parse_datetime_to_utc(time: str) -> datetime.datetime:
@@ -1069,13 +1007,79 @@ def make_requires(resources: Mapping[ResourceIdStr, ResourceIntent]) -> Mapping[
     return {k: {req for req in resource.attributes.get("requires", [])} for k, resource in resources.items()}
 
 
+def make_editable_inmanta_module(
+    module_name: str,
+    content: str,
+    *,
+    submodules: Optional[Mapping[str, str]] = None,
+    requirements: Sequence[str] = (),
+    extras_require: Optional[Mapping[str, Sequence[str]]] = None,
+    extras: Sequence[str] = (),
+) -> EditableModuleInstall:
+    """
+    Build an editable inmanta module named ``module_name``, as the agent receives it in a blueprint.
+
+    A module whose files are transported is carried in the blueprint as an EditableModuleInstall. On the agent side it
+    is rebuilt as an installable python package and pip installed in editable mode into the executor venv; the executor
+    then imports it straight from the venv. The source ``content`` becomes the ``__init__.py`` of the module's
+    ``inmanta_plugins.<module_name>`` package.
+
+    The module's python dependencies are declared as ``install_requires`` in its setup.cfg, which is the only place
+    they travel: pip resolves them when it installs the rebuilt module in editable mode.
+
+    :param submodules: The source of each plain python module next to that ``__init__.py``, keyed by its name relative
+        to the package, e.g. {"handlers": "..."} for ``inmanta_plugins/<module_name>/handlers.py``.
+    :param extras_require: The optional dependencies of the module, keyed by the name of their extra, declared in its
+        setup.cfg.
+    :param extras: The extras of the module that the agent installs along with it.
+    :return: the EditableModuleInstall to add to a blueprint's ``editable_modules``. Add the module name to the
+        blueprint's ``inmanta_modules_to_load`` as well for the executor to import it.
+    """
+    package_dir = f"{const.PLUGINS_PACKAGE}/{module_name}"
+    python_files: dict[str, str] = {f"{package_dir}/__init__.py": content}
+    for submodule, source in (submodules or {}).items():
+        python_files[f"{package_dir}/{submodule}.py"] = source
+
+    def as_cfg_list(values: Sequence[str]) -> str:
+        return "".join(f"\n    {value}" for value in values)
+
+    install_requires = as_cfg_list(requirements)
+    extras_require_section = "".join(
+        f"{extra} ={as_cfg_list(extra_requirements)}\n" for extra, extra_requirements in (extras_require or {}).items()
+    )
+    setup_cfg = (
+        "[metadata]\n"
+        f"name = inmanta-module-{module_name}\n"
+        "version = 1.0.0\n"
+        "\n"
+        "[options]\n"
+        f"install_requires ={install_requires}\n"
+        + (f"\n[options.extras_require]\n{extras_require_section}" if extras_require else "")
+    ).encode()
+    files: list[tuple[str, bytes]] = [
+        *((path, source.encode()) for path, source in python_files.items()),
+        (const.SETUP_CFG_FILE, setup_cfg),
+        (const.PYPROJECT_TOML_FILE, MODULE_PYPROJECT_TOML),
+    ]
+
+    return EditableModuleInstall(
+        name=module_name,
+        # Compute the version the way the write path does, so that any change to the module, e.g. a newly declared
+        # requirement, yields a new version and therefore a new venv identity.
+        version=loader.CodeManager.get_module_version(
+            [ModuleFileMetadata(path=path, hash_value=hash_file(content)) for path, content in files]
+        ),
+        files=files,
+        extras=extras,
+    )
+
+
 def _get_dummy_blueprint_for(environment: uuid.UUID) -> ExecutorBlueprint:
     return ExecutorBlueprint(
         environment_id=environment,
         pip_config=LEGACY_PIP_DEFAULT,
         requirements=[],
         python_version=(3, 11),
-        sources=[],
     )
 
 
@@ -1110,9 +1114,9 @@ def assert_resource_persistent_state(
     resource_persistent_state: data.ResourcePersistentState,
     is_undefined: bool,
     orphaned_after: int | None,
-    last_handler_run: state.HandlerResult,
-    blocked: state.Blocked,
-    expected_compliance: Optional[state.Compliance],
+    last_handler_run: HandlerResult,
+    blocked: Blocked,
+    expected_compliance: Optional[Compliance],
     last_handler_run_compliant: Optional[bool],
 ) -> None:
     """
@@ -1307,16 +1311,16 @@ async def make_inmanta_module(
     version: str,
     python_files: Mapping[str, str],
     load_on_agents: Sequence[str],
-    requirements: Sequence[str] = (),
 ) -> InmantaModule:
     """
     Upload the files of an editable installed inmanta module and return its export representation, to be passed to
-    put_version as part of its module_version_info. The module carries a minimal setup.cfg next to the given python files.
+    put_version as part of its module_version_info. The module carries a minimal setup.cfg and a pyproject.toml next to
+    the given python files, so it is installable as is: the agent rebuilds the module from these files and pip installs
+    it in editable mode.
 
     :param python_files: The content of each of the module's python files, by path in the module's python package tree.
     :param load_on_agents: The agents that load this module. Each of them has to have a resource in the model versions
         this module is registered for: an agent only exists in the database once a resource is assigned to it.
-    :param requirements: The python requirements of the module.
     """
 
     async def upload(content: bytes) -> str:
@@ -1327,15 +1331,123 @@ async def make_inmanta_module(
 
     setup_cfg: bytes = f"[metadata]\nname = {const.MODULE_PKG_NAME_PREFIX}{name}\nversion = 1.0.0\n".encode()
     files_in_module: list[ModuleFileMetadata] = [
-        ModuleFileMetadata(path=const.SETUP_CFG_FILE, hash_value=await upload(setup_cfg))
+        ModuleFileMetadata(path=const.SETUP_CFG_FILE, hash_value=await upload(setup_cfg)),
+        ModuleFileMetadata(path=const.PYPROJECT_TOML_FILE, hash_value=await upload(MODULE_PYPROJECT_TOML)),
     ]
     for path, content in python_files.items():
-        files_in_module.append(ModuleSourceMetadata(path=path, hash_value=await upload(content.encode())))
+        files_in_module.append(ModuleFileMetadata(path=path, hash_value=await upload(content.encode())))
     return InmantaModule(
         name=name,
         version=version,
         files_in_module=files_in_module,
-        requirements=list(requirements),
         load_module_on_agents=list(load_on_agents),
         editable_install=True,
     )
+
+
+class CachedModuleWheel(pydantic.BaseModel):
+    """
+    The wheel of a module in a cached module package index, see build_module_package_index().
+
+    :param file_name: The file name of the wheel in the build directory of the index.
+    :param source_hash: The module_source_hash() of the module files that the wheel was built from.
+    """
+
+    file_name: str
+    source_hash: str
+
+
+def module_source_hash(module_path: str) -> str:
+    """
+    Returns a hash of the relative paths and the contents of the files in the given module directory.
+    It skips the files that a module build ignores, like python bytecode, and the egg-info directories of editable installs.
+    """
+    digest = hashlib.sha256()
+    for root, dirs, files in os.walk(module_path):
+        # Sort the directories, so that os.walk visits them in the same order every time
+        dirs[:] = sorted(d for d in dirs if BUILD_FILE_IGNORE_PATTERN.fullmatch(d) is None and not d.endswith(".egg-info"))
+        for file_name in sorted(files):
+            if BUILD_FILE_IGNORE_PATTERN.fullmatch(file_name) is not None:
+                continue
+            path: str = os.path.join(root, file_name)
+            with open(path, "rb") as fd:
+                content: bytes = fd.read()
+            # Include the length of the content, so that the digest input shows where each file ends.
+            # Without it, two modules with different files could produce the same input.
+            digest.update(f"{os.path.relpath(path, module_path)}\0{len(content)}\0".encode())
+            digest.update(content)
+    return digest.hexdigest()
+
+
+def build_module_package_index(modules_dir: str, cache_dir: str) -> str:
+    """
+    Builds a local pip index of the v2 modules in the given directory, cached in the given cache directory.
+
+    When the cache exists, only the modules that were added, or whose files changed since their wheel was built, are
+    rebuilt. The wheels of removed modules are dropped from the index. A missing or invalid cache is built from scratch.
+
+    :param modules_dir: The directory that contains one v2 module per subdirectory.
+    :param cache_dir: The directory of the cache. It is created if it doesn't exist.
+    :return: The path to the index.
+    """
+    build_dir = os.path.join(cache_dir, "build")
+    index_dir = os.path.join(build_dir, "simple")
+    # Maps the directory name of each module in modules_dir to its wheel in build_dir
+    wheels_file = os.path.join(cache_dir, "wheels.json")
+    wheels_adapter = pydantic.TypeAdapter(dict[str, CachedModuleWheel])
+
+    wheels: Optional[dict[str, CachedModuleWheel]] = None
+    if os.path.exists(wheels_file) and os.path.exists(index_dir):
+        try:
+            with open(wheels_file, "rb") as fd:
+                wheels = wheels_adapter.validate_json(fd.read())
+        except ValueError:
+            LOGGER.info("Cache %s has an invalid %s.", cache_dir, os.path.basename(wheels_file))
+    if wheels is None:
+        LOGGER.info("Cache %s doesn't exist or is invalid. Building cache.", cache_dir)
+        if os.path.exists(cache_dir):
+            shutil.rmtree(cache_dir)
+        os.makedirs(build_dir)
+        # Download bare necessities
+        CommandRunner(LOGGER).run_command_and_log_output(
+            [sys.executable, "-m", "pip", "download", "setuptools", "wheel"], cwd=build_dir
+        )
+        wheels = {}
+
+    source_hashes: dict[str, str] = {
+        module_dir: module_source_hash(os.path.join(modules_dir, module_dir)) for module_dir in sorted(os.listdir(modules_dir))
+    }
+    removed_modules: list[str] = [module_dir for module_dir in wheels if module_dir not in source_hashes]
+    modules_to_build: list[str] = [
+        module_dir
+        for module_dir, source_hash in source_hashes.items()
+        if module_dir not in wheels
+        or wheels[module_dir].source_hash != source_hash
+        or not os.path.exists(os.path.join(build_dir, wheels[module_dir].file_name))
+    ]
+    if not removed_modules and not modules_to_build:
+        LOGGER.info("Using cache %s", cache_dir)
+        return index_dir
+
+    LOGGER.info(
+        "Cache %s is dirty. Removing the wheels of [%s]. Building the wheels of [%s].",
+        cache_dir,
+        ", ".join(removed_modules),
+        ", ".join(modules_to_build),
+    )
+    for module_dir in [*removed_modules, *modules_to_build]:
+        old_wheel: Optional[CachedModuleWheel] = wheels.pop(module_dir, None)
+        if old_wheel is not None and os.path.exists(os.path.join(build_dir, old_wheel.file_name)):
+            os.remove(os.path.join(build_dir, old_wheel.file_name))
+    for module_dir in modules_to_build:
+        wheel_path: str = ModuleTool().build(path=os.path.join(modules_dir, module_dir), output_dir=build_dir, wheel=True)[0]
+        wheels[module_dir] = CachedModuleWheel(file_name=os.path.basename(wheel_path), source_hash=source_hashes[module_dir])
+
+    # Build python package repository
+    libpip2pi.dir2pi(build_dir)
+    # Replace the file in one step, so that an interrupted session doesn't leave a truncated file behind
+    wheels_tmp_file = f"{wheels_file}.tmp"
+    with open(wheels_tmp_file, "wb") as fd:
+        fd.write(wheels_adapter.dump_json(wheels))
+    os.replace(wheels_tmp_file, wheels_file)
+    return index_dir

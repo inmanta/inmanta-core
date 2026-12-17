@@ -76,10 +76,6 @@ class BaseModel(DateTimeNormalizerModel):
     """
 
 
-# kept for backwards compatibility
-StrictNonIntBool = pydantic.StrictBool
-
-
 type AsyncioGenerator[R] = Generator[object, None, R]
 """
 Asyncio-compatible generator as returned from a sync function, e.g. __await__.
@@ -100,6 +96,11 @@ def issubclass(sub: type, super: Union[type, tuple[type, ...]]) -> bool:
 
 
 PrimitiveTypes = Optional[uuid.UUID | bool | int | float | datetime.datetime | str]
+
+PRIMITIVE_SQL_TYPES = Union[str, int, bool, datetime.datetime, uuid.UUID]
+"""
+    The primitive types that can be stored in, and ordered by, a database column.
+"""
 type SimpleTypes = BaseModel | PrimitiveTypes
 
 JsonType = dict[str, Any]

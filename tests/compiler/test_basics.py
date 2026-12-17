@@ -26,10 +26,11 @@ import pytest
 
 from inmanta import compiler, const, module
 from inmanta.ast import DoubleSetException, RuntimeException
-from inmanta.module import InstallMode
+from inmanta.dto.install import PipConfig
+from inmanta.env import LocalPackagePath
 from inmanta.plugins import PluginDeprecationWarning
 from packaging import version
-from utils import module_from_template, v1_module_from_template
+from utils import module_from_template
 
 
 def test_str_on_instance_pos(snippetcompiler):
@@ -225,13 +226,11 @@ test = "b"
     )
 
 
-def test_modules_v2_compile(tmpdir: str, snippetcompiler_clean, modules_dir: str, modules_v2_dir: str) -> None:
+def test_modules_v2_compile(tmpdir: str, snippetcompiler_clean, modules_v2_dir: str, local_module_package_index: str) -> None:
     # activate compiler venv and install std module (#3297)
     snippetcompiler_clean.setup_for_snippet("", install_project=True)
 
-    v1_template_path: str = os.path.join(modules_dir, "minimalv1module")
     v2_template_path: str = os.path.join(modules_v2_dir, "minimalv2module")
-    libs_dir: str = os.path.join(str(tmpdir), "libs")
 
     # main module, used as proxy to load test module's model and plugins
     main_module: str = "main"
@@ -256,11 +255,43 @@ def get_value() -> "int":
     # The model for the test module, regardless of value
     test_module_model: str = f"value = {test_module}::get_value()"
 
-    # install main module (make it v1 so there are no restrictions on what it can depend on)
-    v1_module_from_template(
-        v1_template_path,
-        os.path.join(libs_dir, f"{main_module}"),
+    def verify_compile(expected_value: int) -> None:
+        """
+        Verify compilation by importing main module and checking its variable's value.
+        """
+        snippetcompiler_clean.setup_for_snippet(
+            f"""
+import {main_module}
+
+# make sure imported variable has expected value (these statements will produce compiler error if it doesn't)
+value = {main_module}::test_module_value
+value = {expected_value}
+            """.strip(),
+            # the snippet doesn't use std
+            autostd=False,
+            install_project=False,
+        )
+        compiler.do_compile()
+
+    # install test module
+    v2_module_path: str = os.path.join(str(tmpdir), test_module)
+    module_from_template(
+        v2_template_path,
+        v2_module_path,
+        new_name=test_module,
+        new_content_init_cf=test_module_model,
+        new_content_init_py=test_module_plugin_contents(2),
+        install=True,
+        editable=True,  # ! this is editable for the next test steps
+        pip_config=PipConfig(index_url=local_module_package_index),
+    )
+
+    # install main module and verify compile
+    module_from_template(
+        v2_template_path,
+        os.path.join(str(tmpdir), main_module),
         new_name=main_module,
+        new_requirements=[module.InmantaModuleRequirement.parse(test_module)],
         new_content_init_cf=f"""
 import {test_module}
 
@@ -280,47 +311,9 @@ from {const.PLUGINS_PACKAGE}.{test_module} import VALUE
 def get_test_module_value() -> "int":
     return VALUE
         """.strip(),
-    )
-
-    def verify_compile(expected_value: int) -> None:
-        """
-        Verify compilation by importing main module and checking its variable's value.
-        """
-        snippetcompiler_clean.setup_for_snippet(
-            f"""
-import {main_module}
-
-# make sure imported variable has expected value (these statements will produce compiler error if it doesn't)
-value = {main_module}::test_module_value
-value = {expected_value}
-            """.strip(),
-            add_to_module_path=[libs_dir],
-            # set autostd=False because no v2 std exists at the time of writing
-            autostd=False,
-            install_project=False,
-        )
-        compiler.do_compile()
-
-    # install test module as v1 and verify compile
-    v1_module_from_template(
-        v1_template_path,
-        os.path.join(libs_dir, test_module),
-        new_name=test_module,
-        new_content_init_cf=test_module_model,
-        new_content_init_py=test_module_plugin_contents(1),
-    )
-    verify_compile(1)
-
-    # install module as v2 (on top of v1) and verify compile
-    v2_module_path: str = os.path.join(str(tmpdir), test_module)
-    module_from_template(
-        v2_template_path,
-        v2_module_path,
-        new_name=test_module,
-        new_content_init_cf=test_module_model,
-        new_content_init_py=test_module_plugin_contents(2),
         install=True,
-        editable=True,  # ! this is editable for the next test step
+        editable=True,
+        pip_config=PipConfig(index_url=local_module_package_index),
     )
     verify_compile(2)
 
@@ -437,11 +430,11 @@ std::print(hi_world)
     [("", None), ("@deprecated", None), ("@deprecated()", None), ('@deprecated(replaced_by="newplugin")', "newplugin")],
 )
 def test_modules_plugin_deprecated(
-    tmpdir: str, snippetcompiler_clean, modules_dir: str, decorator: str, replaced_by: Optional[str]
+    tmpdir: str, snippetcompiler_clean, modules_v2_dir: str, decorator: str, replaced_by: Optional[str]
 ) -> None:
     snippetcompiler_clean.setup_for_snippet("", install_project=True)
 
-    v1_template_path: str = os.path.join(modules_dir, "minimalv1module")
+    template_path: str = os.path.join(modules_v2_dir, "minimalv2module")
     test_module: str = "test_module"
     libs_dir: str = os.path.join(str(tmpdir), "libs")
 
@@ -454,8 +447,8 @@ def get_one() -> "int":
     return 1
         """.strip()
 
-    v1_module_from_template(
-        v1_template_path,
+    module_from_template(
+        template_path,
         os.path.join(libs_dir, f"{test_module}"),
         new_name=test_module,
         new_content_init_cf="",  # original .cf needs std
@@ -468,7 +461,7 @@ def get_one() -> "int":
 
    value = {test_module}::get_one()
                """.strip(),
-        add_to_module_path=[libs_dir],
+        install_v2_modules=[LocalPackagePath(path=os.path.join(libs_dir, test_module))],
         autostd=False,
         install_project=False,
     )
@@ -495,7 +488,7 @@ def get_one() -> "int":
     "decorator",
     ["@deprecated", "@deprecated()", '@deprecated(replaced_by="newplugin")'],
 )
-def test_modules_failed_import_deprecated(tmpdir: str, snippetcompiler_clean, modules_dir: str, decorator: str) -> None:
+def test_modules_failed_import_deprecated(tmpdir: str, snippetcompiler_clean, modules_v2_dir: str, decorator: str) -> None:
     """
     to ensure backwards compatibility of modules when using the @deprecated decorator
     a little piece of code is proposed in the docs:
@@ -508,7 +501,7 @@ def test_modules_failed_import_deprecated(tmpdir: str, snippetcompiler_clean, mo
     """
     snippetcompiler_clean.setup_for_snippet("", install_project=True)
 
-    v1_template_path: str = os.path.join(modules_dir, "minimalv1module")
+    template_path: str = os.path.join(modules_v2_dir, "minimalv2module")
     test_module: str = "test_module"
     libs_dir: str = os.path.join(str(tmpdir), "libs")
 
@@ -522,8 +515,8 @@ def get_one() -> "int":
     return 1
             """.strip()
 
-    v1_module_from_template(
-        v1_template_path,
+    module_from_template(
+        template_path,
         os.path.join(libs_dir, f"{test_module}"),
         new_name=test_module,
         new_content_init_cf="",  # original .cf needs std
@@ -536,7 +529,7 @@ def get_one() -> "int":
 
        value = {test_module}::get_one()
                    """.strip(),
-        add_to_module_path=[libs_dir],
+        install_v2_modules=[LocalPackagePath(path=os.path.join(libs_dir, test_module))],
         autostd=False,
         install_project=False,
     )
@@ -549,14 +542,14 @@ def get_one() -> "int":
     [("@plugin", "@deprecated"), ("", "@deprecated")],
 )
 def test_modules_fail_deprecated(
-    tmpdir: str, snippetcompiler_clean, modules_dir: str, decorator1: str, decorator2: str
+    tmpdir: str, snippetcompiler_clean, modules_v2_dir: str, decorator1: str, decorator2: str
 ) -> None:
     """
     Test that en exception is raised when the @deprecated decorator is wrongly used
     """
     snippetcompiler_clean.setup_for_snippet("", install_project=True)
 
-    v1_template_path: str = os.path.join(modules_dir, "minimalv1module")
+    template_path: str = os.path.join(modules_v2_dir, "minimalv2module")
     test_module: str = "test_module"
     libs_dir: str = os.path.join(str(tmpdir), "libs")
 
@@ -569,8 +562,8 @@ def get_one() -> "int":
     return 1
             """.strip()
 
-    v1_module_from_template(
-        v1_template_path,
+    module_from_template(
+        template_path,
         os.path.join(libs_dir, f"{test_module}"),
         new_name=test_module,
         new_content_init_cf="",  # original .cf needs std
@@ -583,7 +576,7 @@ def get_one() -> "int":
 
        value = {test_module}::get_one()
                    """.strip(),
-        add_to_module_path=[libs_dir],
+        install_v2_modules=[LocalPackagePath(path=os.path.join(libs_dir, test_module))],
         autostd=False,
         install_project=False,
     )
@@ -599,14 +592,14 @@ def get_one() -> "int":
 def test_modules_plugin_custom_name_deprecated(
     tmpdir: str,
     snippetcompiler_clean,
-    modules_dir: str,
+    modules_v2_dir: str,
 ) -> None:
     """
     Test that a plugin with a custom name can be deprecated
     """
     snippetcompiler_clean.setup_for_snippet("", install_project=True)
 
-    v1_template_path: str = os.path.join(modules_dir, "minimalv1module")
+    template_path: str = os.path.join(modules_v2_dir, "minimalv2module")
     test_module: str = "test_module"
     libs_dir: str = os.path.join(str(tmpdir), "libs")
 
@@ -619,8 +612,8 @@ def get_one() -> "int":
     return 1
             """.strip()
 
-    v1_module_from_template(
-        v1_template_path,
+    module_from_template(
+        template_path,
         os.path.join(libs_dir, f"{test_module}"),
         new_name=test_module,
         new_content_init_cf="",  # original .cf needs std
@@ -633,7 +626,7 @@ def get_one() -> "int":
 
        value = {test_module}::custom_name()
                    """.strip(),
-        add_to_module_path=[libs_dir],
+        install_v2_modules=[LocalPackagePath(path=os.path.join(libs_dir, test_module))],
         autostd=False,
         install_project=False,
     )
@@ -660,7 +653,7 @@ implement Test using test
 Test()
 """,
         r"variable n not found (reported in Format('This is test {{{{n}}}}') ({dir}/main.cf:5))",
-        ministd=True,
+        autostd=True,
     )
 
 
@@ -697,7 +690,7 @@ implement B using b
 A(x=B())
 """,
         r"variable u not found (reported in std::print(u) ({dir}/main.cf:11:5))",
-        ministd=True,
+        autostd=True,
     )
 
 
@@ -746,6 +739,7 @@ def test_moduletool_failing(
         new_version=version.Version("1.0.0"),
         install=True,
         editable=False,
+        pip_config=PipConfig(index_url=local_module_package_index),
     )
 
     for problematic_folder in ["files", "model", "templates"]:
@@ -765,7 +759,6 @@ def test_moduletool_failing(
                 module.InmantaModuleRequirement.parse("custom_mod_one"),
             ],
             python_requires=[],
-            install_mode=InstallMode.release,
             install_project=True,
             autostd=False,
         )

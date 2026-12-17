@@ -22,8 +22,8 @@ import uuid
 
 from inmanta.agent.executor import DeployReport, DryrunReport
 from inmanta.const import Change, HandlerResourceState
-from inmanta.data import LogLine
-from inmanta.data.model import AttributeStateChange
+from inmanta.dto.diff import AttributeStateChange
+from inmanta.dto.log import LogLine
 
 
 def test_risky_objects():
@@ -65,4 +65,5 @@ def test_risky_objects():
     assert isinstance(deploy_out.changes["a"].desired, str)
     assert isinstance(deploy_out.messages[0], LogLine)
     deploy_out.messages[0].log_level
-    deploy_out.messages[0].timestamp.timestamp()
+    assert deploy_out.messages[0].timestamp == deploy.messages[0].timestamp
+    assert deploy_out.messages[0].timestamp.tzinfo is not None

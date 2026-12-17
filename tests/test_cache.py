@@ -32,7 +32,7 @@ from inmanta.agent import executor
 from inmanta.agent.cache import AgentCache
 from inmanta.agent.handler import cache
 from inmanta.config import is_float
-from inmanta.data import PipConfig
+from inmanta.dto.install import PipConfig
 from inmanta.resources import Id, Resource, resource
 from utils import log_contains
 
@@ -83,7 +83,6 @@ async def agent_cache(agent, environment):
         environment_id=uuid.UUID(environment),
         pip_config=pip_config,
         requirements=(),
-        sources=[],
         python_version=sys.version_info[:2],
     )
 

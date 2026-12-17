@@ -29,6 +29,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import uuid
 from asyncio import Semaphore
@@ -40,18 +41,20 @@ import pytest
 from pytest import approx
 
 import inmanta.ast.export as ast_export
-import inmanta.data.model as model
 import inmanta.util
 import utils
 from inmanta import config, const, data
-from inmanta.const import INMANTA_LAST_COMPILE_MARKER, INMANTA_REMOVED_SET_ID, ParameterSource
-from inmanta.data import APILIMIT, Compile, Report
-from inmanta.data.model import PipConfig
+from inmanta.const import APILIMIT, INMANTA_LAST_COMPILE_MARKER, INMANTA_REMOVED_SET_ID, ParameterSource
+from inmanta.data import Compile, Report
+from inmanta.dto import compile as dto_compile
+from inmanta.dto import environment as dto_environment
+from inmanta.dto.install import PipConfig
 from inmanta.env import PythonEnvironment, VirtualEnv
 from inmanta.export import cfg_env
 from inmanta.protocol.auth import auth
 from inmanta.protocol.common import Result
-from inmanta.server import SLICE_COMPILER, SLICE_SERVER, protocol
+from inmanta.protocol.endpoints import Client
+from inmanta.server import SLICE_COMPILER, SLICE_SERVER
 from inmanta.server.bootloader import InmantaBootloader
 from inmanta.server.protocol import Server
 from inmanta.server.services.compilerservice import CompilerService, CompileRun, CompileStateListener
@@ -60,6 +63,7 @@ from inmanta.util import ensure_directory_exist
 from server.conftest import EnvironmentFactory
 from utils import (
     LogSequence,
+    PipIndex,
     log_contains,
     log_doesnt_contain,
     report_db_index_usage,
@@ -617,7 +621,7 @@ def unauthenticated_git_repo() -> abc.Iterator[str]:
 @pytest.mark.slowtest
 @pytest.mark.parametrize("no_agent", [True])
 async def test_compile_runner_clone_auth_failure(
-    server: Server, client: protocol.Client, tmpdir: py.path.local, unauthenticated_git_repo: str
+    server: Server, client: Client, tmpdir: py.path.local, unauthenticated_git_repo: str
 ) -> None:
     """
     When cloning a repository that requires authentication and no credentials are available, git must
@@ -720,7 +724,7 @@ def netrc_authenticated_git_repo(tmp_path_factory) -> abc.Iterator[tuple[str, st
 @pytest.mark.parametrize("no_agent", [True])
 async def test_compile_runner_clone_with_netrc(
     server: Server,
-    client: protocol.Client,
+    client: Client,
     tmpdir: py.path.local,
     monkeypatch: pytest.MonkeyPatch,
     netrc_authenticated_git_repo: tuple[str, str],
@@ -911,7 +915,7 @@ auth_jwt_test4 -> sign=True
 
 @pytest.mark.slowtest
 async def test_compilerservice_compile_data(environment_factory: EnvironmentFactory, client, server) -> None:
-    async def get_compile_data(main: str) -> model.CompileData:
+    async def get_compile_data(main: str) -> dto_compile.CompileData:
         env: data.Environment = await environment_factory.create_environment(main)
         result: Result = await client.notify_change(env.id)
         assert result.code == 200
@@ -925,12 +929,12 @@ async def test_compilerservice_compile_data(environment_factory: EnvironmentFact
         assert reports.code == 200
         assert len(reports.result["reports"]) == 1
         compile_id: str = reports.result["reports"][0]["id"]
-        compile_data_a = model.CompileData(**reports.result["reports"][0]["compile_data"])
+        compile_data_a = dto_compile.CompileData(**reports.result["reports"][0]["compile_data"])
 
         result = await client.get_compile_data(uuid.UUID(compile_id))
         assert result.code == 200
         assert "data" in result.result
-        compile_data: model.CompileData = model.CompileData(**result.result["data"])
+        compile_data: dto_compile.CompileData = dto_compile.CompileData(**result.result["data"])
         assert compile_data_a == compile_data
         return compile_data
 
@@ -1176,7 +1180,7 @@ async def test_server_recompile(server, client, environment, monkeypatch):
     for setting_name, s in result.result["data"]["definition"].items():
         if setting_name in {data.ENVIRONMENT_METRICS_RETENTION, data.NOTIFICATION_RETENTION}:
             assert s["protected"]
-            assert model.ProtectedBy(s["protected_by"]) == model.ProtectedBy.project_yml
+            assert dto_environment.ProtectedBy(s["protected_by"]) == dto_environment.ProtectedBy.project_yml
         else:
             assert not s["protected"]
             assert s["protected_by"] is None
@@ -1712,7 +1716,7 @@ async def server_with_frequent_cleanups(server_pre_start, server_config, async_f
 
 @pytest.fixture(scope="function")
 def client_for_cleanup(server_with_frequent_cleanups):
-    client = protocol.Client("client")
+    client = Client("client")
     yield client
 
 
@@ -2044,6 +2048,14 @@ async def test_compileservice_api(client, environment):
     result = await client.get_reports(environment, limit=APILIMIT)
     assert result.code == 200
 
+    # Go below min value for limit
+    result = await client.get_reports(environment, limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.get_reports(environment, limit=1)
+    assert result.code == 200
+
 
 @pytest.mark.parametrize(
     "message",
@@ -2228,8 +2240,8 @@ async def test_uninstall_python_packages(
 
 
 async def test_compiler_service_export_with_specified_exporter_plugin(
-    environment_factory: EnvironmentFactory, modules_dir, server, client, tmpdir, caplog
-):
+    environment_factory: EnvironmentFactory, modules_v2_dir: str, server, client, tmpdir, caplog
+) -> None:
     """
     Check that compiler service accepts specific exporter plugin as argument for both exporting and non-exporting compiles
     """
@@ -2257,13 +2269,14 @@ def {exporter_name}(exporter: Exporter) -> None:
     print("{exporter_name} ran")
         """
 
-    module_template: str = os.path.join(modules_dir, "minimalv1module")
+    module_template: str = os.path.join(modules_v2_dir, "minimalv2module")
+    index = PipIndex(artifact_dir=str(tmpdir.join("index")))
 
-    environment_factory.add_v1_module(
-        used_module_name, plugin_code=make_plugin_code(used_exporter), template_dir=module_template
+    environment_factory.add_v2_module(
+        used_module_name, plugin_code=make_plugin_code(used_exporter), template_dir=module_template, index=index
     )
-    environment_factory.add_v1_module(
-        unused_module_name, plugin_code=make_plugin_code(unused_exporter), template_dir=module_template
+    environment_factory.add_v2_module(
+        unused_module_name, plugin_code=make_plugin_code(unused_exporter), template_dir=module_template, index=index
     )
 
     project_work_dir = os.path.join(tmpdir, "work")
@@ -2420,6 +2433,29 @@ class Mockreport:
 
     async def update_streams(self, out: str = "", err: str = "") -> None:
         pass
+
+
+class DummyCompileRequest:
+    def __init__(self) -> None:
+        self.id = uuid.uuid4()
+
+
+class CapturingReport:
+    """Keeps the report streams in memory and counts the writes to them. The first failing_writes writes raise."""
+
+    def __init__(self, failing_writes: int = 0) -> None:
+        self.out: str = ""
+        self.err: str = ""
+        self.writes: int = 0
+        self.failing_writes = failing_writes
+
+    async def update_streams(self, out: str = "", err: str = "") -> None:
+        if self.failing_writes > 0:
+            self.failing_writes -= 1
+            raise Exception("Database write failed")
+        self.out += out
+        self.err += err
+        self.writes += 1
 
 
 async def test_venv_use_and_reuse(tmp_path, caplog):
@@ -2647,7 +2683,7 @@ async def test_reinstall_project_and_venv(
         compile_report = await anext(result.all())
         compile_id = compile_report.id
 
-        compile_details: model.CompileDetails = await client.compile_details(tid=env.id, id=compile_id).value()
+        compile_details: dto_compile.CompileDetails = await client.compile_details(tid=env.id, id=compile_id).value()
         if compile_details.reports is None:
             raise Exception("No run reports found")
         compile_stage_to_stdout = {r.name: r.outstream for r in compile_details.reports}
@@ -2708,23 +2744,11 @@ async def test_drain_multibyte_utf8_at_chunk_boundary(tmp_path, drain_method: st
     # We perform the import here, because compilerservice is the name of a fixture in this file.
     from inmanta.server.services import compilerservice
 
-    class DummyCompileRequest:
-        def __init__(self) -> None:
-            self.id = uuid.uuid4()
-
-    class CapturingReport:
-        def __init__(self) -> None:
-            self.out: str = ""
-            self.err: str = ""
-
-        async def update_streams(self, out: str = "", err: str = "") -> None:
-            self.out += out
-            self.err += err
-
     project = tmp_path / "project"
     project.mkdir()
     run = CompileRun(DummyCompileRequest(), str(project))
-    run.stage = CapturingReport()
+    report = CapturingReport()
+    run.stage = report
     run.tail_stdout = ""
 
     # U+2026 HORIZONTAL ELLIPSIS = 3 bytes: 0xe2 0x80 0xa6
@@ -2742,8 +2766,10 @@ async def test_drain_multibyte_utf8_at_chunk_boundary(tmp_path, drain_method: st
 
     await getattr(run, drain_method)(reader)
 
-    assert getattr(run.stage, stream_kwarg) == payload
-    assert "\u2026" in getattr(run.stage, stream_kwarg)
+    assert getattr(report, stream_kwarg) == payload
+    assert "\u2026" in getattr(report, stream_kwarg)
+    # Every write rewrites the whole stored stream, so the two reads from the pipe are written at once
+    assert report.writes == 1
 
 
 async def test_recompile_when_local_checkout_is_stale(mocked_compiler_service_block: queue.Queue, server, environment) -> None:
@@ -2880,3 +2906,37 @@ async def test_stale_local_state_halted_environment(mocked_compiler_service_bloc
         assert fh.read() == str(requested.id)
     await compilerslice._recompile_environments_with_stale_local_state()
     assert await data.Compile.get_next_run(env.id) is None
+
+
+async def test_drain_flushes_report_streams_while_compiler_is_quiet(tmp_path, monkeypatch) -> None:
+    """
+    The buffered compiler output is written to the report while the compiler produces no new output,
+    and a failed write is retried.
+    """
+    # We perform the import here, because compilerservice is the name of a fixture in this file.
+    from inmanta.server.services import compilerservice
+
+    # Flush often so the test does not have to wait a full second
+    monkeypatch.setattr(compilerservice, "STREAM_FLUSH_INTERVAL", 0.2)
+
+    project = tmp_path / "project"
+    project.mkdir()
+    run = CompileRun(DummyCompileRequest(), str(project))
+    # The first periodic flush fails, the next one retries it
+    report = CapturingReport(failing_writes=1)
+    run.stage = report
+
+    # A compiler that prints a line and then goes quiet for a second
+    script = "import time\nprint('started', flush=True)\ntime.sleep(1)\nprint('done', flush=True)\n"
+    sub_process = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    drain = asyncio.create_task(run.drain(sub_process))
+
+    # The compiler is still asleep and the stage has not ended, so only the periodic flush can have written this
+    await asyncio.sleep(0.6)
+    assert report.out == "started\n"
+
+    # The output after the quiet period is written when the stage ends
+    assert await drain == 0
+    assert report.out == "started\ndone\n"

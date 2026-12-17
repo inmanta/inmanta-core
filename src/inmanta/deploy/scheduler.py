@@ -38,12 +38,15 @@ from inmanta.agent import executor
 from inmanta.agent.code_manager import CodeManager
 from inmanta.const import HandlerResourceState
 from inmanta.data import Environment
-from inmanta.data.model import Discrepancy, SchedulerStatusReport
 from inmanta.deploy import timers, work
 from inmanta.deploy.persistence import ToDbUpdateManager
-from inmanta.deploy.state import AgentStatus, Blocked, Compliance, HandlerResult, ModelState, ResourceIntent, ResourceState
+from inmanta.deploy.state import ModelState, ResourceIntent
 from inmanta.deploy.tasks import Deploy, DryRun, RefreshFact, Task
 from inmanta.deploy.work import TaskPriority
+from inmanta.dto.diff import ResourceDiffStatus
+from inmanta.dto.log import LogLine
+from inmanta.dto.resource_state import AgentStatus, Blocked, Compliance, HandlerResult, ResourceState
+from inmanta.dto.scheduler import Discrepancy, SchedulerStatusReport
 from inmanta.protocol import Client
 from inmanta.resources import Id
 from inmanta.server.extensions import BoolFeature
@@ -303,6 +306,8 @@ class TaskRunner:
                 continue
             task.cancel()
         self.status = AgentStatus.STOPPING
+        # wake up the runner if it is waiting for work, so it does not run the next task before it sees the new status
+        self._scheduler._work.agent_queues.put_poison_pill(self.endpoint, reason="Agent stopped")
 
     async def stop(self) -> None:
         async with self._notify_lock:
@@ -474,7 +479,7 @@ class ResourceScheduler(TaskManager):
         for worker in self._workers.values():
             await worker.stop()
         # Then wake them up to receive the stop
-        self._work.agent_queues.send_shutdown()
+        self._work.agent_queues.put_poison_pill_all()
 
     async def join(self) -> None:
         await asyncio.gather(*[worker.join() for worker in self._workers.values()])
@@ -665,6 +670,8 @@ class ResourceScheduler(TaskManager):
         """
         Trigger a dry-run
 
+        Undefined resources and the resources of a paused agent are not dry-run: their result is saved in one write.
+
         :param dry_run_id: The id of the dry-run to report the results on.
         :param version: The version of the model to dry-run.
         :param resources: If given, dry-run only the resources in this collection. Otherwise dry-run all resources of the
@@ -679,15 +686,17 @@ class ResourceScheduler(TaskManager):
 
         LOGGER.debug("Triggering dry-run %s for version %d", str(dry_run_id), version)
         model: ModelVersion = await self._get_single_model_version_from_db(version=version)
+        skipped_resources: dict[ResourceIdStr, ResourceDiffStatus] = {}
         for resource, resource_intent in model.resources.items():
             if in_scope is not None and resource not in in_scope:
                 continue
 
             if resource in model.undefined:
+                skipped_resources[resource] = ResourceDiffStatus.undefined
                 continue
 
             if resource_intent.id.agent_name in paused_agents:
-                # Paused agents are handled on the calling side
+                skipped_resources[resource] = ResourceDiffStatus.agent_down
                 continue
 
             self._work.agent_queues.queue_put_nowait(
@@ -703,6 +712,9 @@ class ResourceScheduler(TaskManager):
                 ),
                 priority=TaskPriority.DRYRUN,
             )
+
+        if skipped_resources:
+            await self.state_update_manager.dryrun_update_skipped_resources(dry_run_id, skipped_resources)
 
     async def get_facts(self, resource_id: Id) -> None:
         if not self._running:
@@ -1401,7 +1413,7 @@ class ResourceScheduler(TaskManager):
         if not self._compliance_reporting_feature_enabled and report.status is const.ResourceState.non_compliant:
             report.resource_state = const.HandlerResourceState.failed
             report.messages.append(
-                data.LogLine.log(
+                LogLine.log(
                     level=const.LogLevel.ERROR,
                     msg=(
                         "The handler reported the non_compliant state, but the compliance_reporting feature"
@@ -1530,7 +1542,7 @@ class ResourceScheduler(TaskManager):
                     # incorrect assumptions. If this happens, we mark it as unblocked and we trigger a warning.
                     state.blocked = Blocked.NOT_BLOCKED
 
-                    log_line: data.LogLine = self._get_temporarily_blocked_warning(deploy_intent)
+                    log_line: LogLine = self._get_temporarily_blocked_warning(deploy_intent)
                     # write to resource action (and scheduler) log
                     log_line.write_to_logger_for_resource(
                         agent=deploy_intent.intent.id.agent_name,
@@ -1624,7 +1636,7 @@ class ResourceScheduler(TaskManager):
                 force_deploy=True,
             )
 
-    def _get_temporarily_blocked_warning(self, deploy_intent: DeployIntent) -> data.LogLine:
+    def _get_temporarily_blocked_warning(self, deploy_intent: DeployIntent) -> LogLine:
         """
         Warn the user about a resource that was marked as TEMPORARILY_BLOCKED that deployed successfully. Does not actually log
         anything, only returns a log line object for the resource action log.
@@ -1640,7 +1652,7 @@ class ResourceScheduler(TaskManager):
             if dependency_state != const.ResourceState.deployed
         }
         if bad_dependencies:
-            return data.LogLine.log(
+            return LogLine.log(
                 logging.WARNING,
                 (
                     "Resource %(resource)s was expected to skip for dependencies but it deployed successfully."
@@ -1660,7 +1672,7 @@ class ResourceScheduler(TaskManager):
                 dependencies=", ".join(f"{r}: {state.name}" for r, state in bad_dependencies.items()),
             )
         else:
-            return data.LogLine.log(
+            return LogLine.log(
                 logging.WARNING,
                 (
                     "Inconsistent internal state for resource %(resource)s. The inmanta resource scheduler"

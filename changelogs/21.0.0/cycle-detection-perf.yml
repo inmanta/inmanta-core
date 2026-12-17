@@ -1,0 +1,4 @@
+description: Fix performance issue in the query that detects requires cycles in a partial compile that adds new requires relationships.
+change-type: patch
+destination-branches: [master, iso9]
+sections: {}

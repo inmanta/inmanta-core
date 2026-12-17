@@ -23,7 +23,8 @@ import uuid
 import utils
 from inmanta import const, data, util
 from inmanta.agent import executor
-from inmanta.deploy import persistence, state
+from inmanta.deploy import persistence
+from inmanta.dto import resource_state as dto_resource_state
 from inmanta.resources import Id
 
 
@@ -100,10 +101,10 @@ async def test_consistent_resource_state_reporting(
             changes={},
             change=const.Change.created,
         ),
-        state=state.ResourceState(
-            compliance=state.Compliance.NON_COMPLIANT,
-            last_handler_run=state.HandlerResult.FAILED,
-            blocked=state.Blocked.NOT_BLOCKED,
+        state=dto_resource_state.ResourceState(
+            compliance=dto_resource_state.Compliance.NON_COMPLIANT,
+            last_handler_run=dto_resource_state.HandlerResult.FAILED,
+            blocked=dto_resource_state.Blocked.NOT_BLOCKED,
             last_deployed=now,
             last_handler_run_compliant=False,
         ),

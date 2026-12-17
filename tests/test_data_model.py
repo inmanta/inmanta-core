@@ -23,34 +23,31 @@ import typing
 import pydantic
 import pytest
 
-from inmanta import const, types
-from inmanta.data.model import BaseModel, LogLine
-from inmanta.protocol.common import json_encode
+from inmanta import const, util
+from inmanta.dto.log import LogLine
+from inmanta.types import BaseModel
 
 
 def test_union_bool_json():
     """
     Test if pydantic correctly serializes a bool to bool and not int when using a Union.
 
-    With pydantic<1.10 a union of int and StrictBool would cause True to become 1, hence the need for StrictNonIntBool.
-    With pydantic v2 even StrictBool is not required anymore because of smart unions.
-    This test case verifies that bool, StrictBool and StrictNonIntBool all behave the same when used in a union.
+    With pydantic v2 StrictBool is not required anymore because of smart unions.
+    This test case verifies that bool and StrictBool behave the same when used in a union.
     """
 
     class Test(pydantic.BaseModel):
         attr1: typing.Union[pydantic.StrictBool, int]
         attr2: typing.Union[pydantic.StrictBool]
         attr3: pydantic.StrictBool
-        attr4: typing.Union[types.StrictNonIntBool, int]
         attr5: typing.Union[bool, int]
         attr6: typing.Union[int, bool]
 
-    x = Test(attr1=True, attr2=True, attr3=True, attr4=True, attr5=True, attr6=True)
+    x = Test(attr1=True, attr2=True, attr3=True, attr5=True, attr6=True)
 
     assert x.attr1 is True
     assert x.attr2 is True
     assert x.attr3 is True
-    assert x.attr4 is True
     assert x.attr5 is True
     assert x.attr6 is True
 
@@ -61,7 +58,7 @@ def test_log_line_serialization():
     using the name of the enum instead of the value.
     """
     log_line = LogLine(level=const.LogLevel.DEBUG, msg="test", args=[], kwargs={}, timestamp=datetime.datetime.now())
-    serializes_log_line = json_encode(log_line)
+    serializes_log_line = util.to_json(log_line)
     deserialized_log_line_dct = json.loads(serializes_log_line)
     assert deserialized_log_line_dct["level"] == const.LogLevel.DEBUG.name
 

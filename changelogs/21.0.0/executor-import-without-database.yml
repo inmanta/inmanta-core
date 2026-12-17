@@ -1,0 +1,3 @@
+description: The executor no longer loads the database access layer, a compile no longer loads asyncpg, and inmanta.data no longer imports inmanta.data.model.
+change-type: patch
+destination-branches: [master]

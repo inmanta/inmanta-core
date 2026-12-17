@@ -28,7 +28,7 @@ from pydantic import ValidationError
 from tornado.httputil import url_concat
 
 from inmanta import const, data, util
-from inmanta.data import APILIMIT, InvalidSort, model
+from inmanta.data import InvalidSort
 from inmanta.data.dataview import (
     DiscoveredResourceView,
     ResourceHistoryView,
@@ -36,19 +36,20 @@ from inmanta.data.dataview import (
     ResourcesInVersionView,
     ResourceView,
 )
-from inmanta.data.model import (
+from inmanta.dto.diff import ResourceComplianceDiff
+from inmanta.dto.discovery import DiscoveredResourceInput, DiscoveredResourceOutput
+from inmanta.dto.log import ResourceLog
+from inmanta.dto.resource import (
     LatestReleasedResource,
     ReleasedResourceDetails,
     Resource,
     ResourceAction,
-    ResourceComplianceDiff,
     ResourceHistory,
-    ResourceLog,
     VersionedResource,
     VersionedResourceDetails,
 )
 from inmanta.protocol import handle, methods, methods_v2
-from inmanta.protocol.common import ReturnValue
+from inmanta.protocol.common import ReturnValue, validate_api_limit
 from inmanta.protocol.exceptions import BadRequest, Forbidden, NotFound
 from inmanta.protocol.return_value_meta import ReturnValueWithMeta
 from inmanta.resources import Id
@@ -171,7 +172,7 @@ class ResourceService(protocol.ServerSlice):
         resource_id: ResourceVersionIdStr,
         logs: bool,
         log_action: const.ResourceAction,
-        log_limit: int,
+        log_limit: Optional[int],
         connection: Optional[Connection] = None,
     ) -> Apireturn:
         # Validate resource version id
@@ -192,7 +193,11 @@ class ResourceService(protocol.ServerSlice):
                     action_name = log_action.name
 
                 actions = await data.ResourceAction.get_log(
-                    environment=env.id, resource_version_id=resource_id, action=action_name, limit=log_limit, connection=con
+                    environment=env.id,
+                    resource_version_id=resource_id,
+                    action=action_name,
+                    limit=validate_api_limit(log_limit),
+                    connection=con,
                 )
 
             return 200, {"resource": resv, "logs": actions}
@@ -220,7 +225,7 @@ class ResourceService(protocol.ServerSlice):
         attribute: Optional[str] = None,
         attribute_value: Optional[str] = None,
         log_severity: Optional[str] = None,
-        limit: Optional[int] = 0,
+        limit: Optional[int] = None,
         action_id: Optional[uuid.UUID] = None,
         first_timestamp: Optional[datetime.datetime] = None,
         last_timestamp: Optional[datetime.datetime] = None,
@@ -245,10 +250,7 @@ class ResourceService(protocol.ServerSlice):
                 f"Received action_id: {action_id}, first_timestamp: {first_timestamp}, last_timestamp: {last_timestamp}"
             )
 
-        if limit is None:
-            limit = APILIMIT
-        elif limit > APILIMIT:
-            raise BadRequest(f"limit parameter can not exceed {APILIMIT}, got {limit}.")
+        limit = validate_api_limit(limit)
 
         resource_actions = await data.ResourceAction.query_resource_actions(
             env.id,
@@ -268,12 +270,12 @@ class ResourceService(protocol.ServerSlice):
         links = {}
 
         def _get_query_params(
-            resource_type: Optional[str] = None,
-            agent: Optional[str] = None,
-            attribute: Optional[str] = None,
-            attribute_value: Optional[str] = None,
-            log_severity: Optional[str] = None,
-            limit: Optional[int] = 0,
+            resource_type: Optional[str],
+            agent: Optional[str],
+            attribute: Optional[str],
+            attribute_value: Optional[str],
+            log_severity: Optional[str],
+            limit: int,
         ) -> dict[str, str]:
             query_params = {
                 "resource_type": resource_type,
@@ -281,11 +283,11 @@ class ResourceService(protocol.ServerSlice):
                 "attribute": attribute,
                 "attribute_value": attribute_value,
                 "log_severity": log_severity,
-                "limit": str(limit) if limit else None,
+                "limit": str(limit),
             }
             return {param_key: param_value for param_key, param_value in query_params.items() if param_value is not None}
 
-        if limit and resource_action_dtos:
+        if resource_action_dtos:
             base_url = "/api/v2/resource_actions"
             common_query_params = _get_query_params(resource_type, agent, attribute, attribute_value, log_severity, limit)
             # Next is always earlier with regards to 'started' time
@@ -440,7 +442,7 @@ class ResourceService(protocol.ServerSlice):
         discovery_resource_id: ResourceIdStr,
     ) -> None:
         try:
-            discovered_resource = model.DiscoveredResourceInput(
+            discovered_resource = DiscoveredResourceInput(
                 discovered_resource_id=discovered_resource_id, values=values, discovery_resource_id=discovery_resource_id
             )
         except ValidationError as e:
@@ -449,20 +451,20 @@ class ResourceService(protocol.ServerSlice):
             LOGGER.exception(error_msg)
             raise BadRequest(error_msg, {"validation_errors": e.errors()})
 
-        dao = discovered_resource.to_dao(env.id)
-        await dao.insert_with_overwrite()
+        await data.DiscoveredResource.upsert_many([data.DiscoveredResource.from_dto(discovered_resource, env.id)])
 
     @handle(methods_v2.discovered_resource_create_batch, env="tid")
     async def discovered_resources_create_batch(
-        self, env: data.Environment, discovered_resources: list[model.DiscoveredResourceInput]
+        self, env: data.Environment, discovered_resources: list[DiscoveredResourceInput]
     ) -> None:
-        dao_list = [res.to_dao(env.id) for res in discovered_resources]
-        await data.DiscoveredResource.insert_many_with_overwrite(dao_list)
+        await data.DiscoveredResource.upsert_many(
+            [data.DiscoveredResource.from_dto(res, env.id) for res in discovered_resources]
+        )
 
     @handle(methods_v2.discovered_resources_get, env="tid")
     async def discovered_resources_get(
         self, env: data.Environment, discovered_resource_id: ResourceIdStr
-    ) -> model.DiscoveredResourceOutput:
+    ) -> DiscoveredResourceOutput:
         if not self.feature_manager.enabled(resource_discovery):
             raise Forbidden(message="The resource discovery feature is not enabled.")
 
@@ -481,12 +483,23 @@ class ResourceService(protocol.ServerSlice):
         end: Optional[str] = None,
         sort: str = "discovered_resource_id.asc",
         filter: Optional[dict[str, list[str]]] = None,
-    ) -> ReturnValue[Sequence[model.DiscoveredResourceOutput]]:
+        first_id: Optional[ResourceIdStr] = None,
+        last_id: Optional[ResourceIdStr] = None,
+    ) -> ReturnValue[Sequence[DiscoveredResourceOutput]]:
         if not self.feature_manager.enabled(resource_discovery):
             raise Forbidden(message="The resource discovery feature is not enabled.")
 
         try:
-            handler = DiscoveredResourceView(environment=env, limit=limit, sort=sort, start=start, end=end, filter=filter)
+            handler = DiscoveredResourceView(
+                environment=env,
+                limit=limit,
+                sort=sort,
+                start=start,
+                end=end,
+                filter=filter,
+                first_id=first_id,
+                last_id=last_id,
+            )
             out = await handler.execute()
 
             return out

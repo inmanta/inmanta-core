@@ -1,0 +1,4 @@
+description: Fix test asserts that only checked their comparison in one branch of a conditional expression.
+change-type: patch
+destination-branches: [master]
+sections: {}

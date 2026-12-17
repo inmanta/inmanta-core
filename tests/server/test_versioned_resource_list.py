@@ -26,7 +26,7 @@ import pytest
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
 from inmanta import data
-from inmanta.data.model import VersionedResource
+from inmanta.dto.resource import VersionedResource
 from inmanta.server import config
 from inmanta.types import ResourceVersionIdStr
 from utils import insert_with_link_to_configuration_model
@@ -49,7 +49,6 @@ async def env_with_resources(server, client):
             total=1,
             released=i != 1,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 
@@ -84,7 +83,6 @@ async def env_with_resources(server, client):
         total=1,
         released=True,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
     await create_resource("agent1", "/tmp/file7", "test::File", [3], environment=env2.id)

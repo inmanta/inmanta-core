@@ -25,6 +25,7 @@ from inmanta import compiler, module, plugins, references, resources
 from inmanta.agent import handler
 from inmanta.ast import Range
 from inmanta.compiler import Compiler, ProjectLoader
+from inmanta.env import LocalPackagePath
 from inmanta.execute import scheduler
 
 
@@ -61,64 +62,6 @@ implement Test using a
     assert len(anchormap) == 9
 
     checkmap = {(r.lnr, r.start_char, r.end_char): t.location.lnr for r, t in anchormap}
-
-    def verify_anchor(flnr, s, e, tolnr):
-        assert checkmap[(flnr, s, e)] == tolnr
-
-    for f, t in sorted(anchormap, key=lambda x: x[0].lnr):
-        print("%s:%d -> %s" % (f, f.end_char, t))
-    verify_anchor(7, 22, 26, 2)
-    verify_anchor(8, 5, 8, 13)
-    verify_anchor(11, 1, 5, 2)
-    verify_anchor(11, 24, 29, 7)
-    verify_anchor(15, 5, 9, 2)
-    verify_anchor(15, 10, 11, 4)
-    verify_anchor(19, 22, 26, 2)
-    verify_anchor(23, 11, 15, 2)
-    verify_anchor(23, 22, 23, 19)
-
-
-def test_anchors_basic_old(snippetcompiler):
-    """
-    this test verify that the old path to generate the Anchormap still works. This ensure that we remain
-    backward compatible with old Language servers.
-    """
-    snippetcompiler.setup_for_snippet(
-        """
-entity Test:
-    string a = "a"
-    string b
-end
-
-entity Test2 extends Test:
-    foo c
-end
-
-Test.relation [0:1] -- Test2.reverse [0:]
-
-typedef foo as string matching /^a+$/
-
-a = Test(b="xx")
-z = a.relation
-u = a.b
-
-implementation a for Test:
-
-end
-
-implement Test using a
-""",
-        autostd=False,
-    )
-    compiler = Compiler()
-    statements, blocks = compiler.compile()
-    sched = scheduler.Scheduler()
-    anchormap = sched.anchormap(compiler, statements, blocks)
-
-    assert len(anchormap) == 9
-    assert all(isinstance(item[0], Range) and isinstance(item[1], Range) for item in anchormap)
-
-    checkmap = {(r.lnr, r.start_char, r.end_char): t.lnr for r, t in anchormap}
 
     def verify_anchor(flnr, s, e, tolnr):
         assert checkmap[(flnr, s, e)] == tolnr
@@ -192,7 +135,8 @@ l = tests::length("Hello World!")
     assert location.start_char == 5
     assert location.end_lnr == 4
     assert location.end_char == 18
-    assert resolves_to.location.file == os.path.join(snippetcompiler.modules_dir, "tests", "plugins", "__init__.py")
+    tests_module: module.Module = module.Project.get().modules["tests"]
+    assert resolves_to.location.file == os.path.join(tests_module.get_plugin_dir(), "__init__.py")
     assert resolves_to.location.lnr == 16
 
 
@@ -317,13 +261,11 @@ def test_constructor_with_inferred_namespace(snippetcompiler):
     source range (where the entity is instantiated: line 9 in main.cf) and the target range (where the
     entity is defined: line 1 in the _init.cf file of the tests module)
     """
-
-    module: str = "tests"
-    target_path = os.path.join(os.path.dirname(__file__), "data", "modules", module, "model", "_init.cf")
-
+    # The snippet imports tests::submod, which also defines an entity Test.
+    # The anchor of the Test() constructor must point to the Test of the relation's type, not to tests::submod::Test.
     snippetcompiler.setup_for_snippet(
         """
-    import mod1
+    import tests::submod
     import tests
     entity A:
     end
@@ -339,25 +281,24 @@ def test_constructor_with_inferred_namespace(snippetcompiler):
     statements, blocks = compiler.compile()
     sched = scheduler.Scheduler()
 
-    anchormap = sched.anchormap(compiler, statements, blocks)
+    anchormap = sched.get_anchormap(compiler, statements, blocks)
     assert len(anchormap) == 5
     range_source = Range(os.path.join(snippetcompiler.project_dir, "main.cf"), 9, 16, 9, 20)
+    target_path = os.path.join(module.Project.get().modules["tests"].model_dir, "_init.cf")
     range_target = Range(target_path, 1, 8, 1, 12)
 
-    assert (range_source, range_target) in anchormap
+    assert any(source == range_source and target.location == range_target for source, target in anchormap)
 
 
 def test_constructor_renamed_namespace(snippetcompiler):
     """
     Test that the anchor for a constructor with `import a as b` works
     """
-
-    module: str = "tests"
-    target_path = os.path.join(os.path.dirname(__file__), "data", "modules", module, "model", "subpack", "submod.cf")
-
+    # The snippet imports tests::submod, which also defines an entity Test.
+    # The anchor of the t::Test() constructor must point to t::Test, not to tests::submod::Test.
     snippetcompiler.setup_for_snippet(
         """
-    import mod1
+    import tests::submod
     import tests::subpack::submod as t
     entity A:
     end
@@ -373,29 +314,33 @@ def test_constructor_renamed_namespace(snippetcompiler):
     statements, blocks = compiler.compile()
     sched = scheduler.Scheduler()
 
-    anchormap = sched.anchormap(compiler, statements, blocks)
+    anchormap = sched.get_anchormap(compiler, statements, blocks)
     assert len(anchormap) == 5
     range_source = Range(os.path.join(snippetcompiler.project_dir, "main.cf"), 9, 16, 9, 23)
+    target_path = os.path.join(module.Project.get().modules["tests"].model_dir, "subpack", "submod.cf")
     range_target = Range(target_path, 1, 8, 1, 12)
 
-    assert (range_source, range_target) in anchormap
+    assert any(source == range_source and target.location == range_target for source, target in anchormap)
 
 
-def test_project_loader_dynamic_modules(snippetcompiler):
+def test_project_loader_dynamic_modules(snippetcompiler, modules_v2_dir: str):
     """
     Verify that the ProjectLoader class handles dynamic modules correctly.
     """
-    snippetcompiler.setup_for_snippet("""
-        import successhandlermodule
+    snippetcompiler.setup_for_snippet(
+        """
+        import successhandlermodulev2
 
-        ref = successhandlermodule::create_my_ref("base_str")
+        ref = successhandlermodulev2::create_my_ref("base_str")
 
-        successhandlermodule::SuccessResourceWithReference(
+        successhandlermodulev2::SuccessResourceWithReference(
             name="test_success_r_1",
             agent="agent_1",
             my_attr=ref
         )
-        """)
+        """,
+        install_v2_modules=[LocalPackagePath(path=os.path.join(modules_v2_dir, "successhandlermodulev2"), editable=False)],
+    )
 
     compiler_obj = Compiler()
     compiler_obj.compile()
@@ -464,7 +409,7 @@ def test_project_loader_dynamic_modules(snippetcompiler):
     for mod in registered_modules:
         assert_marked(mod)
 
-    ProjectLoader.register_dynamic_module("successhandlermodule")
+    ProjectLoader.register_dynamic_module("successhandlermodulev2")
     ProjectLoader.load(snippetcompiler.project)
     compiler_obj.compile()
 
@@ -492,40 +437,43 @@ def test_project_loader_dynamic_modules(snippetcompiler):
         assert_not_marked(mod)
 
 
-def test_project_loader(snippetcompiler):
+def test_project_loader(snippetcompiler, modules_v2_dir: str):
     """ """
-    snippetcompiler.setup_for_snippet("""
-        import successhandlermodule
+    snippetcompiler.setup_for_snippet(
+        """
+        import successhandlermodulev2
 
-        ref = successhandlermodule::create_my_ref("base_str")
+        ref = successhandlermodulev2::create_my_ref("base_str")
 
-        successhandlermodule::SuccessResourceWithReference(
+        successhandlermodulev2::SuccessResourceWithReference(
             name="test_success_r_1",
             agent="agent_1",
             my_attr=ref
         )
-        """)
+        """,
+        install_v2_modules=[LocalPackagePath(path=os.path.join(modules_v2_dir, "successhandlermodulev2"), editable=False)],
+    )
 
     compiler_obj = Compiler()
     compiler_obj.compile()
 
     # Verify we have compiler state
     registered_resources = {k: id(v) for k, v in resources.resource.get_resources()}
-    assert any(k.startswith("successhandlermodule::") for k in registered_resources.keys())
+    assert any(k.startswith("successhandlermodulev2::") for k in registered_resources.keys())
     registered_providers = {k: id(v) for k, v in handler.Commander.get_handlers().items()}
-    assert any(k.startswith("successhandlermodule::") for k in registered_providers.keys())
+    assert any(k.startswith("successhandlermodulev2::") for k in registered_providers.keys())
     registered_references = {k: id(v) for k, v in references.reference.get_references() if not k.startswith("core::")}
-    assert any(k.startswith("successhandlermodule::") for k in registered_references.keys())
+    assert any(k.startswith("successhandlermodulev2::") for k in registered_references.keys())
     registered_mutators = {k: id(v) for k, v in references.mutator.get_mutators() if not k.startswith("core::")}
     assert "foo::Mutator" in registered_mutators.keys()
     registered_plugins = {k: id(v) for k, v in plugins.PluginMeta.get_functions().items()}
-    assert any(k.startswith("successhandlermodule::") for k in registered_plugins.keys())
+    assert any(k.startswith("successhandlermodulev2::") for k in registered_plugins.keys())
     assert not any(k.startswith("tests::") for k in registered_plugins.keys())
     registered_modules = {k: id(v) for k, v in module.Project.get().modules.items()}
-    assert "successhandlermodule" in registered_modules
+    assert "successhandlermodulev2" in registered_modules
     assert "tests" not in registered_modules
 
-    # Update the model as such that it no longer uses the successhandlermodule module,
+    # Update the model as such that it no longer uses the successhandlermodulev2 module,
     # but it does use the tests module now.
     with open(snippetcompiler.main, "w", encoding="utf-8") as fh:
         fh.write("""
@@ -544,5 +492,5 @@ def test_project_loader(snippetcompiler):
     assert not {k: id(v) for k, v in references.mutator.get_mutators() if not k.startswith("core::")}
     registered_plugins = {k: id(v) for k, v in plugins.PluginMeta.get_functions().items()}
     assert any(k.startswith("tests::") for k in registered_plugins.keys())
-    assert "successhandlermodule" not in module.Project.get().modules
+    assert "successhandlermodulev2" not in module.Project.get().modules
     assert "tests" in module.Project.get().modules

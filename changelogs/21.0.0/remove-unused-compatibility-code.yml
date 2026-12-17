@@ -1,0 +1,3 @@
+description: "Remove compatibility code that is no longer used: the export fallback for ISO6 servers, `Scheduler.anchormap`, `moduletool.ModuleChangelog`, `types.StrictNonIntBool` and `const.DeprecatedResourceState`."
+change-type: minor
+destination-branches: [master]

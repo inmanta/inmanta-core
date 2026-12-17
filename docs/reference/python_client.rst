@@ -14,7 +14,7 @@ You can interact with the API endpoints detailed below by using the :py:class:`i
 
     assert result.code == 200
 
-    for key, value in result.result["data"].items():
+    for environment in result.result["data"]:
         ...
 
 
@@ -26,9 +26,9 @@ to retrieve a fully typed object e.g.:
     client = inmanta.protocol.endpoints.Client(name="api", timeout=120)
 
     env_uuid = ...
-    env_object: inmanta.data.model.Environment = await client.environment_get(env_uuid).value()
+    env_object: inmanta.dto.environment.Environment = await client.environment_get(env_uuid).value()
 
-    assert isinstance(env_object, inmanta.data.model.Environment)
+    assert isinstance(env_object, inmanta.dto.environment.Environment)
 
 
 Paging, sorting and filtering
