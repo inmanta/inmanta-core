@@ -38,13 +38,11 @@ allow if {
 download_support_archive_label := "support.support-archive.read"
 
 # Any authenticated user is allowed read-only access on the environment independent endpoints,
-# except for the endpoints that expose support archives. An environment-scoped token is not
-# allowed to access environment independent endpoints.
+# except for the endpoints that expose support archives.
 allow if {
     endpoint_data.read_only
     endpoint_data.environment_param == null
     endpoint_data.auth_label != download_support_archive_label
-    not input.token["urn:inmanta:env"]
 }
 
 # Any authenticated user can use the file storage.

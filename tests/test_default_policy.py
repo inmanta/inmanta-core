@@ -425,21 +425,14 @@ async def test_default_policy_token_scoped_to_other_environment(
         )
     ],
 )
-@pytest.mark.parametrize(
-    "environment_scoped,token_is_admin,expected_response_code",
-    [
-        (False, False, 200),
-        (True, False, 403),
-        (False, True, 200),
-        (True, True, 403),
-    ],
-)
+@pytest.mark.parametrize("environment_scoped", [False, True])
+@pytest.mark.parametrize("token_is_admin", [False, True])
 async def test_default_policy_environment_scoped_token_environment_independent_endpoint(
-    create_project_and_envs: dict[str, str], environment_scoped: bool, token_is_admin: bool, expected_response_code: int
+    create_project_and_envs: dict[str, str], environment_scoped: bool, token_is_admin: bool
 ) -> None:
     """
-    Verify that the default policy doesn't grant an environment-scoped token read-only access on the environment
-    independent endpoints, even when the token has a role in its environment or the is_admin claim.
+    Verify that the default policy grants an environment-scoped token read-only access on the environment
+    independent endpoints, like a token that is not scoped to an environment.
     """
     env_id = create_project_and_envs["env1"]
     token = auth.encode_token(
@@ -453,9 +446,11 @@ async def test_default_policy_environment_scoped_token_environment_independent_e
     config.Config.set("client_rest_transport", "token", token)
     token_client = endpoints.Client("client")
     result = await token_client.project_list(environment_details=True)
-    assert result.code == expected_response_code
+    assert result.code == 200
     result = await token_client.list_users()
-    assert result.code == expected_response_code
+    assert result.code == 200
+    result = await token_client.stat_files(files=[])
+    assert result.code == 200
 
 
 @pytest.mark.parametrize("enable_auth", [True])
