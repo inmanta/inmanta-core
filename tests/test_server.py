@@ -961,6 +961,8 @@ async def test_collation_version_check(server_config, postgres_db, postgresql_cl
             CREATE INDEX tab_c_key_index ON public.tab (c_key);
             CREATE INDEX tab_number_index ON public.tab (number);
             CREATE INDEX tab_key_index ON public.tab (number, key);
+            CREATE INDEX tab_lower_c_key_index ON public.tab (lower(c_key));
+            CREATE INDEX tab_lower_key_index ON public.tab (lower(key));
             """)
 
         # Versions match
@@ -972,13 +974,13 @@ async def test_collation_version_check(server_config, postgres_db, postgresql_cl
             await checker.check_database_before_server_start()
         message = str(exc_info.value)
         assert f"The sort rules of the collation of database {db_name} changed from version 0.1 to {actual_version}" in message
-        assert "may no longer find some of their rows: public.tab_key_index." in message
+        assert "may no longer find some of their rows: public.tab_key_index, public.tab_lower_key_index." in message
         assert f"`ALTER DATABASE {db_name} REFRESH COLLATION VERSION;`" in message
         assert await get_recorded_version() == "0.1"
 
         # Only indexes that compare bytewise or don't index text: a user that doesn't own the database can't record the
         # new version
-        await db_conn.execute("DROP INDEX public.tab_key_index")
+        await db_conn.execute("DROP INDEX public.tab_key_index, public.tab_lower_key_index")
         await postgresql_client.execute(f"CREATE ROLE {role} LOGIN PASSWORD 'pw'")
         config.Config.set("database", "username", role)
         config.Config.set("database", "password", "pw")
