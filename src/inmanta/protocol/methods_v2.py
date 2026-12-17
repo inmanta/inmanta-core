@@ -222,7 +222,6 @@ def environment_modify(
     """
     Modify the given environment
     The optional parameters that are unspecified will be left unchanged by the update.
-    The default access policy refuses environment-scoped tokens when the repository or branch parameter is set.
 
     :param id: The id of the environment
     :param name: The name of the environment
