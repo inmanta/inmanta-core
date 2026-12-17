@@ -203,6 +203,8 @@ Procedure
 
 
 
+.. _upgrading_database_server_os:
+
 Upgrading the operating system of the database server
 #####################################################
 
@@ -228,3 +230,23 @@ rules. When it starts, it checks whether the rules changed since the database re
 
 Restoring a dump of the database, as in the migration procedure above, builds all the indexes anew, so it doesn't need
 these steps.
+
+.. note::
+    **Upgrading in-place from ISO 9**
+
+    Before ISO 10, the indexes of the orchestrator depend on these rules. The upgrade moves them to the ``C`` collation,
+    but the check runs before that. If the rules changed since the database recorded them, the orchestrator refuses to
+    start after the upgrade. To avoid this, check the database as the last step before starting the new orchestrator,
+    after any upgrade of PostgreSQL or of its container image:
+
+    .. code-block:: bash
+
+        podman exec -it inmanta-db psql -U <db_user> -W -h localhost -c "SELECT datcollversion <> pg_database_collation_actual_version(oid) AS changed FROM pg_database WHERE datname = current_database();" <db_name>
+
+    If it returns ``t``, rebuild all indexes and record the new version. Rebuilding all indexes can take several minutes
+    on a large database.
+
+    .. code-block:: bash
+
+        podman exec -it inmanta-db psql -U <db_user> -W -h localhost -c "REINDEX DATABASE <db_name>;" <db_name>
+        podman exec -it inmanta-db psql -U <db_user> -W -h localhost -c "ALTER DATABASE <db_name> REFRESH COLLATION VERSION;" <db_name>
