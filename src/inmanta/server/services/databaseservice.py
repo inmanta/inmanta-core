@@ -820,7 +820,9 @@ class DatabaseStatusChecker:
                 f"{record['actual']}, e.g. after an upgrade of the operating system of the database server. These indexes "
                 f"were built with the old rules and may no longer find some of their rows: {indexes}. Rebuild them with "
                 f"`REINDEX INDEX <index>;`, or all indexes at once with `REINDEX DATABASE {database};`, then record the new "
-                f"version with `ALTER DATABASE {database} REFRESH COLLATION VERSION;`, before starting the Inmanta server."
+                f"version with `ALTER DATABASE {database} REFRESH COLLATION VERSION;`, before starting the Inmanta server. "
+                "If a rebuild fails on a duplicated value, see the section about upgrading the operating system of the "
+                "database server in the documentation."
             )
         try:
             await conn.execute(f"ALTER DATABASE {database} REFRESH COLLATION VERSION")

@@ -976,6 +976,7 @@ async def test_collation_version_check(server_config, postgres_db, postgresql_cl
         assert f"The sort rules of the collation of database {db_name} changed from version 0.1 to {actual_version}" in message
         assert "may no longer find some of their rows: public.tab_key_index, public.tab_lower_key_index." in message
         assert f"`ALTER DATABASE {db_name} REFRESH COLLATION VERSION;`" in message
+        assert "If a rebuild fails on a duplicated value, see the section about upgrading the operating system" in message
         assert await get_recorded_version() == "0.1"
 
         # Only indexes that compare bytewise or don't index text: a user that doesn't own the database can't record the

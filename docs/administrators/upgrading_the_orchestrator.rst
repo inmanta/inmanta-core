@@ -235,6 +235,19 @@ The commands in this section run ``psql`` in the ``inmanta-db`` container. If Po
 Restoring a dump of the database, as in the migration procedure above, builds all the indexes anew, so it doesn't need
 these steps.
 
+If rebuilding an index or restoring a dump fails with ``could not create unique index`` and a
+``Key (...)=(...) is duplicated`` detail, the old rules let two rows in with the same value. Other data may refer to both
+rows, so don't remove either of them by hand.
+
+.. only:: iso
+
+    For example, ``service_identity_unique`` fails when two service instances have the same service identity. Contact
+    Inmanta support with the error message.
+
+.. only:: not iso
+
+    Report it in an issue on `GitHub <https://github.com/inmanta/inmanta-core/issues>`_, with the error message.
+
 .. note::
     **Upgrading in-place from ISO 9**
 
