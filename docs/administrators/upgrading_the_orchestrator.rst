@@ -228,6 +228,10 @@ rules. When it starts, it checks whether the rules changed since the database re
 
   Use ``REINDEX DATABASE <db_name>;`` to rebuild all indexes at once.
 
+The commands in this section run ``psql`` in the ``inmanta-db`` container. If PostgreSQL is installed on the host, as in the
+:ref:`HA setup<administrators-ha-setup>`, run the same SQL statements on the master node with
+``sudo su - postgres -c 'psql <db_name>'``.
+
 Restoring a dump of the database, as in the migration procedure above, builds all the indexes anew, so it doesn't need
 these steps.
 
