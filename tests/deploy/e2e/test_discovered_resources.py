@@ -21,6 +21,7 @@ import json
 from collections.abc import Mapping, Sequence
 from urllib import parse
 
+import pytest
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
 from inmanta.server import config
@@ -163,6 +164,54 @@ async def test_discovered_resource_batch(server, client, agent, environment):
     assert result.code == 200
 
     result = await client.discovered_resources_get(environment, "test::Resource[agent1,key6=key6]")
+    assert result.code == 404
+
+
+async def test_discovered_resource_batch_above_query_parameter_limit(server, client, agent, environment):
+    """
+    Verify that a batch of discovered resources can be stored when it holds more values than a single query takes as
+    parameters. Postgres allows at most 32767 parameters per query and a discovered resource has 8 columns.
+    """
+    discovery_resource_id = "test::DiscoveryResource[agent1,key=key]"
+    resources = [
+        {
+            "discovery_resource_id": discovery_resource_id,
+            "discovered_resource_id": f"test::Resource[agent1,key=key{i}]",
+            "values": {"value": i},
+        }
+        for i in range(4096)
+    ]
+    result = await agent._client.discovered_resource_create_batch(environment, resources)
+    assert result.code == 200, result.result
+
+    stored = {
+        resource.discovered_resource_id: resource.values
+        async for resource in client.discovered_resources_get_batch(environment, limit=1000).all()
+    }
+    assert stored == {res["discovered_resource_id"]: res["values"] for res in resources}
+
+
+async def test_discovered_resource_delete_batch_single_id(server, client, agent, environment):
+    """
+    Verify that a batch delete of discovered resources works when the batch contains exactly one discovered resource id.
+    The arguments of a DELETE request are passed via the query string. A list with a single element results in a single
+    occurrence of the query parameter, which the server has to map back onto a list.
+    """
+    discovery_resource_id = "test::DiscoveryResource[agent1,key=key]"
+    discovered_resource_id = "test::Resource[agent1,key1=key1]"
+
+    result = await agent._client.discovered_resource_create(
+        tid=environment,
+        discovered_resource_id=discovered_resource_id,
+        discovery_resource_id=discovery_resource_id,
+        values={"value1": "test1", "value2": "test2"},
+    )
+    assert result.code == 200
+
+    result = await client.discovered_resource_delete_batch(environment, [discovered_resource_id])
+    assert result.code == 200, result.result["message"]
+
+    result = await client.discovered_resources_get(environment, discovered_resource_id)
     assert result.code == 404
 
 
@@ -366,6 +415,63 @@ async def test_discovered_resource_get_paging(server, client, agent, environment
     assert response["links"].get("prev") is None
     assert response["links"].get("next") is not None
     assert response["metadata"] == {"total": 12, "before": 0, "after": 10, "page_size": 2}
+
+
+@pytest.mark.parametrize(
+    "sort, expected_order",
+    [
+        ("agent.asc", ["a", "b", "c", "d", "e"]),
+        ("agent.desc", ["e", "d", "c", "b", "a"]),
+        ("resource_type.asc", ["a", "b", "c", "d", "e"]),
+    ],
+)
+async def test_discovered_resource_paging_on_shared_values(server, client, agent, environment, sort, expected_order):
+    """
+    Page through discovered resources sorted on a column that several resources share, forward with the next links and
+    back with the prev links. Every resource is returned once, in a fixed order: resources with the same sort value are
+    ordered on their id.
+    """
+    discovery_resource_id = "test::DiscoveryResource[agent1,key=key]"
+    agents = {"a": "agent1", "b": "agent1", "c": "agent1", "d": "agent2", "e": "agent2"}
+    # Report them in an order that differs from the expected one
+    resources = [
+        {
+            "discovery_resource_id": discovery_resource_id,
+            "discovered_resource_id": f"test::Resource[{agents[key]},key={key}]",
+            "values": {},
+        }
+        for key in ["c", "a", "e", "b", "d"]
+    ]
+    await agent._client.discovered_resource_create_batch(environment, resources).value()
+
+    http_client = AsyncHTTPClient()
+    base_url = f"http://localhost:{config.server_bind_port.get()}"
+
+    async def get_page(link: str) -> tuple[list[str], dict[str, int], dict[str, str]]:
+        response = await http_client.fetch(HTTPRequest(url=f"{base_url}{link}", headers={"X-Inmanta-tid": environment}))
+        body = json.loads(response.body.decode("utf-8"))
+        return [r["discovered_resource_id"] for r in body["data"]], body["metadata"], body["links"]
+
+    result = await client.discovered_resources_get_batch(environment, limit=2, sort=sort)
+    assert result.code == 200
+    pages = [[r["discovered_resource_id"] for r in result.result["data"]]]
+    links = result.result["links"]
+    assert result.result["metadata"] == {"total": 5, "before": 0, "after": 3, "page_size": 2}
+
+    while "next" in links:
+        assert len(pages) < 3, f"Paging doesn't end: {pages}"
+        page, metadata, links = await get_page(links["next"])
+        assert metadata["before"] == 2 * len(pages)
+        pages.append(page)
+
+    assert [rid for page in pages for rid in page] == [f"test::Resource[{agents[key]},key={key}]" for key in expected_order]
+
+    # Back to the first page with the prev links
+    for index in reversed(range(len(pages) - 1)):
+        page, metadata, links = await get_page(links["prev"])
+        assert page == pages[index]
+        assert metadata["before"] == 2 * index
+    assert links.get("prev") is None
 
 
 async def test_discovery_resource_bad_res_id(server, client, agent, environment):

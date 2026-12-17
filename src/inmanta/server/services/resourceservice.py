@@ -854,15 +854,13 @@ class ResourceService(protocol.ServerSlice, EnvironmentListener):
             LOGGER.exception(error_msg)
             raise BadRequest(error_msg, {"validation_errors": e.errors()})
 
-        dao = discovered_resource.to_dao(env.id)
-        await dao.insert_with_overwrite()
+        await data.DiscoveredResource.upsert_many([discovered_resource.to_dao(env.id)])
 
     @handle(methods_v2.discovered_resource_create_batch, env="tid")
     async def discovered_resources_create_batch(
         self, env: data.Environment, discovered_resources: list[LinkedDiscoveredResource]
     ) -> None:
-        dao_list = [res.to_dao(env.id) for res in discovered_resources]
-        await data.DiscoveredResource.insert_many_with_overwrite(dao_list)
+        await data.DiscoveredResource.upsert_many([res.to_dao(env.id) for res in discovered_resources])
 
     @handle(methods_v2.discovered_resources_get, env="tid")
     async def discovered_resources_get(
@@ -886,12 +884,23 @@ class ResourceService(protocol.ServerSlice, EnvironmentListener):
         end: Optional[str] = None,
         sort: str = "discovered_resource_id.asc",
         filter: Optional[dict[str, list[str]]] = None,
+        first_id: Optional[ResourceIdStr] = None,
+        last_id: Optional[ResourceIdStr] = None,
     ) -> ReturnValue[Sequence[DiscoveredResourceABC]]:
         if not self.feature_manager.enabled(resource_discovery):
             raise Forbidden(message="The resource discovery feature is not enabled.")
 
         try:
-            handler = DiscoveredResourceView(environment=env, limit=limit, sort=sort, start=start, end=end, filter=filter)
+            handler = DiscoveredResourceView(
+                environment=env,
+                limit=limit,
+                sort=sort,
+                start=start,
+                end=end,
+                filter=filter,
+                first_id=first_id,
+                last_id=last_id,
+            )
             out = await handler.execute()
 
             return out
