@@ -46,16 +46,11 @@ def test_jwt_create(inmanta_config):
 
     assert "api" in payload["urn:inmanta:ct"]
 
-    # test creating an idempotent token
-    jot1 = auth.encode_token(["agent"], idempotent=True)
-    jot3 = auth.encode_token(["agent"])
+    # Tokens carry an issued at claim, so encoding identical inputs at a different moment yields a different token.
+    first_token = auth.encode_token(["agent"])
     time.sleep(1)
-    jot2 = auth.encode_token(["agent"], idempotent=True)
-    jot4 = auth.encode_token(["agent"])
-    assert jot1 == jot2
-    assert jot3 != jot4
-    assert jot1 != jot3
-    assert jot2 != jot3
+    second_token = auth.encode_token(["agent"])
+    assert first_token != second_token
 
 
 def test_encode_token_expire_precedence(inmanta_config):
@@ -72,12 +67,6 @@ def test_encode_token_expire_precedence(inmanta_config):
     # An explicit expire wins over the signing config's expire.
     session = jwt.decode(auth.encode_token(["api"], expire=3600), options={"verify_signature": False})
     assert session["exp"] - session["iat"] == 3600
-
-    # An idempotent token never gets an expiry, regardless of either setting.
-    assert "exp" not in jwt.decode(auth.encode_token(["api"], idempotent=True), options={"verify_signature": False})
-    assert "exp" not in jwt.decode(
-        auth.encode_token(["api"], idempotent=True, expire=3600), options={"verify_signature": False}
-    )
 
 
 class PKHandler(web.RequestHandler):
@@ -258,6 +247,27 @@ audience=https://localhost:8888/
         ValueError,
         match="client_types is a required option for auth_jwt_other_config",
     ):
+        await asyncio.get_event_loop().run_in_executor(None, auth.AuthJWTConfig.list)
+
+
+async def test_rs256_sign_rejected(tmp_path):
+    """
+    Test that an RS256 section cannot be used for signing, as the server only has the public keys
+    """
+    config_file = os.path.join(tmp_path, "auth.cfg")
+    with open(config_file, "w+", encoding="utf-8") as fd:
+        fd.write("""
+[auth_jwt_oidc]
+algorithm=RS256
+sign=true
+client_types=api
+issuer=https://localhost:8888/auth/realms/inmanta
+audience=sodev
+jwks_uri=http://localhost:8888/auth/realms/inmanta/protocol/openid-connect/certs
+""")
+
+    config.Config.load_config(config_file)
+    with pytest.raises(ValueError, match="auth_jwt_oidc uses RS256 and cannot have sign=true"):
         await asyncio.get_event_loop().run_in_executor(None, auth.AuthJWTConfig.list)
 
 

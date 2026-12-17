@@ -88,6 +88,52 @@ entity Interface extends lsm::ServiceEntity:
 end
 ```
 
+#### Entity presentation
+
+These annotations on a service entity control how the web console names and presents the service, mainly in the service
+catalog:
+
+| Annotation        | Used when not set    | Effect                                                                                                          |
+| ----------------- | -------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `web_title`       | the entity name      | Name of the service everywhere the web console shows it: catalog, page titles, forms and dialogs.               |
+| `web_icon`        | fallback, see below  | [Font awesome icon](https://react-icons.github.io/react-icons/icons/fa/) shown before the title in the catalog. |
+| `web_group`       | *Other services*     | Heading of the catalog section the service is listed under.                                                     |
+| `web_order`       | sorted by title      | Number that orders the service within its section. A section takes the lowest order of its services.           |
+| `web_description` | the entity docstring | One-line description shown under the title in the catalog.                                                      |
+
+For example:
+
+```inmanta
+entity Router extends lsm::ServiceEntity:
+    """
+    A router managed by the orchestrator, with its interfaces and routing configuration.
+    """
+    string name
+
+    dict __annotations = {
+        "web_title": "Core router",
+        "web_icon": "FaNetworkWired",
+        "web_group": "Network",
+        "web_order": 1,
+        "web_description": "A managed router and its interfaces.",
+    }
+end
+```
+
+A few things to keep in mind:
+
+- The catalog nests an owned service under its owner, collapsed by default. In the catalog, `web_group` therefore only
+  applies to root entities: an owned service is always listed under its owner, and its `web_order` orders it among the
+  other services of that owner. The Instance Composer palette does not nest services: it lists every service, owned
+  services included, under its own `web_group`.
+- The *Other services* section always comes last, whatever the `web_order` of its services.
+- Without any `web_group` in the model, the catalog is a single list without section headings. As soon as one service has a
+  `web_icon`, the services without one get a fallback icon, so the rows stay aligned: a folder for a service that owns
+  other services, a cube otherwise. The Instance Composer always shows an icon, with the same fallback.
+- The docstring stays the full description of the entity: the service inventory page and the API documentation still show
+  it. `web_description` only replaces it in the catalog.
+- A model without these annotations keeps working unchanged: the web console shows the entity name and the docstring.
+
 ### Annotations on simple attributes
 
 Annotations can be attached to simple (non-relational) attributes by defining an attribute of type dict, with a name
@@ -273,7 +319,7 @@ One or more attributes at the root level can be used and they are all rendered i
 documentation is defined as follows:
 
 ```inmanta
-entity Service extends lsm::ServiceBase:
+entity Service extends lsm::ServiceEntity:
     string documentation = "# Lab documentation"
     lsm::attribute_modifier documentation__modifier = "r"
     dict documentation__annotations = {
@@ -388,7 +434,7 @@ accepts a cron like expression. These are non trivial to write and having a numb
 also still allows for a constrained string type with custom validation:
 
 ```inmanta
-entity Service extends lsm::ServiceBase:
+entity Service extends lsm::ServiceEntity:
     cron_type? restart_on_calendar = null
     lsm::attribute_modifier restart_on_calendar__modifier = "rw+"
 
@@ -420,7 +466,7 @@ taken from a service that supports a number of topology files that are part of a
 orchestrator compiles the model, it updates the list based on what is available in the module. This is defined as follows:
 
 ```inmanta
-entity Service extends lsm::ServiceBase:
+entity Service extends lsm::ServiceEntity:
     string topology_file
     lsm::attribute_modifier topology_file__modifier = "rw+"
     dict topology_file__annotations = {
@@ -493,7 +539,7 @@ value, so existing suggestions keep working unchanged.
 For the `literal` flavor the objects are placed directly in `values`:
 
 ```inmanta
-entity Service extends lsm::ServiceBase:
+entity Service extends lsm::ServiceEntity:
     string bandwidth
     lsm::attribute_modifier bandwidth__modifier = "rw+"
     dict bandwidth__annotations = {
@@ -537,7 +583,7 @@ per-instance parameter instead of one shared parameter for the whole environment
 | `${environment}`           | The id of the environment the form is rendered in.                            |
 
 ```inmanta
-entity Service extends lsm::ServiceBase:
+entity Service extends lsm::ServiceEntity:
     string topology_file
     lsm::attribute_modifier topology_file__modifier = "rw+"
     dict topology_file__annotations = {
@@ -575,7 +621,7 @@ field. Unlike the `parameters` flavor, nothing has to be uploaded up front and t
 stale: they are whatever the orchestrator returns at that moment.
 
 ```inmanta
-entity Service extends lsm::ServiceBase:
+entity Service extends lsm::ServiceEntity:
     string? environment_ref = null
     lsm::attribute_modifier environment_ref__modifier = "rw+"
     dict environment_ref__annotations = {
@@ -614,7 +660,7 @@ parameter name. `${environment}` is the useful one here, because several roots a
 environment:
 
 ```inmanta
-entity Service extends lsm::ServiceBase:
+entity Service extends lsm::ServiceEntity:
     string? resource_ref = null
     lsm::attribute_modifier resource_ref__modifier = "rw+"
     dict resource_ref__annotations = {
@@ -646,7 +692,7 @@ The path is a jsonpath, with the same navigational restriction as `label` and `v
 below, the suggestions for `uplink` are filtered by whatever is selected in `site`:
 
 ```inmanta
-entity Service extends lsm::ServiceBase:
+entity Service extends lsm::ServiceEntity:
     string? site = null
     lsm::attribute_modifier site__modifier = "rw+"
     dict site__annotations = {

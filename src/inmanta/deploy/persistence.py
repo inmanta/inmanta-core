@@ -31,6 +31,7 @@ from inmanta.agent import executor
 from inmanta.const import TRANSIENT_STATES, VALID_STATES_ON_STATE_UPDATE, Change, ResourceState
 from inmanta.data import LogLine
 from inmanta.deploy import state
+from inmanta.dto.diff import ResourceDiffStatus
 from inmanta.protocol import Client
 from inmanta.resources import Id
 from inmanta.types import ResourceIdStr, ResourceVersionIdStr
@@ -83,6 +84,19 @@ class StateUpdateManager(abc.ABC):
         pass
 
     @abc.abstractmethod
+    async def dryrun_update_skipped_resources(
+        self, dry_run_id: UUID, diff_status_by_resource: Mapping[ResourceIdStr, ResourceDiffStatus]
+    ) -> None:
+        """
+        Save, in one write, the result of the resources that a dry run doesn't run, because they are undefined or their agent
+        is paused. The handler doesn't run for them, so their result holds no changes, only their diff status.
+
+        :param dry_run_id: The id of the dry run.
+        :param diff_status_by_resource: The diff status of each resource, which says why it was not dry-run.
+        """
+        pass
+
+    @abc.abstractmethod
     async def set_parameters(self, fact_result: executor.GetFactReport) -> None:
         pass
 
@@ -127,7 +141,6 @@ class ToDbUpdateManager(StateUpdateManager):
 
     def __init__(self, client: Client, environment: UUID) -> None:
         self.environment = environment
-        # TODO: The client is only here temporarily while we fix the dryrun_update
         self.client = client
 
     def get_connection(self, connection: Optional[Connection] = None) -> AbstractAsyncContextManager[Connection]:
@@ -297,11 +310,17 @@ class ToDbUpdateManager(StateUpdateManager):
                     )
 
     async def dryrun_update(self, env: UUID, dryrun_result: executor.DryrunReport) -> None:
-        await self.client.dryrun_update(
-            tid=env,
-            id=dryrun_result.dryrun_id,
-            resource=dryrun_result.rvid,
-            changes=dryrun_result.changes,
+        await data.DryRun.add_results(
+            dryrun_result.dryrun_id,
+            [
+                data.DryRunResult(
+                    resource_id=Id.parse_id(dryrun_result.rvid).resource_str(),
+                    changes={
+                        attr_name: attr_change.model_dump(mode="json")
+                        for attr_name, attr_change in dryrun_result.changes.items()
+                    },
+                )
+            ],
         )
 
         await self._write_resource_action(
@@ -313,6 +332,17 @@ class ToDbUpdateManager(StateUpdateManager):
             dryrun_result.started,
             dryrun_result.finished,
             dryrun_result.messages,
+        )
+
+    async def dryrun_update_skipped_resources(
+        self, dry_run_id: UUID, diff_status_by_resource: Mapping[ResourceIdStr, ResourceDiffStatus]
+    ) -> None:
+        await data.DryRun.add_results(
+            dry_run_id,
+            [
+                data.DryRunResult(resource_id=resource_id, changes={}, diff_status=diff_status)
+                for resource_id, diff_status in diff_status_by_resource.items()
+            ],
         )
 
     async def _write_resource_action(

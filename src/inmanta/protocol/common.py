@@ -45,7 +45,7 @@ from pydantic.main import create_model
 from tornado import web
 
 import typing_extensions
-from inmanta import const, execute, types, util
+from inmanta import const, types, util
 from inmanta.protocol import exceptions
 from inmanta.protocol.auth import auth
 from inmanta.protocol.auth.decorators import AuthorizationMetadata
@@ -325,6 +325,11 @@ class UrlPath:
     @property
     def path(self) -> str:
         return self._path
+
+    @property
+    def variables(self) -> Sequence[str]:
+        """The names of the variables in the path"""
+        return self._vars
 
     @property
     def openapi_path(self) -> str:
@@ -1005,12 +1010,13 @@ class MethodProperties(Generic[R]):
         """Return the full path with OpenAPI {var} notation for path parameters."""
         return f"/{self._api_prefix}/v{self._api_version}{self._path.openapi_path}"
 
-    def get_call_url(self, msg: dict[str, str]) -> str:
+    def get_call_url(self, msg: Mapping[str, object]) -> str:
         """
         Create a calling url for the client
         """
         url = "/%s/v%d" % (self._api_prefix, self._api_version)
-        return url + self._path.generate_path({k: parse.quote(str(v), safe="") for k, v in msg.items()})
+        # Only format the path parameters: the other arguments can be large, e.g. a request body.
+        return url + self._path.generate_path({k: parse.quote(str(msg[k]), safe="") for k in self._path.variables if k in msg})
 
     def build_call(self, args: Sequence[object], kwargs: Mapping[str, object] = {}) -> Request:
         """
@@ -1163,15 +1169,15 @@ class UrlMethod:
 
 
 # Util functions
-def custom_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, util.JSONSerializable]:
+def custom_json_encoder(o: object, tz_aware: bool = True) -> object:
     """
-    A custom json encoder that knows how to encode other types commonly used by Inmanta
-    """
-    if isinstance(o, execute.util.Unknown):
-        return const.UNKNOWN_STRING
+    A json.dumps default hook that encodes o like inmanta.util.to_json does.
 
-    # handle common python types
-    return util.api_boundary_json_encoder(o, tz_aware)
+    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
+    """
+    if isinstance(o, datetime):
+        return util.datetime_iso_format(o, tz_aware=tz_aware)
+    return util.to_jsonable(o)
 
 
 def attach_warnings(code: int, value: Optional[JsonType], warnings: Optional[list[str]]) -> tuple[int, JsonType]:
@@ -1215,6 +1221,9 @@ class Result(Generic[R]):
     """
     A result of a method call
     """
+
+    code: int
+    """HTTP response code."""
 
     def __init__(
         self,
