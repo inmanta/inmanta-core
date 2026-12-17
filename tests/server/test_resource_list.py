@@ -34,8 +34,8 @@ import util.performance
 import utils
 from inmanta import data, util
 from inmanta.const import ResourceState
-from inmanta.data.model import LatestReleasedResource
-from inmanta.deploy.state import Blocked, Compliance, HandlerResult
+from inmanta.dto.resource import LatestReleasedResource
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult
 from inmanta.server import config
 from inmanta.types import ResourceIdStr, ResourceVersionIdStr
 
@@ -58,7 +58,6 @@ async def test_resource_list_no_released_version(server, client):
         total=1,
         released=False,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -98,7 +97,6 @@ async def test_has_only_one_version_from_resource(server, client):
             total=1,
             released=i != 1 and i != 4,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 
@@ -202,7 +200,6 @@ async def env_with_resources(server, client):
             total=1,
             released=i != 1,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 
@@ -270,7 +267,6 @@ async def env_with_resources(server, client):
         total=1,
         released=True,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
     await create_resource("agent1", "/tmp/file7", "test::File", ResourceState.deployed, [3], environment=env2.id)
@@ -286,7 +282,6 @@ async def env_with_resources(server, client):
         total=1,
         released=True,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
     await create_resource("agent2", "/etc/file3", "test::File", ResourceState.deployed, [6], environment=env3.id)
@@ -688,6 +683,14 @@ async def test_paging_param_validation(server, client, env_with_resources):
 
     result = await client.resource_list(env_with_resources.id, limit=2, first_id="1234", last_id="5678")
     assert result.code == 400
+
+    result = await client.resource_list(env_with_resources.id, limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.resource_list(env_with_resources.id, limit=-1)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got -1."
 
 
 async def test_deploy_summary(server, client, env_with_resources):

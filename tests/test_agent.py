@@ -22,7 +22,7 @@ import pytest
 
 from inmanta.agent import reporting
 from inmanta.agent.handler import HandlerContext, InvalidOperation
-from inmanta.data.model import AttributeStateChange
+from inmanta.dto.diff import AttributeStateChange
 from inmanta.resources import Id, PurgeableResource
 
 logger = logging.getLogger(__name__)
@@ -75,7 +75,3 @@ def test_context_changes():
 
     with pytest.raises(InvalidOperation):
         ctx.update_changes({"value": "test"})
-
-
-def test_entrypoint_for_handler_typing():
-    from inmanta.agent.agent import AgentInstance  # noqa: F401

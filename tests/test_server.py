@@ -24,7 +24,7 @@ import os
 import sys
 import uuid
 from collections.abc import AsyncIterator, Sequence
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from functools import partial
 
 import pytest
@@ -35,10 +35,16 @@ from inmanta import config, const, data, util
 from inmanta.agent import executor
 from inmanta.const import ParameterSource
 from inmanta.data import AUTO_DEPLOY, ResourcePersistentState
-from inmanta.data.model import AttributeStateChange
-from inmanta.data.model import InmantaModule as InmantaModuleDTO
-from inmanta.deploy import persistence, state
+from inmanta.db.models import AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles
+from inmanta.db.repository.code import CodeRepository
+from inmanta.deploy import persistence
+from inmanta.dto import resource_state as dto_resource_state
+from inmanta.dto.code import InmantaModule as InmantaModuleDTO
+from inmanta.dto.diff import AttributeStateChange
+from inmanta.dto.install import PipConfig
+from inmanta.dto.log import LogLine
 from inmanta.protocol import Client
+from inmanta.protocol.auth import auth
 from inmanta.resources import Id
 from inmanta.server import SLICE_AGENT_MANAGER, SLICE_ORCHESTRATION, SLICE_SERVER
 from inmanta.server import config as opt
@@ -364,10 +370,10 @@ async def test_resource_update(postgresql_client, client, clienthelper, server, 
                 changes={"attr1": AttributeStateChange(current=None, desired="test")},
                 change=const.Change.purged,
             ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_handler_run=state.HandlerResult.SUCCESSFUL,
-                blocked=state.Blocked.NOT_BLOCKED,
+            state=dto_resource_state.ResourceState(
+                compliance=dto_resource_state.Compliance.COMPLIANT,
+                last_handler_run=dto_resource_state.HandlerResult.SUCCESSFUL,
+                blocked=dto_resource_state.Blocked.NOT_BLOCKED,
                 last_deployed=now,
                 last_handler_run_compliant=True,
             ),
@@ -388,6 +394,18 @@ async def test_get_resource_on_invalid_resource_id(server, client, environment) 
     assert f"{invalid_resource_version_id} is not a valid resource version id" in result.result["message"]
 
 
+async def test_list_versions_limit(client, environment) -> None:
+    """
+    list_versions rejects a limit lower than 1.
+    """
+    result = await client.list_versions(tid=environment, start=0, limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.list_versions(tid=environment, start=0, limit=1)
+    assert result.code == 200
+
+
 async def get_module_code_row_counts(environment: str) -> dict[str, int]:
     """
     The number of rows that each of the tables holding the code of the inmanta modules has for the given environment.
@@ -399,7 +417,7 @@ async def get_module_code_row_counts(environment: str) -> dict[str, int]:
                     select(func.count()).select_from(table).where(table.environment == uuid.UUID(environment))
                 )
             ).scalar_one()
-            for table in (data.AgentModules, data.ConfigurationModelModules, data.InmantaModule, data.ModuleFiles)
+            for table in (AgentModules, ConfigurationModelModules, InmantaModule, ModuleFiles)
         }
 
 
@@ -444,7 +462,7 @@ async def test_clear_environment(client, server, clienthelper, environment):
         "agent_modules": 1,
         "configurationmodel_modules": 1,
         "inmanta_module": 1,
-        "module_files": 2,  # The dummy file and the setup.cfg of the module
+        "module_files": 3,  # The dummy file, the setup.cfg and the pyproject.toml of the module
     }
 
     # trigger multiple compiles and wait for them to complete in order to test cascade deletion of collapsed compiles (#2350)
@@ -549,7 +567,7 @@ async def test_delete_version_cleans_up_module_code(client, server, environment,
             unknowns=[],
             version_info={},
             module_version_info={module.name: module for module in modules},
-            pip_config=data.PipConfig(),
+            pip_config=PipConfig(),
         )
         assert result.code == 200, result.result
         return version
@@ -568,8 +586,8 @@ async def test_delete_version_cleans_up_module_code(client, server, environment,
     )
     async with data.Environment.get_connection() as connection:
         for env in (environment, other_environment):
-            await data.InmantaModule.register_modules(
-                environment=uuid.UUID(env), modules={leaked_module.name: leaked_module}, connection=connection
+            await CodeRepository(connection).register_modules(
+                environment=uuid.UUID(env), modules={leaked_module.name: leaked_module}
             )
 
     assert await get_module_code_row_counts(environment) == {
@@ -579,16 +597,16 @@ async def test_delete_version_cleans_up_module_code(client, server, environment,
         # (v2, unloaded)]
         "inmanta_module": 4,  # 1 row per (module_name, module_version): [(shared, abc), (dropped, def),
         # (unloaded, ghi), (leaked, jkl)]
-        "module_files": 8,  # 1 dummy file and 1 setup.cfg per (module_name, module_version): [(shared, abc),
-        # (dropped, def), (unloaded, ghi), (leaked, jkl)]
+        "module_files": 12,  # 1 dummy file, 1 setup.cfg and 1 pyproject.toml per (module_name, module_version):
+        # [(shared, abc), (dropped, def), (unloaded, ghi), (leaked, jkl)]
     }
     assert await get_module_code_row_counts(other_environment) == {
         "agent_modules": 2,  # 1 row per (cm, module_name, agent):
         # [(other_version, shared, agent1), (other_version, dropped, agent1)]
         "configurationmodel_modules": 2,  # 1 row per (cm, module_name): [(other_version, shared), (other_version, dropped)]
         "inmanta_module": 3,  # 1 row per (module_name, module_version): [(shared, abc), (dropped, def), (leaked, jkl)]
-        "module_files": 6,  # 1 dummy file and 1 setup.cfg per (module_name, module_version): [(shared, abc), (dropped, def),
-        # (leaked, jkl)]
+        "module_files": 9,  # 1 dummy file, 1 setup.cfg and 1 pyproject.toml per (module_name, module_version):
+        # [(shared, abc), (dropped, def), (leaked, jkl)]
     }
 
     # Version 1 still uses the "shared" module, so only the code of the "dropped", "unloaded" and "leaked" modules are
@@ -599,14 +617,15 @@ async def test_delete_version_cleans_up_module_code(client, server, environment,
         "agent_modules": 1,  # 1 row per (cm, module_name, agent): [(v1, shared, agent1)]
         "configurationmodel_modules": 1,  # 1 row per (cm, module_name): [(v1, shared)]
         "inmanta_module": 1,  # 1 row per (module_name, module_version): [(shared, abc)]
-        "module_files": 2,  # 1 dummy file and 1 setup.cfg per (module_name, module_version): [(shared, abc)]
+        "module_files": 3,  # 1 dummy file, 1 setup.cfg and 1 pyproject.toml per (module_name, module_version):
+        # [(shared, abc)]
     }
     # The other environment is left alone, "leaked" module included.
     assert await get_module_code_row_counts(other_environment) == {
         "agent_modules": 2,
         "configurationmodel_modules": 2,
         "inmanta_module": 3,  # All unchanged, as expected
-        "module_files": 6,
+        "module_files": 9,
     }
 
     # The last version of the other environment: all of its code goes, and none of the code of the first environment.
@@ -616,7 +635,7 @@ async def test_delete_version_cleans_up_module_code(client, server, environment,
         "agent_modules": 1,
         "configurationmodel_modules": 1,
         "inmanta_module": 1,  # All unchanged, as expected
-        "module_files": 2,
+        "module_files": 3,
     }
     assert await get_module_code_row_counts(other_environment) == {
         "agent_modules": 0,
@@ -639,7 +658,8 @@ async def test_delete_version_cleans_up_module_code(client, server, environment,
         "agent_modules": 2,  # 1 row per (cm, module_name, agent): [(v1, shared, agent1), (v3, shared, agent1)]
         "configurationmodel_modules": 2,  # 1 row per (cm, module_name): [(v1, shared), (v3, shared)]
         "inmanta_module": 2,  # 1 row per (module_name, module_version): [(shared, abc), (shared, xyz)]
-        "module_files": 4,  # 1 dummy file and 1 setup.cfg per (module_name, module_version): [(shared, abc), (shared, xyz)]
+        "module_files": 6,  # 1 dummy file, 1 setup.cfg and 1 pyproject.toml per (module_name, module_version):
+        # [(shared, abc), (shared, xyz)]
     }
     result = await client.delete_version(tid=environment, id=version_3)
     assert result.code == 200
@@ -647,7 +667,7 @@ async def test_delete_version_cleans_up_module_code(client, server, environment,
         "agent_modules": 1,
         "configurationmodel_modules": 1,
         "inmanta_module": 1,  # Only v1, shared should remain
-        "module_files": 2,
+        "module_files": 3,
     }
 
     # The last version using the "shared" module: its code goes as well.
@@ -670,7 +690,7 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
         return
 
     test_token = client_multi._transport_instance.token
-    token = await client_multi.create_token(environment_multi, ["compiler"], idempotent=True)
+    token = await client_multi.create_token(environment_multi, ["compiler"])
     jot = token.result["token"]
 
     assert jot != test_token
@@ -684,8 +704,9 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
     result = await client_multi.list_params(environment_multi)
     assert result.code == 200
 
-    token = await client_multi.create_token(environment_multi, ["agent"], idempotent=True)
-    agent_jot = token.result["token"]
+    # Tokens with the agent client type cannot be created through the API.
+    # Hence we create it directly via the encode_token() method.
+    agent_jot = auth.encode_token([const.ClientType.agent.value], environment_multi)
 
     client_multi._transport_instance.token = agent_jot
     result = await client_multi.list_versions(environment_multi)
@@ -694,7 +715,7 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
 
 async def test_token_without_auth(server, client, environment):
     """Generating a token when auth is not enabled is not allowed"""
-    token = await client.create_token(environment, ["api"], idempotent=True)
+    token = await client.create_token(environment, ["api"])
     assert token.code == 400
 
 
@@ -733,10 +754,7 @@ async def test_resource_action_log(server, client, environment, clienthelper, sn
         parser.parse(f"{parts[0]} {parts[1]}")
 
 
-@pytest.mark.parametrize("tz_aware_timestamp", [True, False])
-async def test_get_param(server, client, environment, tz_aware_timestamp: bool):
-    config.Config.set("server", "tz-aware-timestamps", str(tz_aware_timestamp).lower())
-
+async def test_get_param(server, client, environment):
     metadata = {"key1": "val1", "key2": "val2"}
 
     await client.set_param(environment, "param", ParameterSource.user, "val", "", metadata, False)
@@ -745,17 +763,7 @@ async def test_get_param(server, client, environment, tz_aware_timestamp: bool):
     res = await client.list_params(tid=environment, query={"key1": "val1"})
     assert res.code == 200
 
-    def check_datetime_serialization(timestamp: str, tz_aware_timestamp):
-        """
-        Check that the given timestamp was serialized appropriately according to the server.tz-aware-timestamps option.
-        """
-        expected_format: str = const.TIME_ISOFMT
-        if tz_aware_timestamp:
-            expected_format += "%z"
-        is_aware = datetime.strptime(timestamp, expected_format).tzinfo is not None
-        assert is_aware == tz_aware_timestamp
-
-    check_datetime_serialization(res.result["now"], tz_aware_timestamp)
+    assert datetime.fromisoformat(res.result["now"]).tzinfo is not None
 
     parameters = res.result["parameters"]
     assert len(parameters) == 1
@@ -1086,6 +1094,9 @@ async def test_get_resource_actions(postgresql_client, client, clienthelper, ser
     result = await client.get_resource_actions(tid=environment, first_timestamp=now - timedelta(minutes=1), action_id=action_id)
     assert result.code == 200
     assert len(result.result["data"]) == 3
+    result = await client.get_resource_actions(tid=environment, limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
 
     exclude_changes = [const.Change.nochange.value, const.Change.created.value]
     result = await client.get_resource_actions(tid=environment, exclude_changes=exclude_changes)
@@ -1124,7 +1135,6 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
             date=datetime.now(),
             total=1,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
         resource_set = data.ResourceSet(environment=env.id, id=uuid.uuid4())
@@ -1149,7 +1159,7 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
         started=motd_first_start_time - timedelta(minutes=1),
     )
     await resource_action.insert()
-    resource_action.add_logs([data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=1)])
+    resource_action.add_logs([LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=1)])
     await resource_action.save()
 
     action_ids_with_the_same_timestamp = []
@@ -1165,7 +1175,7 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
             started=motd_first_start_time,
         )
         await resource_action.insert()
-        resource_action.add_logs([data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=i)])
+        resource_action.add_logs([LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=i)])
         await resource_action.save()
     action_ids_with_the_same_timestamp = sorted(action_ids_with_the_same_timestamp, reverse=True)
     later_action_id = uuid.uuid4()
@@ -1178,7 +1188,7 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
         started=motd_first_start_time + timedelta(minutes=6),
     )
     await resource_action.insert()
-    resource_action.add_logs([data.LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=6)])
+    resource_action.add_logs([LogLine.log(logging.INFO, "Successfully stored version %(version)d", version=6)])
     await resource_action.save()
 
     result = await client.get_resource_actions(
@@ -1237,6 +1247,73 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
     assert action_ids == third_page_action_ids
 
 
+async def test_resource_action_default_limit(postgresql_client, client, clienthelper, environment) -> None:
+    """
+    Without a limit, get_resource_actions and the logs of get_resource return the 1000 newest resource actions.
+    """
+    version = await clienthelper.get_version()
+    resource_id = "std::testing::NullResource[agent1,name=file1]"
+    rvid = f"{resource_id},v={version}"
+    await clienthelper.put_version_simple(
+        resources=[
+            {
+                "id": rvid,
+                "group": "root",
+                "hash": "89bf880a0dc5ffc1156c8d958b4960971370ee6a",
+                "owner": "root",
+                "path": "/tmp/file1",
+                "permissions": 644,
+                "purged": False,
+                "reload": False,
+                "requires": [],
+            }
+        ],
+        version=version,
+    )
+
+    # One action more than the default limit, all newer than the store action of put_version
+    env_id = uuid.UUID(environment)
+    start = datetime.now().astimezone()
+    actions = [
+        data.ResourceAction(
+            environment=env_id,
+            version=version,
+            resource_version_ids=[rvid],
+            action_id=uuid.uuid4(),
+            action=const.ResourceAction.deploy,
+            started=start + timedelta(seconds=i),
+        )
+        for i in range(1001)
+    ]
+    # Unlike ResourceAction.insert, insert_many doesn't link the actions to their resource
+    await data.ResourceAction.insert_many(actions)
+    await postgresql_client.execute(
+        "INSERT INTO public.resourceaction_resource (resource_id, resource_version, environment, resource_action_id)"
+        " SELECT $1, $2, $3, unnest($4::uuid[])",
+        resource_id,
+        version,
+        env_id,
+        [action.action_id for action in actions],
+    )
+    newest_action_ids = {action.action_id for action in actions[1:]}
+
+    result = await client.get_resource_actions(tid=environment)
+    assert result.code == 200
+    assert {uuid.UUID(action["action_id"]) for action in result.result["data"]} == newest_action_ids
+
+    result = await client.get_resource(tid=environment, id=rvid, logs=True)
+    assert result.code == 200
+    assert {uuid.UUID(action["action_id"]) for action in result.result["logs"]} == newest_action_ids
+
+    result = await client.get_resource(tid=environment, id=rvid, logs=True, log_limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.get_resource(tid=environment, id=rvid, logs=True, log_limit=1001)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter can not exceed 1000, got 1001."
+
+
 @pytest.mark.parametrize("no_agent", [True])
 async def test_send_in_progress(server, client, environment, agent):
     """
@@ -1251,7 +1328,6 @@ async def test_send_in_progress(server, client, environment, agent):
         date=datetime.now().astimezone(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -1340,7 +1416,6 @@ async def test_send_in_progress_action_id_conflict(server, client, environment, 
         date=datetime.now().astimezone(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -1437,8 +1512,8 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
         # Mark deployment as done
         now = datetime.now().astimezone()
         messages = [
-            data.LogLine.log(level=const.LogLevel.DEBUG, msg="message", timestamp=now, keyword=123, none=None),
-            data.LogLine.log(level=const.LogLevel.INFO, msg="test", timestamp=now),
+            LogLine.log(level=const.LogLevel.DEBUG, msg="message", timestamp=now, keyword=123, none=None),
+            LogLine.log(level=const.LogLevel.INFO, msg="test", timestamp=now),
         ]
         await update_manager.send_deploy_done(
             attribute_hash=util.make_attribute_hash(resource_id=rid_r1, attributes=attributes_r1),
@@ -1453,10 +1528,10 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
                 },
                 change=const.Change.purged,
             ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_handler_run=state.HandlerResult.SUCCESSFUL,
-                blocked=state.Blocked.NOT_BLOCKED,
+            state=dto_resource_state.ResourceState(
+                compliance=dto_resource_state.Compliance.COMPLIANT,
+                last_handler_run=dto_resource_state.HandlerResult.SUCCESSFUL,
+                blocked=dto_resource_state.Blocked.NOT_BLOCKED,
                 last_deployed=now,
                 last_handler_run_compliant=True,
             ),
@@ -1477,11 +1552,7 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
     assert resource_action["started"] is not None
     assert resource_action["finished"] is not None
 
-    expected_timestamp: str
-    if opt.server_tz_aware_timestamps.get():
-        expected_timestamp = now.astimezone().isoformat(timespec="microseconds")
-    else:
-        expected_timestamp = now.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+    expected_timestamp = now.astimezone().isoformat(timespec="microseconds")
 
     expected_resource_action_messages = [
         {
@@ -1533,10 +1604,10 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
                 changes={"attr1": AttributeStateChange(current="test", desired="test2")},
                 change=const.Change.created,
             ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_handler_run=state.HandlerResult.SUCCESSFUL,
-                blocked=state.Blocked.NOT_BLOCKED,
+            state=dto_resource_state.ResourceState(
+                compliance=dto_resource_state.Compliance.COMPLIANT,
+                last_handler_run=dto_resource_state.HandlerResult.SUCCESSFUL,
+                blocked=dto_resource_state.Blocked.NOT_BLOCKED,
                 last_deployed=datetime.now().astimezone(),
                 last_handler_run_compliant=True,
             ),
@@ -1556,7 +1627,6 @@ async def test_send_deploy_done_error_handling(server, client, environment, agen
         date=datetime.now().astimezone(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -1584,10 +1654,10 @@ async def test_send_deploy_done_error_handling(server, client, environment, agen
                 changes={},
                 change=const.Change.nochange,
             ),
-            state=state.ResourceState(
-                compliance=state.Compliance.COMPLIANT,
-                last_handler_run=state.HandlerResult.SUCCESSFUL,
-                blocked=state.Blocked.NOT_BLOCKED,
+            state=dto_resource_state.ResourceState(
+                compliance=dto_resource_state.Compliance.COMPLIANT,
+                last_handler_run=dto_resource_state.HandlerResult.SUCCESSFUL,
+                blocked=dto_resource_state.Blocked.NOT_BLOCKED,
                 last_deployed=datetime.now().astimezone(),
                 last_handler_run_compliant=True,
             ),
@@ -1661,7 +1731,6 @@ async def test_cleanup_old_agents(server, client, env1_halted, env2_halted):
         total=1,
         released=True,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     ).insert()
 
     name = "file1"

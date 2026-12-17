@@ -23,9 +23,9 @@ from typing import TypeVar
 
 import inmanta.ast.type
 import utils
-from inmanta.ast import Anchor, LocatableString, Location, Range
+from inmanta.ast import Anchor, LocatableString, Location, Namespace, Range
 from inmanta.ast.attribute import RelationAttribute
-from inmanta.ast.entity import Entity, Namespace
+from inmanta.ast.entity import Entity
 from inmanta.ast.statements import Literal, RequiresEmitStatement, Resumer, Statement
 from inmanta.ast.statements.assign import GradualSetAttributeHelper, SetAttribute, SetAttributeHelper
 from inmanta.ast.statements.call import FunctionUnit

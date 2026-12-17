@@ -29,11 +29,11 @@ import re
 import time
 import typing
 import uuid
+import warnings
 from collections import defaultdict
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, MutableMapping, Sequence
 from datetime import datetime
 from enum import Enum
-from functools import partial
 from inspect import Parameter
 from typing import TYPE_CHECKING, Any, Generic, Iterator, Optional, Protocol, TypeVar, Union, cast, get_type_hints
 from urllib import parse
@@ -46,7 +46,7 @@ from pydantic.main import create_model
 from tornado import web
 
 import typing_extensions
-from inmanta import const, execute, types, util
+from inmanta import const, types, util
 from inmanta.protocol import exceptions
 from inmanta.protocol.auth import auth
 from inmanta.protocol.auth.decorators import AuthorizationMetadata
@@ -56,6 +56,22 @@ from inmanta.types import ArgumentTypes, BaseModel, DateTimeNormalizerModel, Han
 
 if TYPE_CHECKING:
     from inmanta.protocol.rest.client import RESTClient
+
+
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def custom_json_encoder(o: object, tz_aware: bool = True) -> object:
+    """
+    Deprecated json.dumps default hook: encodes o like inmanta.util.to_json does, tz_aware is ignored.
+    """
+    return json.loads(util.to_json(o))
+
+
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def json_encode(value: object, tz_aware: bool = True) -> str:
+    """
+    Deprecated: use inmanta.util.to_json. Encodes the value like to_json does, tz_aware is ignored.
+    """
+    return util.to_json(value).decode()
 
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -318,6 +334,11 @@ class UrlPath:
     @property
     def path(self) -> str:
         return self._path
+
+    @property
+    def variables(self) -> Sequence[str]:
+        """The names of the variables in the path"""
+        return self._vars
 
     @property
     def openapi_path(self) -> str:
@@ -999,12 +1020,13 @@ class MethodProperties(Generic[R]):
         """Return the full path with OpenAPI {var} notation for path parameters."""
         return f"/{self._api_prefix}/v{self._api_version}{self._path.openapi_path}"
 
-    def get_call_url(self, msg: dict[str, str]) -> str:
+    def get_call_url(self, msg: Mapping[str, object]) -> str:
         """
         Create a calling url for the client
         """
         url = "/%s/v%d" % (self._api_prefix, self._api_version)
-        return url + self._path.generate_path({k: parse.quote(str(v), safe="") for k, v in msg.items()})
+        # Only format the path parameters: the other arguments can be large, e.g. a request body.
+        return url + self._path.generate_path({k: parse.quote(str(msg[k]), safe="") for k in self._path.variables if k in msg})
 
     def build_call(self, args: Sequence[object], kwargs: Mapping[str, object] = {}) -> Request:
         """
@@ -1157,17 +1179,6 @@ class UrlMethod:
 
 
 # Util functions
-def custom_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, util.JSONSerializable]:
-    """
-    A custom json encoder that knows how to encode other types commonly used by Inmanta
-    """
-    if isinstance(o, execute.util.Unknown):
-        return const.UNKNOWN_STRING
-
-    # handle common python types
-    return util.api_boundary_json_encoder(o, tz_aware)
-
-
 def attach_warnings(code: int, value: Optional[JsonType], warnings: Optional[list[str]]) -> tuple[int, JsonType]:
     if value is None:
         value = {}
@@ -1178,21 +1189,30 @@ def attach_warnings(code: int, value: Optional[JsonType], warnings: Optional[lis
     return code, value
 
 
-def json_encode(value: object, tz_aware: bool = True) -> str:
-    """Our json encode is able to also serialize other types than a dict."""
-    # see json_encode in tornado.escape
-    return json.dumps(value, default=partial(custom_json_encoder, tz_aware=tz_aware)).replace("</", "<\\/")
+def validate_api_limit(limit: int | None) -> int:
+    """
+    Return the limit to use for an API call: the given limit, or APILIMIT when it is None.
+
+    :raises BadRequest: The limit is lower than 1 or higher than APILIMIT.
+    """
+    if limit is None:
+        return const.APILIMIT
+    if limit < 1:
+        raise exceptions.BadRequest(f"limit parameter must be at least 1, got {limit}.")
+    if limit > const.APILIMIT:
+        raise exceptions.BadRequest(f"limit parameter can not exceed {const.APILIMIT}, got {limit}.")
+    return limit
 
 
-def gzipped_json(value: JsonType) -> tuple[bool, Union[bytes, str]]:
-    json_string = json_encode(value)
-    if len(json_string) < web.GZipContentEncoding.MIN_LENGTH:
-        return False, json_string
+def gzipped_json(value: JsonType) -> tuple[bool, bytes]:
+    json_bytes = util.to_json(value)
+    if len(json_bytes) < web.GZipContentEncoding.MIN_LENGTH:
+        return False, json_bytes
 
     gzip_value = io.BytesIO()
     gzip_file = gzip.GzipFile(mode="w", fileobj=gzip_value, compresslevel=web.GZipContentEncoding.GZIP_LEVEL)
 
-    gzip_file.write(json_string.encode())
+    gzip_file.write(json_bytes)
     gzip_file.close()
 
     return True, gzip_value.getvalue()
@@ -1209,6 +1229,9 @@ class Result(Generic[R]):
     """
     A result of a method call
     """
+
+    code: int
+    """HTTP response code."""
 
     def __init__(
         self,

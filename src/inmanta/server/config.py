@@ -65,11 +65,11 @@ db_singleton_lock = Option(
     "Guard against more than one Inmanta server being active on the same database at the same time. "
     "When enabled (the default), the server acquires a PostgreSQL advisory lock on startup and holds it "
     "for its entire lifetime. A second server pointed at the same database will wait for the lock (see "
-    ":inmanta.config:option:`database.singleton_lock_wait_time`) and refuse to start if it cannot get it. "
+    ":inmanta.config:option:`database.singleton-lock-wait-time`) and refuse to start if it cannot get it. "
     "Running two servers against one database corrupts it, so only disable this if you are certain no "
     "other server is running. The lock uses one dedicated database connection, separate from and in "
     "addition to the server's connection pool (see "
-    ":inmanta.config:option:`server.db_connection_pool_max_size`), so size the database's max_connections "
+    ":inmanta.config:option:`server.db-connection-pool-max-size`), so size the database's max_connections "
     "accordingly. The lock requires a session-mode connection to the primary: it does not work through a "
     "transaction-pooling proxy such as pgbouncer in transaction mode.",
     is_bool,
@@ -80,32 +80,54 @@ db_singleton_lock_wait_time = Option(
     "singleton_lock_wait_time",
     30,
     "How long, in seconds, the server waits for the singleton lock (see "
-    ":inmanta.config:option:`database.singleton_lock`) to be acquired before it gives "
+    ":inmanta.config:option:`database.singleton-lock`) to be acquired before it gives "
     "up and refuses to start. This absorbs restarts where the previous server has not fully released the "
     "lock yet. If set to 0, the server tries only once. If set to a negative value, the server waits "
     "forever.",
     is_time,
 )
 
+db_singleton_lock_check_interval = Option(
+    "database",
+    "singleton_lock_check_interval",
+    5,
+    "How often, in seconds, the server checks that it still holds the singleton lock (see "
+    ":inmanta.config:option:`database.singleton-lock`). This is also how long each check may take before it "
+    "counts as unanswered.",
+    is_lower_bounded_int(1),
+)
+
+db_singleton_lock_grace_period = Option(
+    "database",
+    "singleton_lock_grace_period",
+    60,
+    "How long, in seconds, the checks of the singleton lock (see :inmanta.config:option:`database.singleton-lock`) "
+    "may stay unanswered, e.g. because the server or the database is stalled, before the server shuts down. A "
+    "closed connection or a read-only database shuts the server down right away. If set to 0, the server shuts down "
+    "at the first unanswered check. In an active/standby setup with automated database failover, the grace period, twice the check interval and the shutdown time (up to 15 seconds) together "
+    "must be shorter than the time the standby server needs to acquire the lock after a failover.",
+    is_lower_bounded_int(0),
+)
+
 db_connection_pool_min_size = Option(
     "database",
     "connection_pool_min_size",
     10,
-    "[DEPRECATED, USE :inmanta.config:option:`server.db_connection_pool_min_size` INSTEAD] Number of connections the database connection pool will be initialized with",
+    "[DEPRECATED, USE :inmanta.config:option:`server.db-connection-pool-min-size` INSTEAD] Number of connections the database connection pool will be initialized with",
     is_int,
 )
 db_connection_pool_max_size = Option(
     "database",
     "connection_pool_max_size",
     70,
-    "[DEPRECATED, USE :inmanta.config:option:`server.db_connection_pool_max_size` INSTEAD] Max number of connections in the database connection pool",
+    "[DEPRECATED, USE :inmanta.config:option:`server.db-connection-pool-max-size` INSTEAD] Max number of connections in the database connection pool",
     is_int,
 )
 db_connection_timeout = Option(
     "database",
     "connection_timeout",
     60.0,
-    "[DEPRECATED, USE :inmanta.config:option:`server.db_connection_timeout` INSTEAD] Connection timeout in seconds when the server communicates with the database",
+    "[DEPRECATED, USE :inmanta.config:option:`server.db-connection-timeout` INSTEAD] Connection timeout in seconds when the server communicates with the database",
     is_float,
 )
 
@@ -185,16 +207,6 @@ server_max_request_body_size = Option(
     "The maximum size in bytes of the body of a request accepted by the server. Requests with a larger body are "
     "rejected. This limit is applied to both compressed and decompressed bodies.",
     is_lower_bounded_int(1),
-)
-
-server_tz_aware_timestamps = Option(
-    "server",
-    "tz_aware_timestamps",
-    True,
-    "Whether the server should return timezone aware timestamps. "
-    "If False, the server will serialize timestamps in a time zone naive way (in implicit UTC). "
-    "If True, timestamps are serialized as time zone aware objects.",
-    is_bool,
 )
 
 server_enable_auth = Option("server", "auth", False, "Enable authentication on the server API", is_bool)

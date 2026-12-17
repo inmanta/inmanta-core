@@ -16,8 +16,16 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
-from inmanta.agent.agent_new import Agent
+from typing import TYPE_CHECKING
 
-# flake8: noqa: F401
-# Backward compatibility
-from inmanta.agent.reporting import collect_report
+from inmanta.warnings import deprecated_import_location
+
+if TYPE_CHECKING:
+    from inmanta.agent.reporting import collect_report as collect_report  # noqa: F401
+else:
+    __getattr__ = deprecated_import_location(
+        __name__,
+        {
+            "collect_report": "inmanta.agent.reporting",
+        },
+    )

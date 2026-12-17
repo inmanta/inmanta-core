@@ -28,7 +28,7 @@ from typing import Mapping
 from tornado import httpclient
 from tornado.httpclient import HTTPRequest
 
-from inmanta import config, const, data
+from inmanta import config, const
 from inmanta import tornado as inmanta_tornado
 from inmanta import util
 from inmanta.protocol import common
@@ -195,7 +195,7 @@ class PolicyEngine:
         :param input_data: The input_data for the query.
         :return: The response body of the call to the policy engine or an empty dictionary if the query fails to execute.
         """
-        body: str = json.dumps(input_data, default=util.api_boundary_json_encoder) if input_data is not None else ""
+        body: str = util.to_json(input_data).decode() if input_data is not None else ""
         request = HTTPRequest(
             url=f"http://{self._hostname}/v1/data/policy/{query}",
             method="POST",
@@ -252,6 +252,10 @@ class PolicyEngine:
         """
         Make sure that the roles defined in the access policy are also present in the database.
         """
+        # Imported here rather than at module scope: this runs server side only, while inmanta.logging imports this module and
+        # is in turn imported by the compiler.
+        from inmanta import data
+
         roles = await self._get_roles()
         if not roles:
             return

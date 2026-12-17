@@ -25,7 +25,8 @@ import os
 import pathlib
 import shutil
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from configparser import ConfigParser
 from logging import DEBUG
 from types import ModuleType
 from typing import Optional
@@ -34,12 +35,13 @@ import py
 import pytest
 from pytest import fixture
 
+import packaging.requirements
 import utils
-from inmanta import compiler, const, env, loader, moduletool
-from inmanta.data.model import ExecutorModuleSource, InmantaModule, ModuleFileMetadata, ModuleSourceMetadata
-from inmanta.env import PipConfig
-from inmanta.loader import ModuleSource, SourceNotFoundException
-from inmanta.module import ModuleV2, Project
+from inmanta import const, env, loader
+from inmanta.dto.code import InmantaModule, ModuleFileMetadata, ModuleSource, ModuleSourceMetadata
+from inmanta.dto.install import PipConfig
+from inmanta.loader import SourceNotFoundException
+from inmanta.module import ModuleV2, ModuleV2Source, Project
 from inmanta.resources import Id
 
 
@@ -118,11 +120,10 @@ def test_code_manager(plugins_project: Project):
     )
     assert exception_message in str(excinfo.value)
 
+    mgr.register_modules()
     module_version_info = mgr.get_module_version_info()
     assert "multiple_plugin_files" in module_version_info.keys()
     assert "single_plugin_file" in module_version_info.keys()
-
-    assert set(module_version_info["single_plugin_file"].requirements) == expected_dependencies
 
     def python_files(module_name: str) -> list[ModuleFileMetadata]:
         return [file for file in module_version_info[module_name].files_in_module if file.is_python_source()]
@@ -136,11 +137,18 @@ def test_code_manager(plugins_project: Project):
         for file in module_version_info["single_plugin_file"].files_in_module
         if not file.is_python_source()
     }
-    assert set(packaging_files) == {ModuleV2.MODULE_FILE, ModuleV2.PYPROJECT_FILE}
+    assert set(packaging_files) == {ModuleV2.MODULE_FILE, const.PYPROJECT_TOML_FILE}
     module_dir = pathlib.Path(plugins_project.path, "libs", "single_plugin_file")
     for path, hash_value in packaging_files.items():
         assert hash_value in mgr.get_file_hashes()
         assert mgr.get_file_content(hash_value) == (module_dir / path).read_bytes()
+    setup_cfg = ConfigParser()
+    setup_cfg.read_string(mgr.get_file_content(packaging_files[ModuleV2.MODULE_FILE]).decode("utf-8"))
+    assert {
+        packaging.requirements.Requirement(requirement).name
+        for requirement in setup_cfg.get("options", "install_requires").split("\n")
+        if requirement
+    } == expected_dependencies
 
     with pytest.raises(KeyError):
         mgr.get_file_content("test")
@@ -172,6 +180,7 @@ def test_code_manager_agents_for_multiple_resource_types(plugins_project: Projec
         mgr = loader.CodeManager(resources=resources)
         mgr.register_code("multiple_plugin_files::NullResourceBis", multi.MyHandler)
         mgr.register_code("multiple_plugin_files::NullResourceTer", multi.MyHandlerTer)
+        mgr.register_modules()
         return mgr.get_module_version_info()["multiple_plugin_files"]
 
     # [editable install mode]
@@ -187,47 +196,91 @@ def test_code_manager_agents_for_multiple_resource_types(plugins_project: Projec
     assert sorted(module_info.load_module_on_agents) == ["agent1", "agent2"]
 
 
-def test_code_manager_v1_module(snippetcompiler) -> None:
+def test_code_manager_register_modules(plugins_project: Project, monkeypatch) -> None:
     """
-    A V1 module is not distributed as a python package, so the agent can not install it with pip. Its source always has to
-    be transported, like the source of a V2 module installed in editable mode.
+    Verify that register_modules registers every loaded module with plugin code. Only the modules whose code
+    register_code saw have agents that load them.
     """
-    snippetcompiler.setup_for_snippet(
-        """
-        import successhandlermodule
+    import inmanta_plugins.single_plugin_file as single
 
-        successhandlermodule::SuccessResource(name="test", agent="agent1")
-        """,
-        autostd=True,
-    )
-    compiler.do_compile()
+    resources = [Id("std::testing::NullResource", "agent1", "name", "resource1")]
 
-    import inmanta_plugins.successhandlermodule as v1_module
+    def register() -> Mapping[str, InmantaModule]:
+        mgr = loader.CodeManager(resources=resources)
+        mgr.register_code("std::testing::NullResource", single.MyHandler)
+        mgr.register_modules()
+        return mgr.get_module_version_info()
+
+    # [editable install mode]
+    module_version_info = register()
+    # Every module that the compiler loaded is registered. The compiler didn't load non_imported_plugin_file.
+    assert module_version_info.keys() == {"single_plugin_file", "multiple_plugin_files", "std"}
+    # No resource, handler, reference or mutator of multiple_plugin_files was registered, but the code of another module
+    # may still import it.
+    helper_module = module_version_info["multiple_plugin_files"]
+    assert helper_module.editable_install is True
+    assert helper_module.load_module_on_agents == []
+    assert helper_module.files_in_module is not None
+    assert const.SETUP_CFG_FILE in {file.path for file in helper_module.files_in_module}
+    assert "inmanta_plugins/multiple_plugin_files/__init__.py" in {file.path for file in helper_module.files_in_module}
+    assert module_version_info["single_plugin_file"].load_module_on_agents == ["agent1"]
+
+    # [package install mode] pretend none of the modules in this project were installed in editable mode: pip installs a
+    # package installed module on the agent as a dependency of whatever needs it. It is registered to pin its version.
+    monkeypatch.setattr(ModuleV2, "is_editable", lambda self: False)
+
+    module_version_info = register()
+    assert module_version_info.keys() == {"single_plugin_file", "multiple_plugin_files", "std"}
+    assert module_version_info["single_plugin_file"].load_module_on_agents == ["agent1"]
+    helper_module = module_version_info["multiple_plugin_files"]
+    assert helper_module.editable_install is False
+    assert helper_module.files_in_module is None
+    assert helper_module.load_module_on_agents == []
+    assert helper_module.version == str(Project.get().modules["multiple_plugin_files"].version)
+
+
+def test_code_manager_project_extras(plugins_project: Project, monkeypatch) -> None:
+    """
+    Verify that the code manager registers each inmanta module with the extras that the project requires for it, in
+    either install mode. The extras of all requirements on a module are merged, normalized and sorted, and a requirement whose
+    marker doesn't apply is ignored.
+    """
+    import inmanta_plugins.multiple_plugin_files.handlers as multi
+    import inmanta_plugins.single_plugin_file as single
+
+    with open(os.path.join(plugins_project.path, "requirements.txt"), "w") as fh:
+        fh.write("""
+inmanta-module-single-plugin-file[Feature_B]
+inmanta-module-single-plugin-file[feature-a,feature-b]==1.0 ; python_version >= "3"
+inmanta-module-multiple-plugin-files[never] ; python_version < "3"
+lorem[not-an-inmanta-module]
+""")
 
     resources = [
-        Id("successhandlermodule::SuccessResource", "agent1", "name", "test"),
-        # No code of successhandlermodule is registered for this type, so agent2 doesn't have to load it
-        Id("std::testing::NullResource", "agent2", "name", "other"),
+        Id("std::testing::NullResource", "agent1", "name", "resource1"),
+        Id("multiple_plugin_files::NullResourceBis", "agent1", "name", "resource2"),
     ]
-    mgr = loader.CodeManager(resources=resources)
-    mgr.register_code("successhandlermodule::SuccessResource", v1_module.SuccessResourceHandler)
 
-    module_info = mgr.get_module_version_info()["successhandlermodule"]
-    assert module_info.editable_install
-    # The source of the module and its requirements are transported, no pip requirement is registered for the module
-    assert module_info.files_in_module
-    assert module_info.requirements is not None
+    def register() -> Mapping[str, InmantaModule]:
+        mgr = loader.CodeManager(resources=resources)
+        mgr.register_code("std::testing::NullResource", single.MyHandler)
+        mgr.register_code("multiple_plugin_files::NullResourceBis", multi.MyHandler)
+        mgr.register_modules()
+        return mgr.get_module_version_info()
 
-    # The registered requirements are the python requirements of the module, i.e. the ones in its requirements.txt.
-    # A requirement on an inmanta module is only ever registered for one that is distributed as a python package: the
-    # agent installs those with pip and it can not resolve an inmanta-module-<name> package for a V1 module.
-    mod = Project.get().modules["successhandlermodule"]
-    assert sorted(module_info.requirements) == sorted(mod.get_all_python_requirements_as_list())
-    assert not any(req.startswith(ModuleV2.PKG_NAME_PREFIX) for req in module_info.requirements)
+    # [editable install mode]
+    module_version_info = register()
+    assert module_version_info["single_plugin_file"].editable_install is True
+    assert module_version_info["single_plugin_file"].extras == ["feature-a", "feature-b"]
+    assert module_version_info["multiple_plugin_files"].extras == []
 
-    # agent2 does not manage a resource type of this module, so it does not load it. The server derives from
-    # editable_install that the source still has to be installed on it.
-    assert sorted(module_info.load_module_on_agents) == ["agent1"]
+    # [package install mode] pretend none of the modules in this project were installed in editable mode
+    monkeypatch.setattr(ModuleV2, "is_editable", lambda self: False)
+
+    module_version_info = register()
+    assert module_version_info["single_plugin_file"].editable_install is False
+    assert module_version_info["single_plugin_file"].extras == ["feature-a", "feature-b"]
+    assert module_version_info["multiple_plugin_files"].extras == []
 
 
 def test_code_loader(tmp_path, caplog):
@@ -395,8 +448,8 @@ def test():
 @fixture(scope="function")
 def module_path(tmpdir):
     """
-    Remark: Don't use this fixture in combination with instances of the Project class
-            or the CodeLoader class as it would reset the config of the PluginModuleFinder.
+    Remark: Don't use this fixture in combination with instances of the CodeLoader class as it would reset the config of
+            the PluginModuleFinder.
     """
     loader.PluginModuleFinder.configure_module_finder(modulepaths=[str(tmpdir)])
     yield str(tmpdir)
@@ -411,7 +464,8 @@ def module_path(tmpdir):
 def test_plugin_module_finder(
     tmpdir: py.path.local,
     tmpvenv_active_inherit: env.VirtualEnv,
-    modules_dir: str,
+    modules_v2_dir: str,
+    local_module_package_index: str,
     prefer_finder: bool,
     reload: bool,
 ) -> None:
@@ -428,28 +482,20 @@ def test_plugin_module_finder(
     module: str = "mymodule"
     python_module: str = f"{const.PLUGINS_PACKAGE}.{module}"
 
-    # set up libs dir for the custom module finder
+    # Set up the module path of the custom module finder. The finder looks up inmanta_plugins.<module> at
+    # <module path>/<module>/plugins/__init__.py, so that file is all it needs. Its `where` tells it apart from the copy
+    # installed in the venv.
     libs_dir: py.path.local = tmpdir.mkdir("libs")
-    module_dir: py.path.local = libs_dir.join(module)
-    utils.v1_module_from_template(
-        os.path.join(modules_dir, "minimalv1module"),
-        str(module_dir),
-        new_name=module,
-        new_content_init_py="where = 'libs'",
-    )
+    libs_dir.join(module, "plugins", "__init__.py").write("where = 'libs'", ensure=True)
 
     # install module in venv
-    venv_module_dir: py.path.local = tmpdir.join("mymodule_for_venv")
-    utils.v1_module_from_template(
-        str(module_dir),
-        str(venv_module_dir),
+    utils.module_from_template(
+        os.path.join(modules_v2_dir, "minimalv2module"),
+        str(tmpdir.join("mymodule_for_venv")),
+        new_name=module,
         new_content_init_py="where = 'venv'",
-    )
-    mod_artifact_paths = moduletool.ModuleTool().build(path=str(venv_module_dir), wheel=True)
-    env.process_env.install_for_config(
-        requirements=[],
-        paths=[env.LocalPackagePath(path=mod_artifact_paths[0])],
-        config=PipConfig(use_system_config=True),
+        install=True,
+        pip_config=PipConfig(index_url=local_module_package_index),
     )
 
     module_to_reload: Optional[ModuleType] = None
@@ -479,19 +525,58 @@ def test_plugin_module_finder(
         mod = module_to_reload
     else:
         mod = importlib.import_module(python_module)
-    assert mod.where == "libs" if prefer_finder else "venv"
+    assert mod.where == ("libs" if prefer_finder else "venv")
 
 
 def test_code_loader_prefer_finder(tmpdir: py.path.local, deactive_venv) -> None:
     """
-    Verify that the agent code loader prefers its loaded code over code in the Python venv.
+    Verify that the agent code loader prefers its loaded code over code in the Python venv. The finder is configured
+    lazily, when the first module source is installed on disk (the iso<10 install path), not on construction.
     """
     loader.PluginModuleFinder.reset()
     assert not isinstance(sys.meta_path[0], loader.PluginModuleFinder)
-    loader.CodeLoader(code_dir=str(tmpdir))
+    cl = loader.CodeLoader(code_dir=str(tmpdir))
+    # Constructing the code loader does not configure the finder: the other install paths import from the venv.
+    assert not isinstance(sys.meta_path[0], loader.PluginModuleFinder)
+    # Installing a module source on disk configures the finder.
+    cl.deploy_version([get_module_source("inmanta_plugins/my_module/__init__.py", "value = 1")])
     # it suffices to verify that the module finder is first in the meta path:
     # `test_plugin_module_finder` verifies the actual loader behavior
     assert isinstance(sys.meta_path[0], loader.PluginModuleFinder)
+
+
+def test_code_loader_configures_the_finder_once(tmpdir: py.path.local, deactive_venv, monkeypatch) -> None:
+    """
+    A code loader configures the finder once, not once per source it installs. Configuring is not idempotent: it
+    replaces the module paths of a finder that is already in sys.meta_path. A loader that reconfigured it per source
+    would keep resetting the paths of a finder another code loader of the same process set up.
+    """
+    loader.PluginModuleFinder.reset()
+
+    configured_with: list[list[str]] = []
+    original = loader.PluginModuleFinder.configure_module_finder
+
+    def spy(modulepaths: list[str], *, prefer: bool = False) -> None:
+        configured_with.append(list(modulepaths))
+        original(modulepaths=modulepaths, prefer=prefer)
+
+    monkeypatch.setattr(loader.PluginModuleFinder, "configure_module_finder", spy)
+
+    cl = loader.CodeLoader(code_dir=str(tmpdir))
+    # Constructing the loader configures nothing: the other install paths import straight from the venv.
+    assert configured_with == []
+
+    cl.deploy_version([get_module_source("inmanta_plugins/finder_mod_one/__init__.py", "value = 1")])
+    assert configured_with == [[cl.mod_dir]]
+
+    # Neither the other sources of that same call nor a later call configure the finder again.
+    cl.deploy_version(
+        [
+            get_module_source("inmanta_plugins/finder_mod_two/__init__.py", "value = 2"),
+            get_module_source("inmanta_plugins/finder_mod_three/__init__.py", "value = 3"),
+        ]
+    )
+    assert configured_with == [[cl.mod_dir]]
 
 
 def test_venv_path(tmpdir: py.path.local, projects_dir: str, deactive_venv):
@@ -526,13 +611,11 @@ def test_venv_path(tmpdir: py.path.local, projects_dir: str, deactive_venv):
         assert os.path.exists(os.path.join(p, "bin", "python"))
 
 
-def test_module_loader(module_path: str, capsys, modules_dir: str):
+def test_module_loader(module_path: str, capsys, projects_dir: str):
     """
     Verify that the loader.PluginModuleFinder and loader.PluginModuleLoader load modules correctly.
     """
-    origin_mod_dir = os.path.join(modules_dir, "submodule")
-    mod_dir = os.path.join(module_path, os.path.basename(origin_mod_dir))
-    shutil.copytree(origin_mod_dir, mod_dir)
+    shutil.copytree(os.path.join(projects_dir, "plugin_module_finder", "submodule"), os.path.join(module_path, "submodule"))
 
     capsys.readouterr()  # Clear buffers
 
@@ -567,27 +650,46 @@ def test_module_loader(module_path: str, capsys, modules_dir: str):
         from inmanta_plugins.tests import doesnotexist  # NOQA
 
 
-def test_module_unload(module_path: str, modules_dir: str) -> None:
+def test_module_v2_source_path_for_finder_module(module_path: str, projects_dir: str) -> None:
+    """
+    Verify that ModuleV2Source.path_for leaves out a package that the PluginModuleFinder serves: it is not an installed
+    module.
+    """
+    shutil.copytree(os.path.join(projects_dir, "plugin_module_finder", "submodule"), os.path.join(module_path, "submodule"))
+
+    module_info: Optional[tuple[Optional[str], importlib.abc.Loader]] = env.process_env.get_module_file(
+        "inmanta_plugins.submodule"
+    )
+    assert module_info is not None
+    path, module_loader = module_info
+    assert path is not None
+    assert isinstance(module_loader, loader.PluginModuleLoader)
+
+    assert ModuleV2Source().path_for("submodule") is None
+
+
+def test_module_unload(module_path: str, projects_dir: str) -> None:
     """
     Verify that the unload_inmanta_plugins function correctly unloads modules.
     """
-    for mod in ["submodule", "elaboratev1module"]:
-        origin_mod_dir = os.path.join(modules_dir, mod)
-        mod_dir = os.path.join(module_path, os.path.basename(origin_mod_dir))
-        shutil.copytree(origin_mod_dir, mod_dir)
+    shutil.copytree(os.path.join(projects_dir, "plugin_module_finder", "submodule"), os.path.join(module_path, "submodule"))
+    other_plugins_dir = os.path.join(module_path, "othermodule", "plugins")
+    os.makedirs(other_plugins_dir)
+    with open(os.path.join(other_plugins_dir, "__init__.py"), "w") as fh:
+        fh.write("")
 
-    import inmanta_plugins.elaboratev1module  # noqa: F401
+    import inmanta_plugins.othermodule  # noqa: F401
     import inmanta_plugins.submodule.submod  # noqa: F401
 
     assert "inmanta_plugins" in sys.modules
-    assert "inmanta_plugins.elaboratev1module" in sys.modules
+    assert "inmanta_plugins.othermodule" in sys.modules
     assert "inmanta_plugins.submodule" in sys.modules
     assert "inmanta_plugins.submodule.submod" in sys.modules
 
     loader.unload_inmanta_plugins("submodule")
 
     assert "inmanta_plugins" in sys.modules
-    assert "inmanta_plugins.elaboratev1module" in sys.modules
+    assert "inmanta_plugins.othermodule" in sys.modules
 
     assert "inmanta_plugins.submodule" not in sys.modules
     assert "inmanta_plugins.submodule.submod" not in sys.modules
@@ -596,63 +698,12 @@ def test_module_unload(module_path: str, modules_dir: str) -> None:
     loader.unload_inmanta_plugins("doesnotexist")
 
     assert "inmanta_plugins" in sys.modules
-    assert "inmanta_plugins.elaboratev1module" in sys.modules
+    assert "inmanta_plugins.othermodule" in sys.modules
 
     loader.unload_inmanta_plugins()
 
     assert "inmanta_plugins" not in sys.modules
-    assert "inmanta_plugins.elaboratev1module" not in sys.modules
-
-
-def test_plugin_loading_on_project_load(tmpdir, capsys, deactive_venv):
-    """
-    Load all plugins via the Project.load() method call and verify that no
-    module is loaded twice when an import statement is used.
-    """
-    main_cf = tmpdir.join("main.cf")
-    main_cf.write("import submodule")
-
-    project_yml = tmpdir.join("project.yml")
-    project_yml.write("""
-name: test
-modulepath: libs
-downloadpath: libs
-repo: https://github.com/inmanta/inmanta.git
-install_mode: master
-    """)
-
-    tmpdir.mkdir("libs")
-    origin_mod_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "modules", "submodule")
-    mod_dir = tmpdir.join("libs", os.path.basename(origin_mod_dir))
-    shutil.copytree(origin_mod_dir, mod_dir)
-
-    project = Project(tmpdir, autostd=False, venv_path=os.path.join(tmpdir, ".env"))
-    Project.set(project)
-    project.load()
-
-    stdout, stderr = capsys.readouterr()
-    assert stdout.count("#loading inmanta_plugins.submodule#") == 1
-    assert stdout.count("#loading inmanta_plugins.submodule.submod#") == 1
-    assert stdout.count("#loading inmanta_plugins.submodule.pkg#") == 1
-    assert stdout.count("#loading inmanta_plugins.submodule.pkg.submod2#") == 1
-
-    from inmanta_plugins.submodule import test
-
-    assert test() == "test"
-    stdout, stderr = capsys.readouterr()
-    assert "#loading" not in stdout
-
-    from inmanta_plugins.submodule.submod import test_submod
-
-    assert test_submod() == "test_submod"
-    stdout, stderr = capsys.readouterr()
-    assert "#loading" not in stdout
-
-    from inmanta_plugins.submodule.pkg import test_pkg
-
-    assert test_pkg() == "test_pkg -- test_submod2"
-    stdout, stderr = capsys.readouterr()
-    assert "#loading" not in stdout
+    assert "inmanta_plugins.othermodule" not in sys.modules
 
 
 def test_plugin_loading_old_format(tmpdir, capsys):
@@ -661,7 +712,6 @@ def test_plugin_loading_old_format(tmpdir, capsys):
     (See issue: #2162)
     """
     # Create directory structure code dir
-    code_dir = tmpdir
     modules_dir = tmpdir.join(loader.MODULE_DIR)
     modules_dir.mkdir()
 
@@ -669,8 +719,12 @@ def test_plugin_loading_old_format(tmpdir, capsys):
     old_format_source_file = modules_dir.join("inmanta_plugins.old_format.py")
     old_format_source_file.write("")
 
+    # Set up the plugin module finder to resolve modules from the on-disk code dir, as the iso<10 install path does.
+    # CodeLoader does not configure the finder on construction: it is configured when code is installed on disk.
+    loader.PluginModuleFinder.reset()
+    loader.PluginModuleFinder.configure_module_finder(modulepaths=[str(modules_dir)], prefer=True)
+
     # Assert code using the pre inmanta 2020.4 format is ignored
-    loader.CodeLoader(code_dir)
     with pytest.raises(ImportError):
         import inmanta_plugins.old_format  # NOQA
 
@@ -686,7 +740,6 @@ def test():
     """)
 
     # Assert newly formatted code is loaded and code using the pre inmanta 2020.4 format is ignored
-    loader.CodeLoader(code_dir)
     import inmanta_plugins.new_format as mod  # NOQA
 
     assert mod.test() == 10
@@ -694,140 +747,96 @@ def test():
         import inmanta_plugins.old_format  # NOQA
 
 
-def _executor_source(path: str, code: str, *, load_module: bool) -> ExecutorModuleSource:
-    data = code.encode()
-    sha1sum = hashlib.new("sha1")
-    sha1sum.update(data)
-    return ExecutorModuleSource(
-        metadata=ModuleSourceMetadata(path=path, hash_value=sha1sum.hexdigest()),
-        source=data,
-        load_module=load_module,
-    )
-
-
-def test_deploy_and_load(tmp_path, caplog):
+def test_deploy_and_load_on_disk_code_install(tmp_path, caplog):
     """
-    deploy_and_load installs every source on disk, imports only the load_module ones, and records
-    import failures per module without preventing the healthy modules from loading.
+    The on disk code install writes every transported source to disk, and imports the modules it is asked to load from
+    there. A module it is not asked to load is available but never imported, and an import failure is recorded per module
+    without preventing the healthy modules from loading.
     """
     caplog.set_level(DEBUG)
     cl = loader.CodeLoader(tmp_path)
 
-    # install the module on disk but do not load it: its code raises on import,
-    # so it must be written to disk but never imported.
-    install_only = _executor_source(
-        "inmanta_plugins/dal_install_only/__init__.py",
-        "raise RuntimeError('this module must not be imported')",
-        load_module=False,
+    healthy = get_module_source("inmanta_plugins/on_disk_ok/__init__.py", "value = 42")
+    broken = get_module_source("inmanta_plugins/on_disk_broken/__init__.py", "raise RuntimeError('boom')")
+    # This module raises on import: it must be installed without being imported.
+    install_only = get_module_source(
+        "inmanta_plugins/on_disk_install_only/__init__.py", "raise RuntimeError('do not import me')"
     )
-    healthy = _executor_source("inmanta_plugins/dal_ok/__init__.py", "value = 42", load_module=True)
-    broken = _executor_source("inmanta_plugins/dal_broken/__init__.py", "raise RuntimeError('boom')", load_module=True)
 
-    failed = cl.deploy_and_load([install_only, healthy, broken], [], logging.getLogger(__name__).getChild("agent1"))
-
-    # The healthy module was installed and imported.
-    import inmanta_plugins.dal_ok  # NOQA
-
-    assert inmanta_plugins.dal_ok.value == 42
-
-    # The install-only module is on disk but was never imported.
-    install_only_file = os.path.join(
-        tmp_path, loader.MODULE_DIR, loader.convert_module_to_relative_path("inmanta_plugins.dal_install_only"), "__init__.py"
+    failed = cl.deploy_and_load(
+        inmanta_modules_to_load=["on_disk_ok", "on_disk_broken"],
+        logger=logging.getLogger(__name__).getChild("agent1"),
+        legacy_on_disk_module_sources=[healthy, broken, install_only],
     )
-    assert os.path.exists(install_only_file)
-    assert "inmanta_plugins.dal_install_only" not in sys.modules
+
+    # Every transported source was written to disk, including the one that is not loaded.
+    assert sorted(os.listdir(cl.mod_dir)) == ["on_disk_broken", "on_disk_install_only", "on_disk_ok"]
+
+    # The module to load was imported from disk, the install-only one was not.
+    assert sys.modules["inmanta_plugins.on_disk_ok"].value == 42
+    assert "inmanta_plugins.on_disk_install_only" not in sys.modules
 
     # Only the broken import is reported, keyed by inmanta module name -> python module name.
-    assert set(failed) == {"dal_broken"}
-    assert set(failed["dal_broken"]) == {"inmanta_plugins.dal_broken"}
-    assert isinstance(failed["dal_broken"]["inmanta_plugins.dal_broken"], loader.ModuleImportException)
+    assert set(failed) == {"on_disk_broken"}
+    assert set(failed["on_disk_broken"]) == {"inmanta_plugins.on_disk_broken"}
+    assert isinstance(failed["on_disk_broken"]["inmanta_plugins.on_disk_broken"], loader.ModuleImportException)
 
 
-def test_deploy_and_load_skips_load_when_install_fails(tmp_path, caplog, monkeypatch):
+def test_deploy_and_load_reports_the_on_disk_install_failure(tmp_path, monkeypatch, caplog):
     """
-    A module whose on-disk install fails is recorded as an install failure and is not imported afterwards, while the
-    other modules still install and load normally.
+    When every source of an on disk install module fails to be written to disk, the reported failure is the install
+    error itself. The module must not be looked up in the venv instead: its code was never meant to go there, so that
+    would replace the root cause by a bogus "not installed in the venv" error.
     """
     caplog.set_level(DEBUG)
     cl = loader.CodeLoader(tmp_path)
 
-    real_install_source = cl.install_source
+    healthy = get_module_source("inmanta_plugins/install_ok/__init__.py", "value = 42")
+    uninstallable = get_module_source("inmanta_plugins/install_fails/__init__.py", "value = 1")
 
-    def flaky_install_source(module_source: ExecutorModuleSource) -> None:
-        if module_source.metadata.name == "inmanta_plugins.dal_fail_install":
-            raise OSError("disk full")
-        real_install_source(module_source)
+    def install_source(module_source: ModuleSource) -> None:
+        if module_source.metadata.name == "inmanta_plugins.install_fails":
+            raise OSError("No space left on device")
+        original_install_source(module_source)
 
-    monkeypatch.setattr(cl, "install_source", flaky_install_source)
+    original_install_source = cl.install_source
+    monkeypatch.setattr(cl, "install_source", install_source)
 
-    fail_install = _executor_source("inmanta_plugins/dal_fail_install/__init__.py", "value = 1", load_module=True)
-    healthy = _executor_source("inmanta_plugins/dal_ok2/__init__.py", "value = 7", load_module=True)
-
-    failed = cl.deploy_and_load([fail_install, healthy], [], logging.getLogger(__name__).getChild("agent1"))
-
-    # The healthy module still loaded.
-    import inmanta_plugins.dal_ok2  # NOQA
-
-    assert inmanta_plugins.dal_ok2.value == 7
-
-    # The failing module is recorded with the raw install exception (not a ModuleImportException): because the recorded
-    # failure is the install error, the load phase must have been skipped for it.
-    assert set(failed) == {"dal_fail_install"}
-    recorded = failed["dal_fail_install"]["inmanta_plugins.dal_fail_install"]
-    assert isinstance(recorded, OSError)
-    assert not isinstance(recorded, loader.ModuleImportException)
-    assert "inmanta_plugins.dal_fail_install" not in sys.modules
-
-
-def test_deploy_and_load_mixed_load_modes(tmp_path):
-    """
-    An agent installs every editable install module of a model version but imports only the ones it is registered for,
-    so a single executor ships sources with different load modes. deploy_and_load has to handle each source according
-    to its own flag instead of picking one code install style for the whole batch.
-    """
-    cl = loader.CodeLoader(tmp_path)
-
-    # An editable install module that this agent both installs and imports.
-    loaded = _executor_source("inmanta_plugins/mixed_loaded/__init__.py", "value = 1", load_module=True)
-    # An editable install module that this agent installs but must not import.
-    install_only = _executor_source(
-        "inmanta_plugins/mixed_install_only/__init__.py",
-        "raise RuntimeError('this module must not be imported')",
-        load_module=False,
+    failed = cl.deploy_and_load(
+        inmanta_modules_to_load=["install_ok", "install_fails"],
+        logger=logging.getLogger(__name__).getChild("agent1"),
+        legacy_on_disk_module_sources=[healthy, uninstallable],
     )
 
-    # Pass the sources in the order an ExecutorBlueprint would.
-    sources = sorted([loaded, install_only], key=lambda source: source.sort_key())
-    failed = cl.deploy_and_load(sources, [], logging.getLogger(__name__).getChild("agent1"))
+    # The module that could be installed is unaffected.
+    import inmanta_plugins.install_ok  # NOQA
 
-    assert not failed
+    assert inmanta_plugins.install_ok.value == 42
 
-    # The loaded module is installed and imported.
-    import inmanta_plugins.mixed_loaded  # NOQA
-
-    assert inmanta_plugins.mixed_loaded.value == 1
-
-    # The install-only module is on disk but was never imported.
-    install_only_file = os.path.join(
-        tmp_path, loader.MODULE_DIR, loader.convert_module_to_relative_path("inmanta_plugins.mixed_install_only"), "__init__.py"
-    )
-    assert os.path.exists(install_only_file)
-    assert "inmanta_plugins.mixed_install_only" not in sys.modules
+    # The install error is reported as is, not as a failure to find the module in the venv.
+    assert set(failed) == {"install_fails"}
+    assert set(failed["install_fails"]) == {"inmanta_plugins.install_fails"}
+    reported = failed["install_fails"]["inmanta_plugins.install_fails"]
+    assert isinstance(reported, OSError)
+    assert str(reported) == "No space left on device"
 
 
 def test_list_python_files(tmp_path) -> None:
     """
-    list_python_files returns every python file of a plugin directory, prefers source over byte code, and ignores the
-    non-python content a v2 module ships inside its python package.
+    list_python_files returns every python file of a plugin directory, also when several files define the same python
+    module, and ignores the non-python content a v2 module ships inside its python package.
     """
     plugin_dir = tmp_path / "inmanta_plugins" / "my_mod"
     (plugin_dir / "sub").mkdir(parents=True)
     (plugin_dir / "__pycache__").mkdir()
-    # Both a .py and a .pyc file exist for this python module: only the source is picked up
+    # Both a .py and a .pyc file exist for this python module: both are picked up
     (plugin_dir / "__init__.py").touch()
     (plugin_dir / "__init__.pyc").touch()
     (plugin_dir / "byte_code_only.pyc").touch()
+    # Both a module and a package define inmanta_plugins.my_mod.sub: both are picked up
+    (plugin_dir / "sub.py").touch()
     (plugin_dir / "sub" / "__init__.py").touch()
+    (plugin_dir / "README.md").touch()
     (plugin_dir / "__pycache__" / "cached.py").touch()
     # A v2 module ships its non-python content inside its python package
     for non_python_dir in ("model", "files", "templates"):
@@ -842,8 +851,10 @@ def test_list_python_files(tmp_path) -> None:
 
     assert sorted(loader.list_python_files(str(plugin_dir))) == [
         str(plugin_dir / "__init__.py"),
+        str(plugin_dir / "__init__.pyc"),
         str(plugin_dir / "byte_code_only.pyc"),
         str(plugin_dir / "models" / "__init__.py"),
+        str(plugin_dir / "sub.py"),
         str(plugin_dir / "sub" / "__init__.py"),
         str(plugin_dir / "sub" / "model" / "__init__.py"),
     ]
@@ -872,28 +883,56 @@ def test_discover_installed_inmanta_module(plugins_project: Project) -> None:
         loader.get_installed_plugin_dir("not_an_installed_module")
 
 
-def test_deploy_and_load_package_installed_module(plugins_project: Project, tmp_path) -> None:
+def test_deploy_and_load_from_venv(plugins_project: Project, tmp_path) -> None:
     """
-    An inmanta module that the agent installed with pip is loaded by discovering its python files in the venv: no source
-    is transported for it. A module that is not installed is reported as a failure without affecting the others.
+    An inmanta module that the agent installed in its venv is loaded by discovering its python files there: no metadata
+    about them is needed. This covers both install modes: multiple_plugin_files is installed in editable mode and
+    single_plugin_file as a package.
+
+    A module that is not installed is reported as a failure without affecting the others.
     """
+    # The project fixture installs all the modules of this project in editable mode. Replace one of them by a package
+    # install, so that both install modes are covered.
+    plugins_project.virtualenv.install_for_config(
+        requirements=[],
+        paths=[env.LocalPackagePath(path=os.path.join(plugins_project.path, "libs", "single_plugin_file"), editable=False)],
+        config=PipConfig(use_system_config=True),
+    )
+
+    # The legacy PluginModuleFinder plays no part in this load path. Reset it, so that any attempt to configure it during
+    # the load stands out. The deactive_venv fixture resets it again on teardown.
+    loader.PluginModuleFinder.reset()
+
     cl = loader.CodeLoader(tmp_path)
 
     fq_module_names = [
         "inmanta_plugins.multiple_plugin_files",
         "inmanta_plugins.multiple_plugin_files.handlers",
         "inmanta_plugins.multiple_plugin_files.helpers",
+        "inmanta_plugins.single_plugin_file",
     ]
-    # The project fixture loaded the module in this process, unload it to verify deploy_and_load imports it itself
-    loader.unload_inmanta_plugins("multiple_plugin_files")
+    # The project fixture loaded these modules in this process, unload them to verify deploy_and_load imports them itself
+    for inmanta_module_name in ("multiple_plugin_files", "single_plugin_file"):
+        loader.unload_inmanta_plugins(inmanta_module_name)
     assert not any(fq_module_name in sys.modules for fq_module_name in fq_module_names)
 
     failed = cl.deploy_and_load(
-        [], ["multiple_plugin_files", "not_an_installed_module"], logging.getLogger(__name__).getChild("agent1")
+        inmanta_modules_to_load=["multiple_plugin_files", "single_plugin_file", "not_an_installed_module"],
+        logger=logging.getLogger(__name__).getChild("agent1"),
     )
 
-    # All the python files of the installed module were imported, even the ones no handler lives in
+    # All the python files of the installed modules were imported, even the ones no handler lives in
     assert all(fq_module_name in sys.modules for fq_module_name in fq_module_names)
+
+    # Both install modes really are covered: the module installed in editable mode was imported from the checkout it is
+    # installed from, the package installed one from the site packages of the venv.
+    assert sys.modules["inmanta_plugins.multiple_plugin_files"].__file__.startswith(os.path.join(plugins_project.path, "libs"))
+    assert sys.modules["inmanta_plugins.single_plugin_file"].__file__.startswith(plugins_project.virtualenv.site_packages_dir)
+
+    # The code was imported straight from the venv: the on-disk module dir was never created and the legacy finder was
+    # never configured.
+    assert not os.path.exists(cl.mod_dir)
+    assert not any(isinstance(finder, loader.PluginModuleFinder) for finder in sys.meta_path)
 
     # The module that is not installed is reported against its top level python module: it has no known files
     assert set(failed) == {"not_an_installed_module"}
@@ -901,11 +940,11 @@ def test_deploy_and_load_package_installed_module(plugins_project: Project, tmp_
     assert isinstance(failed["not_an_installed_module"]["inmanta_plugins.not_an_installed_module"], SourceNotFoundException)
 
 
-def test_deploy_and_load_package_installed_module_next_to_transported_source(plugins_project: Project, tmp_path) -> None:
+def test_deploy_and_load_venv_module_next_to_transported_source(plugins_project: Project, tmp_path) -> None:
     """
-    An executor that ships the transported source of an editable install module can still have package installed
-    modules to load out of its venv: the load mode is recorded per module, so one transported source does not say
-    anything about the others.
+    An executor that installs the transported source of a module on disk can still have modules to load out of its venv:
+    where the code of a module lives is recorded per module, so one transported source does not say anything about the
+    others.
     """
     cl = loader.CodeLoader(tmp_path)
 
@@ -918,10 +957,18 @@ def test_deploy_and_load_package_installed_module_next_to_transported_source(plu
     loader.unload_inmanta_plugins("multiple_plugin_files")
     assert not any(fq_module_name in sys.modules for fq_module_name in fq_module_names)
 
-    # An editable install module whose source is transported to this executor.
-    transported = _executor_source("inmanta_plugins/source_next_to_package/__init__.py", "value = 1", load_module=True)
+    # A module registered by an iso<10 orchestrator: its source is transported and installed on disk.
+    legacy = get_module_source("inmanta_plugins/legacy_next_to_package/__init__.py", "value = 1")
 
-    failed = cl.deploy_and_load([transported], ["multiple_plugin_files"], logging.getLogger(__name__).getChild("agent1"))
+    failed = cl.deploy_and_load(
+        inmanta_modules_to_load=["legacy_next_to_package", "multiple_plugin_files"],
+        logger=logging.getLogger(__name__).getChild("agent1"),
+        legacy_on_disk_module_sources=[legacy],
+    )
 
     assert not failed
+    # The module installed in the venv was discovered and imported out of it, the legacy one from disk.
     assert all(fq_module_name in sys.modules for fq_module_name in fq_module_names)
+    legacy_module = sys.modules["inmanta_plugins.legacy_next_to_package"]
+    assert legacy_module.__file__.startswith(cl.mod_dir)
+    assert legacy_module.value == 1

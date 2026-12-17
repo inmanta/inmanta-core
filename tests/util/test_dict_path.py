@@ -621,7 +621,9 @@ def test_dict_path_get_element_construct(container: Optional[object], dict_path:
     """
     container_copy: object = copy.deepcopy(container if container is not None else WILD_PATH_TEST_CONTAINER)
     to_path(dict_path).get_element(container_copy, construct=True)
-    assert container_copy == result if result is not None else container if container is not None else WILD_PATH_TEST_CONTAINER
+    assert container_copy == (
+        result if result is not None else container if container is not None else WILD_PATH_TEST_CONTAINER
+    )
 
 
 def test_keyed_list_deprecated_constructor(caplog) -> None:
@@ -662,3 +664,14 @@ def test_type_check():
     # Also dicts need to dictpath compatible
     assert isinstance({}, Mapping)
     assert isinstance({}, MutableMapping)
+
+
+def test_parsed_paths_are_reused() -> None:
+    """
+    A path string is parsed once: models look the same few paths up over and over.
+    """
+    assert to_path("a.b[c=d].e") is to_path("a.b[c=d].e")
+    assert to_wild_path("a.b[c=*].e") is to_wild_path("a.b[c=*].e")
+    assert to_path(".a") is to_path(".a")
+    assert to_path(".") is to_path(".")
+    assert to_path("a.b") is not to_path("a.c")

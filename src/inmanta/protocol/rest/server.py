@@ -31,12 +31,12 @@ from tornado import httpserver, iostream, routing, web
 from tornado import websocket as tornado_websocket
 
 from inmanta import config as inmanta_config
-from inmanta import const, tracing
+from inmanta import const, tracing, util
 from inmanta.protocol import common, endpoints, exceptions, websocket
 from inmanta.protocol.auth import providers
 from inmanta.protocol.rest import AuthnzInterface, RESTBase, execute_call
 from inmanta.server import config as server_config
-from inmanta.server.config import server_access_control_allow_origin, server_enable_auth, server_tz_aware_timestamps
+from inmanta.server.config import server_access_control_allow_origin, server_enable_auth
 from inmanta.types import ReturnTypes
 from inmanta.vendor.pyformance import timer
 
@@ -85,7 +85,7 @@ class RESTHandler(tornado.web.RequestHandler):
 
     def _encode_body(self, body: ReturnTypes, content_type: str) -> Union[str, bytes]:
         if content_type == common.JSON_CONTENT:
-            return common.json_encode(body, tz_aware=server_tz_aware_timestamps.get())
+            return util.to_json(body)
         if content_type == common.HTML_CONTENT:
             assert isinstance(body, str)
             return body.encode(common.HTML_ENCODING)
@@ -127,14 +127,24 @@ class RESTHandler(tornado.web.RequestHandler):
                             message.update(kwargs)
 
                         # add any url arguments
-                        for key, value in self.request.query_arguments.items():
-                            if len(value) == 1:
-                                message[key] = value[0].decode("latin-1")
-                            else:
-                                message[key] = [v.decode("latin-1") for v in value]
+                        # Tornado decodes the keys as Latin-1 and gives the values as bytes
+                        query_keys: set[str] = set()
+                        for raw_key, values in self.request.query_arguments.items():
+                            try:
+                                key = raw_key.encode("latin-1").decode("utf-8")
+                                decoded = [value.decode("utf-8") for value in values]
+                            except UnicodeDecodeError as e:
+                                raise exceptions.BadRequest(f"query parameter {raw_key} is not valid UTF-8") from e
+                            message[key] = decoded[0] if len(decoded) == 1 else decoded
+                            query_keys.add(key)
 
                         result = await execute_call(
-                            self._transport, call_config, message, self.request.headers, remote_ip=self.request.remote_ip
+                            self._transport,
+                            call_config,
+                            message,
+                            self.request.headers,
+                            remote_ip=self.request.remote_ip,
+                            query_string_arguments=query_keys,
                         )
                         self.respond(result.body, result.headers, result.status_code)
                     except JSONDecodeError as e:
