@@ -36,10 +36,9 @@ async def update(connection: Connection) -> None:
     sorts on resource_id itself among resource ids that differ only in case, so it doesn't need to be in the index.
     """
     schema = """
-        -- Some databases that installed v202403280 don't have these indexes
-        DROP INDEX IF EXISTS public.resource_persistent_state_environment_agent_resource_id_idx;
-        DROP INDEX IF EXISTS public.resource_persistent_state_environment_resource_id_value_res_idx;
-        DROP INDEX IF EXISTS public.resource_persistent_state_environment_resource_type_resourc_idx;
+        DROP INDEX public.resource_persistent_state_environment_agent_resource_id_idx;
+        DROP INDEX public.resource_persistent_state_environment_resource_id_value_res_idx;
+        DROP INDEX public.resource_persistent_state_environment_resource_type_resourc_idx;
 
         ALTER TABLE public.agent
             ALTER COLUMN name TYPE varchar COLLATE "C";
