@@ -577,6 +577,42 @@ async def test_query_environments_with_paging(server, client, setup_database):
     assert len(data["errors"]) == 1
     assert data["errors"][0] == "`after` is not allowed in conjunction with `before`"
 
+    # first above the maximum page size
+    result = await client.graphql(query=query % "first: 1001")
+    assert result.code == 400
+    data = result.result["data"]
+    assert data
+    assert data["data"] is None
+    assert len(data["errors"]) == 1
+    assert data["errors"][0] == "`first` and `last` cannot be higher than 1000"
+
+    # last above the maximum page size
+    result = await client.graphql(query=query % f'last: 1001, before: "{new_last_cursor}"')
+    assert result.code == 400
+    data = result.result["data"]
+    assert data
+    assert data["data"] is None
+    assert len(data["errors"]) == 1
+    assert data["errors"][0] == "`first` and `last` cannot be higher than 1000"
+
+    # first below the minimum page size
+    result = await client.graphql(query=query % "first: 0")
+    assert result.code == 400
+    data = result.result["data"]
+    assert data
+    assert data["data"] is None
+    assert len(data["errors"]) == 1
+    assert data["errors"][0] == "`first` and `last` cannot be lower than 1"
+
+    # last below the minimum page size
+    result = await client.graphql(query=query % f'last: -1, before: "{new_last_cursor}"')
+    assert result.code == 400
+    data = result.result["data"]
+    assert data
+    assert data["data"] is None
+    assert len(data["errors"]) == 1
+    assert data["errors"][0] == "`first` and `last` cannot be lower than 1"
+
 
 async def test_is_environment_compiling(server, client, clienthelper, environment, mocked_compiler_service_block):
 

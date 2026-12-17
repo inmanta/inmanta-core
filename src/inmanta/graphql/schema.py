@@ -26,7 +26,7 @@ import docstring_parser
 
 import inmanta.db.models as models
 import strawberry
-from inmanta import data
+from inmanta import const, data
 from inmanta.data import get_session, get_session_factory
 from inmanta.dto import environment as dto_environment
 from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult
@@ -1132,6 +1132,10 @@ async def get_connection[*Ts](
             per_page = last
         else:
             per_page = DEFAULT_PER_PAGE
+        if per_page < 1:
+            raise Exception("`first` and `last` cannot be lower than 1")
+        if per_page > const.APILIMIT:
+            raise Exception(f"`first` and `last` cannot be higher than {const.APILIMIT}")
 
         # Check if we requested total_count
         total_count: int | None = None
