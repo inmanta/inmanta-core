@@ -3,7 +3,8 @@ description: >-
   `POST /api/v1/environment_auth` or the `POST /api/v2/environment_auth` endpoint, because that token did not carry
   the roles or the global admin status of its creator. The token now carries the roles its creator has in the
   environment of the token and the global admin status of its creator. The default access policy only grants it
-  access on that environment and never allows it to change the password of a user.
+  access on that environment. It no longer grants it read-only access on endpoints that are not specific to an
+  environment, like listing the projects or the users.
 change-type: patch
 destination-branches: [master, iso9]
 sections:
