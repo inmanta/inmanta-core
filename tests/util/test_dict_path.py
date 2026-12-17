@@ -621,7 +621,9 @@ def test_dict_path_get_element_construct(container: Optional[object], dict_path:
     """
     container_copy: object = copy.deepcopy(container if container is not None else WILD_PATH_TEST_CONTAINER)
     to_path(dict_path).get_element(container_copy, construct=True)
-    assert container_copy == result if result is not None else container if container is not None else WILD_PATH_TEST_CONTAINER
+    assert container_copy == (
+        result if result is not None else container if container is not None else WILD_PATH_TEST_CONTAINER
+    )
 
 
 def test_keyed_list_deprecated_constructor(caplog) -> None:

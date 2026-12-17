@@ -24,7 +24,9 @@ import pytest
 
 from inmanta import const, data
 from inmanta.agent import executor
-from inmanta.deploy import persistence, state
+from inmanta.deploy import persistence
+from inmanta.dto.log import LogLine
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult, ResourceState
 from inmanta.resources import Id
 from inmanta.util import make_attribute_hash
 from utils import get_resource
@@ -357,7 +359,7 @@ async def test_pause_agent(server, cli):
         assert result.exit_code != 0
 
 
-async def test_list_actionlog(server, environment, client, cli, null_agent, clienthelper):
+async def test_list_actionlog(server, environment, client, cli, null_agent, clienthelper, monkeypatch):
     """
     Test the `inmanta-cli action-log list` command.
     """
@@ -390,16 +392,16 @@ async def test_list_actionlog(server, environment, client, cli, null_agent, clie
             action_id=action_id,
             resource_state=const.HandlerResourceState.failed,
             messages=[
-                data.LogLine.log(level=const.LogLevel.INFO, msg="Deploying", timestamp=now),
-                data.LogLine.log(level=const.LogLevel.ERROR, msg="Deployment failed", timestamp=now),
+                LogLine.log(level=const.LogLevel.INFO, msg="Deploying", timestamp=now),
+                LogLine.log(level=const.LogLevel.ERROR, msg="Deployment failed", timestamp=now),
             ],
             changes={},
             change=const.Change.nochange,
         ),
-        state=state.ResourceState(
-            compliance=state.Compliance.NON_COMPLIANT,
-            last_handler_run=state.HandlerResult.FAILED,
-            blocked=state.Blocked.NOT_BLOCKED,
+        state=ResourceState(
+            compliance=Compliance.NON_COMPLIANT,
+            last_handler_run=HandlerResult.FAILED,
+            blocked=Blocked.NOT_BLOCKED,
             last_deployed=now,
             last_handler_run_compliant=False,
         ),
@@ -417,16 +419,16 @@ async def test_list_actionlog(server, environment, client, cli, null_agent, clie
             action_id=action_id,
             resource_state=const.HandlerResourceState.deployed,
             messages=[
-                data.LogLine.log(level=const.LogLevel.INFO, msg="Deploying", timestamp=now),
-                data.LogLine.log(level=const.LogLevel.INFO, msg="Deployed successfully", timestamp=now),
+                LogLine.log(level=const.LogLevel.INFO, msg="Deploying", timestamp=now),
+                LogLine.log(level=const.LogLevel.INFO, msg="Deployed successfully", timestamp=now),
             ],
             changes={},
             change=const.Change.nochange,
         ),
-        state=state.ResourceState(
-            compliance=state.Compliance.COMPLIANT,
-            last_handler_run=state.HandlerResult.SUCCESSFUL,
-            blocked=state.Blocked.NOT_BLOCKED,
+        state=ResourceState(
+            compliance=Compliance.COMPLIANT,
+            last_handler_run=HandlerResult.SUCCESSFUL,
+            blocked=Blocked.NOT_BLOCKED,
             last_deployed=now,
             last_handler_run_compliant=True,
         ),
@@ -438,6 +440,7 @@ async def test_list_actionlog(server, environment, client, cli, null_agent, clie
     result = await cli.run("action-log", "list", "-e", str(environment), "--rvid", resource1["id"])
     assert result.exit_code == 0
     assert_nr_records_in_output_table(result.output, nr_records=2)  # 1 store action + 1 deploy action
+    assert "most recent resource actions" not in result.output
 
     # Get deploy resource actions for resource1
     result = await cli.run("action-log", "list", "-e", str(environment), "--rvid", resource1["id"], "--action", "deploy")
@@ -455,8 +458,15 @@ async def test_list_actionlog(server, environment, client, cli, null_agent, clie
     assert result.exit_code != 0
     assert "Invalid value for '--rvid': test" in result.stderr
 
+    # The output says when it holds as many resource actions as the server returns at most
+    monkeypatch.setattr("inmanta.main.APILIMIT", 1)
+    result = await cli.run("action-log", "list", "-e", str(environment), "--rvid", resource1["id"])
+    assert result.exit_code == 0
+    assert_nr_records_in_output_table(result.output, nr_records=1)
+    assert "Only the 1 most recent resource actions are shown." in result.output
 
-async def test_show_messages_actionlog(server, environment, client, cli, null_agent, clienthelper):
+
+async def test_show_messages_actionlog(server, environment, client, cli, null_agent, clienthelper, monkeypatch):
     """
     Test the `inmanta-cli action-log show-messages` command.
     """
@@ -476,8 +486,8 @@ async def test_show_messages_actionlog(server, environment, client, cli, null_ag
     assert result.code == 200
     now = datetime.datetime.now().astimezone()
     messages = [
-        data.LogLine.log(level=const.LogLevel.DEBUG, msg="Started deployment", timestamp=now, keyword=123, none=None),
-        data.LogLine.log(level=const.LogLevel.INFO, msg="Deployed successfully", timestamp=now),
+        LogLine.log(level=const.LogLevel.DEBUG, msg="Started deployment", timestamp=now, keyword=123, none=None),
+        LogLine.log(level=const.LogLevel.INFO, msg="Deployed successfully", timestamp=now),
     ]
     await update_manager.send_deploy_done(
         attribute_hash=make_attribute_hash(resource_id=res1_id.resource_str(), attributes=resource1),
@@ -489,10 +499,10 @@ async def test_show_messages_actionlog(server, environment, client, cli, null_ag
             changes={},
             change=const.Change.nochange,
         ),
-        state=state.ResourceState(
-            compliance=state.Compliance.COMPLIANT,
-            last_handler_run=state.HandlerResult.SUCCESSFUL,
-            blocked=state.Blocked.NOT_BLOCKED,
+        state=ResourceState(
+            compliance=Compliance.COMPLIANT,
+            last_handler_run=HandlerResult.SUCCESSFUL,
+            blocked=Blocked.NOT_BLOCKED,
             last_deployed=now,
             last_handler_run_compliant=True,
         ),
@@ -513,6 +523,19 @@ async def test_show_messages_actionlog(server, environment, client, cli, null_ag
     assert result.exit_code == 0
     assert "DEBUG Started deployment" in result.output
     assert "INFO Deployed successfully" in result.output
+    assert "most recent resource actions" not in result.output
+
+    # The store action is older than the deploy action, so it falls outside the 1 most recent resource actions
+    result = await client.get_resource(tid=environment, id=resource1["id"], logs=True, log_action=const.ResourceAction.store)
+    assert result.code == 200
+    store_action_id = result.result["logs"][0]["action_id"]
+    monkeypatch.setattr("inmanta.main.APILIMIT", 1)
+    result = await cli.run(
+        "action-log", "show-messages", "-e", str(environment), "--rvid", resource1["id"], "--action-id", str(store_action_id)
+    )
+    assert result.exit_code == 0
+    assert f"No log messages found for action-id {store_action_id}" in result.output
+    assert "Only the 1 most recent resource actions were searched." in result.output
 
 
 async def test_monitor(server, environment, client, cli, agent, clienthelper, resource_container):

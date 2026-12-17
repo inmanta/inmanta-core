@@ -27,7 +27,7 @@ import asyncpg
 
 from inmanta import const
 from inmanta.data import start_engine, stop_engine
-from inmanta.data.model import DataBaseReport, ReportedStatus
+from inmanta.dto.status import DataBaseReport, ReportedStatus
 from inmanta.server import SLICE_DATABASE
 from inmanta.server import config as opt
 from inmanta.server import protocol
@@ -270,10 +270,25 @@ class SingletonLock:
     # separate from the two-int keyspace used elsewhere in inmanta.data, so this cannot collide with those.
     LOCK_KEY: int = 20633767014978625
 
-    # How often (in seconds) to verify the lock is still held while the server is running.
-    MONITOR_INTERVAL: float = 5.0
-
-    def __init__(self, *, host: str, port: int, username: str, password: Optional[str], database: str) -> None:
+    def __init__(
+        self,
+        *,
+        host: str,
+        port: int,
+        username: str,
+        password: Optional[str],
+        database: str,
+        check_interval: float,
+        grace_period: float,
+    ) -> None:
+        """
+        :param check_interval: How often (in seconds) to verify the lock is still held, also the timeout of each check.
+        :param grace_period: How long (in seconds) the checks may stay unanswered before the lock counts as lost. A
+            slow answer (a stalled event loop or database) does not mean the lock is lost: it is held as long as the
+            connection is open.
+        """
+        self._check_interval = check_interval
+        self._grace_period = grace_period
         self._host = host
         self._port = port
         self._username = username
@@ -349,14 +364,31 @@ class SingletonLock:
         self._monitor_task = asyncio.ensure_future(self._monitor())
 
     async def _monitor(self) -> None:
+        loop = asyncio.get_running_loop()
+        last_answer = loop.time()
         try:
             while True:
-                await asyncio.sleep(self.MONITOR_INTERVAL)
-                if not await self._still_holding_lock():
+                await asyncio.sleep(self._check_interval)
+                try:
+                    holding = await self._still_holding_lock()
+                    last_answer = loop.time()
+                except TimeoutError:
+                    unanswered = loop.time() - last_answer
+                    if unanswered < self._grace_period:
+                        LOGGER.warning(
+                            "The database singleton lock check got no answer for %.0f seconds. The server shuts down "
+                            "if it gets no answer for %.0f seconds.",
+                            unanswered,
+                            self._grace_period,
+                        )
+                        continue
+                    holding = False
+                if not holding:
                     LOGGER.critical(
-                        "Lost the database singleton lock: the connection to the database dropped or the "
-                        "database became read-only. Another server may become active, so this server must "
-                        "shut down to avoid corrupting the database."
+                        "Lost the database singleton lock: the connection to the database dropped, the database "
+                        "became read-only or it did not answer for %.0f seconds. Another server may become active, "
+                        "so this server must shut down to avoid corrupting the database.",
+                        self._grace_period,
                     )
                     self._signal_lock_lost()
                     return
@@ -371,15 +403,19 @@ class SingletonLock:
         """
         A session-level advisory lock cannot be stolen, so as long as our connection is alive, on the
         primary, we still hold it.
+
+        :raises TimeoutError: The database did not answer in time, so it is unknown whether the lock is still held.
         """
         connection = self._connection
         if connection is None or connection.is_closed():
             return False
         try:
             in_recovery = await asyncio.wait_for(
-                connection.fetchval("SELECT pg_is_in_recovery()"), timeout=self.MONITOR_INTERVAL
+                connection.fetchval("SELECT pg_is_in_recovery()"), timeout=self._check_interval
             )
             return not in_recovery
+        except TimeoutError:
+            raise
         except Exception:
             LOGGER.warning("Database singleton lock health check failed.", exc_info=True)
             return False
@@ -456,12 +492,22 @@ class DatabaseService(protocol.ServerSlice):
                 "Inmanta server against the same database will corrupt it."
             )
             return
+        check_interval = opt.db_singleton_lock_check_interval.get()
+        grace_period = opt.db_singleton_lock_grace_period.get()
         self._singleton_lock = SingletonLock(
             host=opt.db_host.get(),
             port=opt.db_port.get(),
             username=opt.db_username.get(),
             password=opt.db_password.get(),
             database=opt.db_name.get(),
+            check_interval=check_interval,
+            grace_period=grace_period,
+        )
+        LOGGER.info(
+            "The database singleton lock is checked every %d seconds; the server shuts down when the checks stay "
+            "unanswered for %d seconds.",
+            check_interval,
+            grace_period,
         )
         await self._singleton_lock.acquire(wait_time=opt.db_singleton_lock_wait_time.get())
         self._singleton_lock.start_monitor(on_lock_lost=self._on_singleton_lock_lost)

@@ -20,18 +20,23 @@ Module defining the v1 rest api
 
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
 import inmanta.types
-from inmanta import const, data, resources
+from inmanta import const, resources
 from inmanta.const import ResourceState
-from inmanta.data import model
-from inmanta.data.model import InmantaModule, PipConfig
+from inmanta.dto.code import InmantaModule
+from inmanta.dto.compile import CompileRun
+from inmanta.dto.install import PipConfig
+from inmanta.dto.status import StatusResponse
 from inmanta.protocol import exceptions
 from inmanta.protocol.auth.decorators import auth
 from inmanta.protocol.common import ArgOption
 from inmanta.protocol.decorators import method, typedmethod
 from inmanta.types import JsonType, PrimitiveTypes, ResourceIdStr
+
+if TYPE_CHECKING:
+    from inmanta import data
 
 
 async def convert_environment(env: uuid.UUID, metadata: dict) -> "data.Environment":
@@ -39,6 +44,10 @@ async def convert_environment(env: uuid.UUID, metadata: dict) -> "data.Environme
 
     :meta private:
     """
+    # Imported here rather than at module scope: this getter only ever runs server side, while these method definitions are
+    # also imported by every client, including the compiler.
+    from inmanta import data
+
     metadata[const.INMANTA_URN + "env"] = str(env)
     env = await data.Environment.get_by_id(env)
     if env is None:
@@ -278,15 +287,14 @@ def delete_setting(tid: uuid.UUID, id: str):
     arg_options=ENV_OPTS,
     client_types=[const.ClientType.api, const.ClientType.compiler],
 )
-def create_token(tid: uuid.UUID, client_types: list, idempotent: bool = False):
+def create_token(tid: uuid.UUID, client_types: list):
     """
-    Create or get a new token for the given client types.
+    Create a new token for the given client types. The token is tracked in the token registry and can be listed and
+    revoked.
 
     :param tid: The environment id.
-    :param client_types: The client types for which this token is valid (api, agent, compiler).
-    :param idempotent: Optional. The token should be idempotent, meaning it does not have an expire or issued at set,
-                       so its value will not change, but it cannot be individually revoked. By default a unique token
-                       is created that is tracked in the token registry and can be listed and revoked.
+    :param client_types: The client types for which this token is valid (api, compiler). The client type agent
+                         is refused.
     """
 
 
@@ -401,7 +409,7 @@ def get_resource(
     id: str,
     logs: Optional[bool] = None,
     log_action: Optional[const.ResourceAction] = None,
-    log_limit: int = 0,
+    log_limit: Optional[int] = None,
 ):
     """
     Return a resource with the given id.
@@ -412,7 +420,7 @@ def get_resource(
     :param status: Optional. Only return the status of the resource
     :param log_action: Optional. The log action to include, leave empty/none for all actions. Valid actions are one of
                       the action strings in const.ResourceAction
-    :param log_limit: Optional. Limit the number of logs included in the response, up to a maximum of 1000.
+    :param log_limit: Optional. Limit the number of logs included in the response, between 1 and 1000.
                       To retrieve more entries, use  /api/v2/resource_actions
                       (:func:`~inmanta.protocol.methods_v2.get_resource_actions`)
                       If None, a default limit (set to 1000) is applied.
@@ -430,7 +438,7 @@ def list_versions(tid: uuid.UUID, start: Optional[int] = None, limit: Optional[i
 
     :param tid: The id of the environment
     :param start: Optional. parameter to control the amount of results that are returned. 0 is the latest version.
-    :param limit: Optional. parameter to control the amount of results returned, up to a maximum of 1000.
+    :param limit: Optional. parameter to control the amount of results returned, between 1 and 1000.
                   If None, a default limit (set to 1000) is applied.
     """
 
@@ -831,7 +839,7 @@ def get_reports(tid: uuid.UUID, start: Optional[str] = None, end: Optional[str] 
     :param tid: The id of the environment to get a report from
     :param start: Optional. Reports after start
     :param end: Optional. Reports before end
-    :param limit: Optional. Maximum number of results, up to a maximum of 1000
+    :param limit: Optional. Maximum number of results, between 1 and 1000
                   If None, a default limit (set to 1000) is applied.
     """
 
@@ -868,10 +876,10 @@ def list_agent_processes(
     :param expired: Optional. if true show expired processes, otherwise only living processes are shown. True by default
     :param start: Optional. Agent processes after start (sorted by sid in ASC)
     :param end: Optional. Agent processes before end (sorted by sid in ASC)
-    :param limit: Optional. Maximum number of results, up to a maximum of 1000
+    :param limit: Optional. Maximum number of results, between 1 and 1000
                   If None, a default limit (set to 1000) is applied.
 
-    :raises BadRequest: limit parameter can not exceed 1000
+    :raises BadRequest: limit parameter is lower than 1 or higher than 1000
     :raises NotFound: The given environment id does not exist!
 
     :return: A list of nodes
@@ -900,10 +908,10 @@ def list_agents(tid: uuid.UUID, start: Optional[str] = None, end: Optional[str] 
     :param tid: The environment the agents are defined in
     :param start: Optional. Agent after start (sorted by name in ASC)
     :param end: Optional. Agent before end (sorted by name in ASC)
-    :param limit: Optional. Maximum number of results, up to a maximum of 1000.
+    :param limit: Optional. Maximum number of results, between 1 and 1000.
                   If None, a default limit (set to 1000) is applied.
 
-    :raises BadRequest: limit parameter can not exceed 1000
+    :raises BadRequest: limit parameter is lower than 1 or higher than 1000
     :raises NotFound: The given environment id does not exist!
     """
 
@@ -999,7 +1007,7 @@ def get_state(tid: uuid.UUID, agent: str) -> dict[str, bool]:
 
 @auth(auth_label=const.CoreAuthorizationLabel.STATUS_READ, read_only=True)
 @typedmethod(path="/serverstatus", operation="GET", client_types=[const.ClientType.api])
-def get_server_status() -> model.StatusResponse:
+def get_server_status() -> StatusResponse:
     """
     Get the status of the server
     """
@@ -1014,7 +1022,7 @@ def get_server_status() -> model.StatusResponse:
     api_version=1,
     envelope_key="queue",
 )
-def get_compile_queue(tid: uuid.UUID) -> list[model.CompileRun]:
+def get_compile_queue(tid: uuid.UUID) -> list[CompileRun]:
     """
     Get the current compiler queue on the server, ordered by increasing `requested` timestamp.
 

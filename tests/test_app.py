@@ -420,7 +420,7 @@ async def test_exit_code_when_singleton_lock_is_lost(tmpdir, postgres_db, databa
         # Simulate the loss of the singleton lock, e.g. a failover of the database.
         await postgresql_client.fetchval("SELECT pg_terminate_backend($1)", pid_holding_lock)
 
-        # The server detects the loss of the lock within SingletonLock.MONITOR_INTERVAL seconds and shuts down.
+        # The server detects the loss of the lock within database.singleton_lock_check_interval seconds and shuts down.
         stdout, stderr, returncode = await asyncio.get_running_loop().run_in_executor(
             None, functools.partial(do_kill, process, killtime=60, termtime=55)
         )

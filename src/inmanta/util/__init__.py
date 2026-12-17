@@ -20,7 +20,6 @@ import asyncio
 import contextlib
 import dataclasses
 import datetime
-import enum
 import functools
 import hashlib
 import importlib.metadata
@@ -30,11 +29,12 @@ import json
 import logging
 import os
 import pathlib
+import pkgutil
+import re
 import socket
 import threading
 import time
 import typing
-import uuid
 import warnings
 from abc import ABC, abstractmethod
 from asyncio import AbstractEventLoop, CancelledError, Event, Lock, Task, ensure_future, gather
@@ -43,10 +43,10 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Coro
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from logging import Logger
-from types import TracebackType
+from pkgutil import ModuleInfo
+from types import ModuleType, TracebackType
 from typing import TYPE_CHECKING, BinaryIO, Generic, Optional, TypeVar, Union
 
-import asyncpg
 import click
 import pydantic
 from tornado import gen
@@ -63,7 +63,9 @@ from inmanta.types import JsonType, PrimitiveTypes, ReturnTypes
 from packaging.utils import NormalizedName
 
 if TYPE_CHECKING:
-    from inmanta.data.model import ResourceId
+    import asyncpg
+
+    from inmanta.dto.discovery import ResourceId
 
 LOGGER = logging.getLogger(__name__)
 SALT_SIZE = 16
@@ -117,6 +119,49 @@ def ensure_directory_exist(directory: str, *subdirs: str) -> str:
 
 def is_sub_dict(subdct: dict[PrimitiveTypes, PrimitiveTypes], dct: dict[PrimitiveTypes, PrimitiveTypes]) -> bool:
     return not any(True for k, v in subdct.items() if k not in dct or dct[k] != v)
+
+
+def iter_namespace(ns_pkg: ModuleType) -> Iterator[ModuleInfo]:
+    """From python docs https://packaging.python.org/guides/creating-and-discovering-plugins/"""
+    # Specifying the second argument (prefix) to iter_modules makes the
+    # returned name an absolute name instead of a relative one. This allows
+    # import_module to work without having to do additional modification to
+    # the name.
+    return pkgutil.iter_modules(ns_pkg.__path__, ns_pkg.__name__ + ".")
+
+
+# Cache field for available extensions
+_available_extensions: Optional[dict[str, str]] = None
+
+
+def get_available_extensions() -> dict[str, str]:
+    """
+    Returns a dictionary of all available inmanta extensions.
+    The key contains the name of the extension and the value the fully qualified path to the python package.
+
+    This only inspects the inmanta_ext namespace package, so it lives here rather than on the server bootloader: the
+    compiler needs it to protect extension packages in a venv, and should not have to import the server to get it.
+    """
+    global _available_extensions
+    if _available_extensions is None:
+        try:
+            inmanta_ext = importlib.import_module(const.EXTENSION_NAMESPACE)
+        except ModuleNotFoundError:
+            # This only happens when a test case creates and activates a new venv
+            return {}
+        else:
+            _available_extensions = {
+                name[len(const.EXTENSION_NAMESPACE) + 1 :]: name for finder, name, ispkg in iter_namespace(inmanta_ext)
+            }
+    return dict(_available_extensions)
+
+
+def reset_available_extensions_cache() -> None:
+    """
+    Forget the discovered extensions, so that the next call inspects the current virtual environment again.
+    """
+    global _available_extensions
+    _available_extensions = None
 
 
 def strtobool(val: str) -> bool:
@@ -507,11 +552,8 @@ def parse_timestamp(timestamp: str) -> datetime.datetime:
     """
     Parse a timestamp into a timezone aware object. Naive timestamps are assumed to be UTC.
     """
-    try:
-        return datetime.datetime.strptime(timestamp, const.TIME_ISOFMT + "%z")
-    except ValueError:
-        # interpret naive datetimes as UTC
-        return datetime.datetime.strptime(timestamp, const.TIME_ISOFMT).replace(tzinfo=datetime.timezone.utc)
+    parsed = datetime.datetime.fromisoformat(timestamp)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=datetime.timezone.utc)
 
 
 class JSONSerializable(ABC):
@@ -529,98 +571,110 @@ class JSONSerializable(ABC):
         raise NotImplementedError()
 
 
-def _encode_common_types(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    Encode the types every Inmanta json encoder supports. A datetime is written as is, naive or not: the public encoders
-    below differ in how they interpret a naive datetime before they delegate to this one.
-    """
-    if isinstance(o, JSONSerializable):
-        return o.json_serialization_step()
-
-    if isinstance(o, (uuid.UUID, pydantic.AnyUrl, pydantic_core.Url)):
-        return str(o)
-
-    if isinstance(o, pydantic.SecretStr):
-        # Never serialize the secret value across a (de)serialization boundary (e.g. the policy
-        # engine input); emit the redacted form (str(SecretStr) == "**********").
-        return str(o)
-
-    if isinstance(o, datetime.datetime):
-        return o.isoformat(timespec="microseconds")
-
-    if hasattr(o, "to_dict"):
-        return o.to_dict()  # type: ignore
-
-    if isinstance(o, enum.Enum):
-        return o.name
-
-    if isinstance(o, Exception):
-        # Logs can push exceptions through RPC. Return a string representation.
-        return str(o)
-
-    if isinstance(o, pydantic.BaseModel):
-        return o.model_dump(by_alias=True)
-
-    if dataclasses.is_dataclass(o) and not isinstance(o, type):
-        return dataclasses.asdict(o)
-
-    LOGGER.error("Unable to serialize %s", o)
-    raise TypeError(repr(o) + " is not JSON serializable")
+_ANY_ADAPTER: pydantic.TypeAdapter[object] = pydantic.TypeAdapter(object)
 
 
-@stable_api
-def internal_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    Json encoder for values that stay inside the orchestrator, e.g. the ones stored in the database. A naive datetime is
-    taken to be local time and written with an explicit offset.
-    """
-    if isinstance(o, datetime.datetime):
-        # Internally, all naive datetime instances are assumed local. Returns ISO timestamp with explicit timezone offset.
-        return _encode_common_types(o if o.tzinfo is not None else o.astimezone())
-
-    return _encode_common_types(o)
-
-
-@stable_api
-def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    Json encoder for values that cross the API. A naive datetime is taken to be UTC.
-
-    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
-    """
-    if isinstance(o, datetime.datetime):
-        # Accross API boundaries, all naive datetime instances are assumed UTC.
-        return datetime_iso_format(o, tz_aware=tz_aware)
-
-    return _encode_common_types(o)
-
-
-@stable_api
-def protocol_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    The API boundary encoder, extended with the values a compile produces: an Unknown is written as its marker string and
-    a reference is rejected. This is the encoder json_encode uses.
-
-    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
-    """
+def _to_json_fallback(o: object) -> object:
+    """Encode the Inmanta types pydantic does not know."""
     # Not at module scope: inmanta.references imports this module
     from inmanta.references import Reference
 
+    if isinstance(o, JSONSerializable):
+        return o.json_serialization_step()
     if isinstance(o, Unknown):
         return const.UNKNOWN_STRING
-
     if isinstance(o, Reference):
         # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
         raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
+    if isinstance(o, Exception):
+        # Logs can push exceptions through RPC
+        return str(o)
+    to_dict = getattr(o, "to_dict", None)
+    if callable(to_dict):
+        return to_dict()
+    raise TypeError(f"{o!r} is not JSON serializable")
 
-    return api_boundary_json_encoder(o, tz_aware)
+
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _replace_surrogates(value: object) -> object:
+    """Replace lone surrogates, which UTF-8 can not encode, in the string values of a json compatible value."""
+    if isinstance(value, str):
+        return _SURROGATE.sub("�", value)
+    if isinstance(value, list):
+        return [_replace_surrogates(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _replace_surrogates(v) for k, v in value.items()}
+    return value
 
 
 @stable_api
-def json_encode(value: object, tz_aware: bool = True) -> str:
-    """Encode a value as json, with protocol_json_encoder for the types json itself does not support."""
-    # see json_encode in tornado.escape
-    return json.dumps(value, default=functools.partial(protocol_json_encoder, tz_aware=tz_aware)).replace("</", "<\\/")
+def to_json(value: object) -> bytes:
+    """
+    Encode a value as UTF-8 json, the way the API does: pydantic's json mode, extended with the Inmanta types (an Unknown
+    is written as its marker string, a reference is rejected). Notably, an enum is written as its value, a timestamp as
+    e.g. 2026-01-01T12:00:00Z and a naive timestamp without offset: values crossing the API must be timezone aware.
+    A lone surrogate in a string value, e.g. from undecodable command output, is written as U+FFFD.
+
+    :raises TypeError: The value holds a type that can not be serialized.
+    :raises ValueError: The value holds a reference.
+    """
+    # pydantic wraps an exception of the fallback without chaining it: keep it to raise it as is
+    fallback_errors: list[Exception] = []
+
+    def fallback(o: object) -> object:
+        try:
+            return _to_json_fallback(o)
+        except Exception as e:
+            fallback_errors.append(e)
+            raise
+
+    try:
+        encoded = _ANY_ADAPTER.dump_json(value, by_alias=True, fallback=fallback)
+    except pydantic_core.PydanticSerializationError as e:
+        if fallback_errors:
+            raise fallback_errors[0]
+        # Retry, replacing lone surrogates in string values, which UTF-8 can not encode. Any other problem makes the retry
+        # fail as well.
+        try:
+            plain = _ANY_ADAPTER.dump_python(value, mode="json", by_alias=True, fallback=fallback)
+            encoded = _ANY_ADAPTER.dump_json(_replace_surrogates(plain))
+        except Exception as retry_error:
+            if fallback_errors:
+                # A value the first pass did not reach
+                raise fallback_errors[0]
+            raise TypeError(str(e)) from retry_error
+    # Escape </ so the json can be embedded in html, see json_encode in tornado.escape
+    return encoded.replace(b"</", b"<\\/")
+
+
+@stable_api
+def to_jsonable(o: object) -> object:
+    """
+    Convert o into a value json can encode, like to_json does. Use it as a json.dumps default hook. For text that must stay
+    byte for byte stable, e.g. a hash: json.dumps keeps writing the separators and the plain values, only the other values
+    go through to_json.
+    """
+    return json.loads(to_json(o))
+
+
+@stable_api
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> object:
+    """
+    Deprecated json.dumps default hook: encodes o like to_json does, tz_aware is ignored.
+    """
+    return to_jsonable(o)
+
+
+@stable_api
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def internal_json_encoder(o: object) -> object:
+    """
+    Deprecated json.dumps default hook: encodes o like to_json does.
+    """
+    return to_jsonable(o)
 
 
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:
@@ -985,10 +1039,10 @@ class ExhaustedPoolWatcher:
 
     """
 
-    def __init__(self, pool: asyncpg.pool.Pool) -> None:
+    def __init__(self, pool: "asyncpg.pool.Pool") -> None:
         self._exhausted_pool_events_count: int = 0
         self._last_report: int = 0
-        self._pool: asyncpg.pool.Pool = pool
+        self._pool: "asyncpg.pool.Pool" = pool
 
     def report_and_reset(self, logger: logging.Logger) -> None:
         """
@@ -1136,7 +1190,7 @@ def make_attribute_hash(resource_id: "ResourceId", attributes: Mapping[str, obje
     """
     character = json.dumps(
         {k: v for k, v in attributes.items() if k not in ["id", "requires", "provides", "version"]},
-        default=protocol_json_encoder,
+        default=to_jsonable,
         sort_keys=True,  # sort the keys for stable hashes when using dicts, see #5306
     )
     m = hashlib.md5()

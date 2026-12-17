@@ -20,12 +20,13 @@ import uuid
 
 import pytest
 
-import inmanta.data.sqlalchemy as models
+import inmanta.db.models as models
 import inmanta.graphql.schema as graphql_schema
 import strawberry
 from inmanta import const, data
-from inmanta.data import model
-from inmanta.deploy import state
+from inmanta.dto import environment as dto_environment
+from inmanta.dto.log import LogLine
+from inmanta.dto.resource_state import Blocked, Compliance, HandlerResult
 from inmanta.graphql.graphql import GraphQLSlice
 from inmanta.graphql.schema import (
     CONTRIBUTABLE_MODELS,
@@ -181,7 +182,7 @@ async def setup_database(project_default, server, client):
         if i % 2:
             resource_action.add_logs(
                 [
-                    data.LogLine.log(
+                    LogLine.log(
                         logging.INFO,
                         "Successfully stored version %(version)d",
                         version=i,
@@ -193,13 +194,13 @@ async def setup_database(project_default, server, client):
         else:
             resource_action.add_logs(
                 [
-                    data.LogLine.log(
+                    LogLine.log(
                         logging.INFO,
                         "Resource version pulled by client for agent %(agent)s",
                         agent="admin",
                         timestamp=msg_timings[msg_timings_idx],
                     ),
-                    data.LogLine.log(
+                    LogLine.log(
                         logging.DEBUG, "Setting deployed due to known good status", timestamp=msg_timings[msg_timings_idx + 1]
                     ),
                 ]
@@ -318,7 +319,7 @@ async def test_query_environment_settings(server, client, setup_database):
     result = await client.protected_environment_settings_set_batch(
         tid=env_id,
         settings=modified_settings,
-        protected_by=model.ProtectedBy.project_yml,
+        protected_by=dto_environment.ProtectedBy.project_yml,
     )
     assert result.code == 200
     query = """
@@ -349,7 +350,7 @@ async def test_query_environment_settings(server, client, setup_database):
         if setting_name in modified_settings:
             assert setting_value["value"] == modified_settings[setting_name]
             assert setting_value["protected"]
-            assert setting_value["protected_by"] == model.ProtectedBy.project_yml
+            assert setting_value["protected_by"] == dto_environment.ProtectedBy.project_yml
         else:
             assert setting_value["value"] == api_result.result["metadata"][setting_name]["default"]
             assert setting_value["protected"] is False
@@ -576,6 +577,42 @@ async def test_query_environments_with_paging(server, client, setup_database):
     assert len(data["errors"]) == 1
     assert data["errors"][0] == "`after` is not allowed in conjunction with `before`"
 
+    # first above the maximum page size
+    result = await client.graphql(query=query % "first: 1001")
+    assert result.code == 400
+    data = result.result["data"]
+    assert data
+    assert data["data"] is None
+    assert len(data["errors"]) == 1
+    assert data["errors"][0] == "`first` and `last` cannot be higher than 1000"
+
+    # last above the maximum page size
+    result = await client.graphql(query=query % f'last: 1001, before: "{new_last_cursor}"')
+    assert result.code == 400
+    data = result.result["data"]
+    assert data
+    assert data["data"] is None
+    assert len(data["errors"]) == 1
+    assert data["errors"][0] == "`first` and `last` cannot be higher than 1000"
+
+    # first below the minimum page size
+    result = await client.graphql(query=query % "first: 0")
+    assert result.code == 400
+    data = result.result["data"]
+    assert data
+    assert data["data"] is None
+    assert len(data["errors"]) == 1
+    assert data["errors"][0] == "`first` and `last` cannot be lower than 1"
+
+    # last below the minimum page size
+    result = await client.graphql(query=query % f'last: -1, before: "{new_last_cursor}"')
+    assert result.code == 400
+    data = result.result["data"]
+    assert data
+    assert data["data"] is None
+    assert len(data["errors"]) == 1
+    assert data["errors"][0] == "`first` and `last` cannot be lower than 1"
+
 
 async def test_is_environment_compiling(server, client, clienthelper, environment, mocked_compiler_service_block):
 
@@ -792,7 +829,7 @@ async def test_query_resources(server, client, environment, setup_database, mixe
     # Quick way of simulating a non-compliant report
     # It has to be non-orphan otherwise the compliance returned will be None
     rps = await data.ResourcePersistentState.get_one(
-        environment=environment, last_handler_run=state.HandlerResult.SUCCESSFUL, orphaned_after=None
+        environment=environment, last_handler_run=HandlerResult.SUCCESSFUL, orphaned_after=None
     )
     assert rps
     await rps.update_fields(last_handler_run_compliant=False)
@@ -836,7 +873,7 @@ async def test_query_resources(server, client, environment, setup_database, mixe
         {
             "query": "blocked: {eq: BLOCKED}",
             "result": 2 * instances,
-            "assertion": {"state": {"blocked": state.Blocked.BLOCKED.name}},
+            "assertion": {"state": {"blocked": Blocked.BLOCKED.name}},
         },
         {"query": "blocked: {eq: BLOCKED, neq: BLOCKED}", "result": 0},
         {"query": 'agent: {eq: ["agent1"]}', "result": resources_per_version + orphans, "assertion": {"agent": "agent1"}},
@@ -875,13 +912,13 @@ async def test_query_resources(server, client, environment, setup_database, mixe
         {
             "query": "compliance: {eq: HAS_UPDATE} blocked: {eq: BLOCKED}",
             "result": instances,
-            "assertion": {"state": {"blocked": state.Blocked.BLOCKED.name, "compliance": state.Compliance.HAS_UPDATE.name}},
+            "assertion": {"state": {"blocked": Blocked.BLOCKED.name, "compliance": Compliance.HAS_UPDATE.name}},
         },
         # 1 undefined, 1 skipped for undefined, 1 still deploying
         {
             "query": "lastHandlerRun: {eq: NEW}",
             "result": 3 * instances,
-            "assertion": {"state": {"lastHandlerRun": state.HandlerResult.NEW.name}},
+            "assertion": {"state": {"lastHandlerRun": HandlerResult.NEW.name}},
         },
         {"query": "isDeploying: true", "result": instances, "assertion": {"state": {"isDeploying": True}}},
         {
@@ -893,7 +930,7 @@ async def test_query_resources(server, client, environment, setup_database, mixe
         {
             "query": "lastHandlerRun: {eq: NEW} isDeploying: false",
             "result": 2 * instances,
-            "assertion": {"state": {"lastHandlerRun": state.HandlerResult.NEW.name, "isDeploying": False}},
+            "assertion": {"state": {"lastHandlerRun": HandlerResult.NEW.name, "isDeploying": False}},
         },
         #  1 skipped for undefined
         {
@@ -901,9 +938,9 @@ async def test_query_resources(server, client, environment, setup_database, mixe
             "result": instances,
             "assertion": {
                 "state": {
-                    "lastHandlerRun": state.HandlerResult.NEW.name,
+                    "lastHandlerRun": HandlerResult.NEW.name,
                     "isDeploying": False,
-                    "compliance": state.Compliance.HAS_UPDATE.name,
+                    "compliance": Compliance.HAS_UPDATE.name,
                 }
             },
         },
@@ -913,9 +950,9 @@ async def test_query_resources(server, client, environment, setup_database, mixe
             "result": 1,
             "assertion": {
                 "state": {
-                    "lastHandlerRun": state.HandlerResult.SUCCESSFUL.name,
+                    "lastHandlerRun": HandlerResult.SUCCESSFUL.name,
                     "isDeploying": False,
-                    "compliance": state.Compliance.NON_COMPLIANT.name,
+                    "compliance": Compliance.NON_COMPLIANT.name,
                 }
             },
         },
@@ -982,9 +1019,9 @@ async def test_query_resources(server, client, environment, setup_database, mixe
     assert len(result_resources) == 3 * instances
     for i in range(0, len(result_resources)):
         assert (
-            result_resources[i]["node"]["state"]["compliance"] == state.Compliance.HAS_UPDATE.name
+            result_resources[i]["node"]["state"]["compliance"] == Compliance.HAS_UPDATE.name
             if i < 2 * instances
-            else state.Compliance.UNDEFINED.name
+            else Compliance.UNDEFINED.name
         )
 
     query = """
@@ -1009,9 +1046,9 @@ async def test_query_resources(server, client, environment, setup_database, mixe
     for i in range(0, len(result_resources)):
         # [{UNDEFINED, False}, {HAS_UPDATE, False}, {HAS_UPDATE, True}]
         assert (
-            result_resources[i]["node"]["state"]["compliance"] == state.Compliance.UNDEFINED.name
+            result_resources[i]["node"]["state"]["compliance"] == Compliance.UNDEFINED.name
             if i < instances
-            else state.Compliance.HAS_UPDATE.name
+            else Compliance.HAS_UPDATE.name
         )
         assert result_resources[i]["node"]["state"]["isDeploying"] == (False if i < 2 * instances else True)
 
@@ -1037,9 +1074,9 @@ async def test_query_resources(server, client, environment, setup_database, mixe
     for i in range(0, len(result_resources)):
         # [{UNDEFINED, False}, {HAS_UPDATE, True}, {HAS_UPDATE, False}]
         assert (
-            result_resources[i]["node"]["state"]["compliance"] == state.Compliance.UNDEFINED.name
+            result_resources[i]["node"]["state"]["compliance"] == Compliance.UNDEFINED.name
             if i < instances
-            else state.Compliance.HAS_UPDATE.name
+            else Compliance.HAS_UPDATE.name
         )
         assert result_resources[i]["node"]["state"]["isDeploying"] == (False if i < instances or i >= 2 * instances else True)
 
@@ -1878,8 +1915,8 @@ async def test_custom_extension_resource_filter(server, environment, client, cap
     Test that an extension can contribute its own resource filter fields: they are composed into the `resources` query's
     ResourceFilter input, the extension's apply_filter runs after core's.
     The extension can take over version selection through handles_version / apply_filter, by filtering on
-    `configurationmodel.version` (mutually exclusive with core's own version selection). The resourceIdsByModelVersion
-    query applies the extension's filter as well.
+    `configurationmodel.version` (mutually exclusive with core's own version selection and with other extensions'). The
+    resourceIdsByModelVersion query applies the extension's filter as well.
     """
 
     def get_example(root: "ExampleResourceMixin") -> str:
@@ -1922,12 +1959,34 @@ async def test_custom_extension_resource_filter(server, environment, client, cap
         def get_filter_input_class(cls) -> type[ResourceFilterABC] | None:
             return ExampleResourceFilter
 
+    @strawberry.input
+    class OtherResourceFilter(ResourceFilterABC):
+        other_version: int | None = strawberry.UNSET
+
+        def handles_version(self) -> bool:
+            return is_provided(self.other_version)
+
+        def apply_filter[*Ts](self, stmt: Select[*Ts]) -> Select[*Ts]:
+            if self.handles_version():
+                stmt = stmt.where(models.Configurationmodel.version == self.other_version)
+            return stmt
+
+    class OtherQueryContribution(GraphQLContribution):
+        @classmethod
+        def get_target_model(cls) -> type:
+            return models.Resource
+
+        @classmethod
+        def get_filter_input_class(cls) -> type[ResourceFilterABC] | None:
+            return OtherResourceFilter
+
     graphql_slice = server.get_slice(SLICE_GRAPHQL)
     assert isinstance(graphql_slice, GraphQLSlice)
 
     # GraphQLSlice has already started, so we reset its schema to make registering possible again for this test.
     graphql_slice.schema = None
     graphql_slice.register_graphql_contribution_for_extension("example", ExampleQueryContribution)
+    graphql_slice.register_graphql_contribution_for_extension("other", OtherQueryContribution)
     await graphql_slice.start()
 
     instances = 1
@@ -1992,37 +2051,23 @@ async def test_custom_extension_resource_filter(server, environment, client, cap
     check_correct_graphql_response(result)
     assert result.result["data"]["data"]["resources"]["totalCount"] == resources_per_version + orphans
 
-    # An extension and core (via modelVersion) both trying to select the version is rejected.
-    result = await client.graphql(query="""
-        {
-            resources (filter: {environment: "%s" atVersion: 1 modelVersion: 2}) {
-                totalCount
+    # The extension selecting the version together with core (modelVersion or isOrphan) or with another extension is
+    # rejected.
+    for conflicting_filter, error in (
+        ("modelVersion: 2", "modelVersion cannot be combined with another filter that selects a model version"),
+        ("isOrphan: true", "isOrphan cannot be combined with another filter that selects a model version"),
+        ("otherVersion: 2", "At most one filter can select a model version"),
+    ):
+        result = await client.graphql(query="""
+            {
+                resources (filter: {environment: "%s" atVersion: 1 %s}) {
+                    totalCount
+                }
             }
-        }
-        """ % environment)
-    assert result.code == 400
-    assert result.result["data"]["data"] is None
-    assert len(result.result["data"]["errors"]) == 1
-    assert result.result["data"]["errors"][0] == (
-        "Multiple filter components tried to control version selection; at most one may: "
-        "an extension (via handles_version), or core (via isOrphan / modelVersion)."
-    )
-
-    # Likewise for an extension and core (via isOrphan) both selecting the version.
-    result = await client.graphql(query="""
-        {
-            resources (filter: {environment: "%s" atVersion: 1 isOrphan: true}) {
-                totalCount
-            }
-        }
-        """ % environment)
-    assert result.code == 400
-    assert result.result["data"]["data"] is None
-    assert len(result.result["data"]["errors"]) == 1
-    assert result.result["data"]["errors"][0] == (
-        "Multiple filter components tried to control version selection; at most one may: "
-        "an extension (via handles_version), or core (via isOrphan / modelVersion)."
-    )
+            """ % (environment, conflicting_filter))
+        assert result.code == 400
+        assert result.result["data"]["data"] is None
+        assert result.result["data"]["errors"] == [error], conflicting_filter
 
 
 async def test_resources_count_path(
@@ -2335,7 +2380,7 @@ async def test_resource_state_not_stale_across_requests(server, client, environm
     # Mutate the underlying row directly: it is no longer deploying and its last handler run succeeded.
     rps = await data.ResourcePersistentState.get_one(environment=environment, resource_id=target_rid)
     assert rps is not None
-    await rps.update_fields(is_deploying=False, last_handler_run=state.HandlerResult.SUCCESSFUL)
+    await rps.update_fields(is_deploying=False, last_handler_run=HandlerResult.SUCCESSFUL)
 
     # Second request: must reflect the database mutation, not a cached snapshot from the first request.
     result = await client.graphql(query=query)
@@ -2345,4 +2390,4 @@ async def test_resource_state_not_stale_across_requests(server, client, environm
         "Resource.state is stale: the GraphQL loader returned a cached snapshot from a previous request instead of the "
         "current database state (is_deploying should be False after the mutation)."
     )
-    assert target["state"]["lastHandlerRun"] == state.HandlerResult.SUCCESSFUL.name
+    assert target["state"]["lastHandlerRun"] == HandlerResult.SUCCESSFUL.name

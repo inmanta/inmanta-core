@@ -41,18 +41,20 @@ import pytest
 from pytest import approx
 
 import inmanta.ast.export as ast_export
-import inmanta.data.model as model
 import inmanta.util
 import utils
 from inmanta import config, const, data
-from inmanta.const import INMANTA_LAST_COMPILE_MARKER, INMANTA_REMOVED_SET_ID, ParameterSource
-from inmanta.data import APILIMIT, Compile, Report
-from inmanta.data.model import PipConfig
+from inmanta.const import APILIMIT, INMANTA_LAST_COMPILE_MARKER, INMANTA_REMOVED_SET_ID, ParameterSource
+from inmanta.data import Compile, Report
+from inmanta.dto import compile as dto_compile
+from inmanta.dto import environment as dto_environment
+from inmanta.dto.install import PipConfig
 from inmanta.env import PythonEnvironment, VirtualEnv
 from inmanta.export import cfg_env
 from inmanta.protocol.auth import auth
 from inmanta.protocol.common import Result
-from inmanta.server import SLICE_COMPILER, SLICE_SERVER, protocol
+from inmanta.protocol.endpoints import Client
+from inmanta.server import SLICE_COMPILER, SLICE_SERVER
 from inmanta.server.bootloader import InmantaBootloader
 from inmanta.server.protocol import Server
 from inmanta.server.services.compilerservice import CompilerService, CompileRun, CompileStateListener
@@ -619,7 +621,7 @@ def unauthenticated_git_repo() -> abc.Iterator[str]:
 @pytest.mark.slowtest
 @pytest.mark.parametrize("no_agent", [True])
 async def test_compile_runner_clone_auth_failure(
-    server: Server, client: protocol.Client, tmpdir: py.path.local, unauthenticated_git_repo: str
+    server: Server, client: Client, tmpdir: py.path.local, unauthenticated_git_repo: str
 ) -> None:
     """
     When cloning a repository that requires authentication and no credentials are available, git must
@@ -722,7 +724,7 @@ def netrc_authenticated_git_repo(tmp_path_factory) -> abc.Iterator[tuple[str, st
 @pytest.mark.parametrize("no_agent", [True])
 async def test_compile_runner_clone_with_netrc(
     server: Server,
-    client: protocol.Client,
+    client: Client,
     tmpdir: py.path.local,
     monkeypatch: pytest.MonkeyPatch,
     netrc_authenticated_git_repo: tuple[str, str],
@@ -913,7 +915,7 @@ auth_jwt_test4 -> sign=True
 
 @pytest.mark.slowtest
 async def test_compilerservice_compile_data(environment_factory: EnvironmentFactory, client, server) -> None:
-    async def get_compile_data(main: str) -> model.CompileData:
+    async def get_compile_data(main: str) -> dto_compile.CompileData:
         env: data.Environment = await environment_factory.create_environment(main)
         result: Result = await client.notify_change(env.id)
         assert result.code == 200
@@ -927,12 +929,12 @@ async def test_compilerservice_compile_data(environment_factory: EnvironmentFact
         assert reports.code == 200
         assert len(reports.result["reports"]) == 1
         compile_id: str = reports.result["reports"][0]["id"]
-        compile_data_a = model.CompileData(**reports.result["reports"][0]["compile_data"])
+        compile_data_a = dto_compile.CompileData(**reports.result["reports"][0]["compile_data"])
 
         result = await client.get_compile_data(uuid.UUID(compile_id))
         assert result.code == 200
         assert "data" in result.result
-        compile_data: model.CompileData = model.CompileData(**result.result["data"])
+        compile_data: dto_compile.CompileData = dto_compile.CompileData(**result.result["data"])
         assert compile_data_a == compile_data
         return compile_data
 
@@ -1178,7 +1180,7 @@ async def test_server_recompile(server, client, environment, monkeypatch):
     for setting_name, s in result.result["data"]["definition"].items():
         if setting_name in {data.ENVIRONMENT_METRICS_RETENTION, data.NOTIFICATION_RETENTION}:
             assert s["protected"]
-            assert model.ProtectedBy(s["protected_by"]) == model.ProtectedBy.project_yml
+            assert dto_environment.ProtectedBy(s["protected_by"]) == dto_environment.ProtectedBy.project_yml
         else:
             assert not s["protected"]
             assert s["protected_by"] is None
@@ -1714,7 +1716,7 @@ async def server_with_frequent_cleanups(server_pre_start, server_config, async_f
 
 @pytest.fixture(scope="function")
 def client_for_cleanup(server_with_frequent_cleanups):
-    client = protocol.Client("client")
+    client = Client("client")
     yield client
 
 
@@ -2044,6 +2046,14 @@ async def test_compileservice_api(client, environment):
     assert result.result["message"] == f"Invalid request: limit parameter can not exceed {APILIMIT}, got {APILIMIT + 1}."
 
     result = await client.get_reports(environment, limit=APILIMIT)
+    assert result.code == 200
+
+    # Go below min value for limit
+    result = await client.get_reports(environment, limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.get_reports(environment, limit=1)
     assert result.code == 200
 
 
@@ -2673,7 +2683,7 @@ async def test_reinstall_project_and_venv(
         compile_report = await anext(result.all())
         compile_id = compile_report.id
 
-        compile_details: model.CompileDetails = await client.compile_details(tid=env.id, id=compile_id).value()
+        compile_details: dto_compile.CompileDetails = await client.compile_details(tid=env.id, id=compile_id).value()
         if compile_details.reports is None:
             raise Exception("No run reports found")
         compile_stage_to_stdout = {r.name: r.outstream for r in compile_details.reports}

@@ -28,7 +28,7 @@ from dateutil.tz import UTC
 
 from inmanta import const, data
 from inmanta.const import ResourceState
-from inmanta.deploy.state import Blocked
+from inmanta.dto.resource_state import Blocked
 from inmanta.types import ResourceVersionIdStr
 from inmanta.util import parse_timestamp
 from utils import insert_with_link_to_configuration_model

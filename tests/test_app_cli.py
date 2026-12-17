@@ -33,14 +33,9 @@ from inmanta.command import ShowUsageException
 from inmanta.compiler.config import feature_compiler_cache
 from inmanta.config import Config
 from inmanta.const import INMANTA_REMOVED_SET_ID
-from inmanta.data import (
-    AUTO_DEPLOY,
-    ENVIRONMENT_METRICS_RETENTION,
-    NOTIFICATION_RETENTION,
-    RESOURCE_ACTION_LOGS_RETENTION,
-    model,
-)
-from inmanta.data.model import PipConfig
+from inmanta.data import AUTO_DEPLOY, ENVIRONMENT_METRICS_RETENTION, NOTIFICATION_RETENTION, RESOURCE_ACTION_LOGS_RETENTION
+from inmanta.dto import environment as dto_environment
+from inmanta.dto.install import PipConfig
 from utils import module_from_template
 
 
@@ -124,7 +119,7 @@ def test_help_sub(inmanta_config, capsys):
     # check subcommands list
     assert "export" not in out
     # check subcommands help
-    assert "freeze" in out
+    assert "build" in out
 
 
 def test_feature_flags(inmanta_config, capsys):
@@ -193,9 +188,7 @@ async def test_export(
 
     path_project_yml_file.write(f"""
 name: testproject
-modulepath: {libs_dir}
 downloadpath: {libs_dir}
-repo: https://github.com/inmanta/
 environment_settings:
     {ENVIRONMENT_METRICS_RETENTION}: 100
     {NOTIFICATION_RETENTION}: 200
@@ -271,7 +264,7 @@ std::testing::NullResource(name="test", agentname="non_existing_agent")
     for setting_name, s in result.result["data"]["definition"].items():
         if setting_name in {ENVIRONMENT_METRICS_RETENTION, NOTIFICATION_RETENTION}:
             assert s["protected"]
-            assert model.ProtectedBy(s["protected_by"]) == model.ProtectedBy.project_yml
+            assert dto_environment.ProtectedBy(s["protected_by"]) == dto_environment.ProtectedBy.project_yml
         else:
             assert not s["protected"]
             assert s["protected_by"] is None
@@ -408,9 +401,7 @@ async def test_export_without_environment(tmpdir, server, client, push_method):
 
     path_project_yml_file.write(f"""
 name: testproject
-modulepath: {libs_dir}
 downloadpath: {libs_dir}
-repo: https://github.com/inmanta/
 """)
 
     path_main_file.write("""

@@ -27,7 +27,7 @@ from typing import cast
 import pytest
 
 import inmanta.server.services.environmentlistener
-from inmanta.data import model
+from inmanta.dto import environment as dto_environment
 from inmanta.module import ModuleLoadingException, Project
 from inmanta.protocol.rest.server import RESTServer
 from inmanta.server import SLICE_ENVIRONMENT
@@ -464,18 +464,20 @@ async def test_environment_listener(server, client_v2, caplog):
             self.cleared_counter = 0
             self.deleted_counter = 0
 
-        async def environment_action_cleared(self, env: model.Environment) -> None:
+        async def environment_action_cleared(self, env: dto_environment.Environment) -> None:
             self.cleared_counter += 1
 
-        async def environment_action_created(self, env: model.Environment) -> None:
+        async def environment_action_created(self, env: dto_environment.Environment) -> None:
             self.created_counter += 1
             if self.created_counter == 3:
                 raise Exception("Something is not right")
 
-        async def environment_action_deleted(self, env: model.Environment) -> None:
+        async def environment_action_deleted(self, env: dto_environment.Environment) -> None:
             self.deleted_counter += 1
 
-        async def environment_action_updated(self, updated_env: model.Environment, original_env: model.Environment) -> None:
+        async def environment_action_updated(
+            self, updated_env: dto_environment.Environment, original_env: dto_environment.Environment
+        ) -> None:
             self.updated_counter += 1
 
     environment_listener = EnvironmentListenerCounter()

@@ -23,7 +23,8 @@ import pytest
 
 import inmanta.ast.type as inmanta_type
 from inmanta.ast import Namespace, Range, RuntimeException
-from inmanta.plugins import ModelType, Null, to_dsl_type
+from inmanta.ast.type import Null
+from inmanta.plugins import ModelType, to_dsl_type
 
 # An inmanta type that we can find without any namespace
 GenericDict: TypeAlias = Annotated[Any, ModelType["dict"]]
