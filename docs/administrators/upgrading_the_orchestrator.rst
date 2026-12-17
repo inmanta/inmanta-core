@@ -237,7 +237,7 @@ these steps.
 
 If rebuilding an index or restoring a dump fails with ``could not create unique index`` and a
 ``Key (...)=(...) is duplicated`` detail, the old rules let two rows in with the same value. Other data may refer to both
-rows, so don't remove either of them by hand.
+rows, so don't just remove one of them.
 
 .. only:: iso
 
@@ -246,7 +246,8 @@ rows, so don't remove either of them by hand.
 
 .. only:: not iso
 
-    Report it in an issue on `GitHub <https://github.com/inmanta/inmanta-core/issues>`_, with the error message.
+    Find the rows with the duplicated value and the data that refers to them. Remove a row only once nothing refers to
+    it anymore.
 
 .. note::
     **Upgrading in-place from ISO 9**
