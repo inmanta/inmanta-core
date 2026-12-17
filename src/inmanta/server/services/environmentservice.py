@@ -463,9 +463,10 @@ class EnvironmentService(protocol.ServerSlice):
     def validate_branch(self, branch: str) -> None:
         """
         Raise a BadRequest when the given branch could be interpreted as a command line option by git.
+
+        The compiler passes the branch as a command line argument to git (git clone -b <branch>,
+        git checkout <branch>). A value starting with '-' would be interpreted as an option.
         """
-        # The compiler passes the branch as a command line argument to git (git clone -b <branch>,
-        # git checkout <branch>). A value starting with '-' would be interpreted as an option.
         if branch.startswith("-"):
             raise BadRequest(f"The branch name {branch} is not allowed: it must not start with '-'.")
 
