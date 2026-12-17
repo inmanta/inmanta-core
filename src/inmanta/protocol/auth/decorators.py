@@ -25,12 +25,9 @@ if TYPE_CHECKING:
     from inmanta.protocol.common import MethodProperties
 
 
-def validate_usage_auth_decorator(
-    fnc: Callable[..., object], decorator_name: str, environment_param: str | None
-) -> "list[MethodProperties]":
+def validate_usage_auth_decorator(fnc: Callable[..., object], decorator_name: str, environment_param: str | None) -> None:
     """
-    Validate whether an authorization decorator is correctly applied to the given API endpoint
-    and return the MethodProperties of that endpoint.
+    Validate whether an authorization decorator is correctly applied to the given API endpoint.
 
     :param fnc: The method that defines the API endpoint.
     :param decorator_name: The name of the authorization decorator, used in the error messages.
@@ -45,8 +42,6 @@ def validate_usage_auth_decorator(
         signature = inspect.signature(fnc)
         if environment_param not in signature.parameters:
             raise Exception(f"environment_param {environment_param} is not a parameter of the API endpoint {fnc.__name__}")
-    method_properties: list[MethodProperties] = fnc.__method_properties__
-    return method_properties
 
 
 def auth[F: Callable](
@@ -68,7 +63,10 @@ def auth[F: Callable](
     """
 
     def wrapper(fnc: F) -> F:
-        for method_properties in validate_usage_auth_decorator(fnc, "auth", environment_param):
+        validate_usage_auth_decorator(fnc, "auth", environment_param)
+        # Make mypy happy. Holds because validate_usage_auth_decorator() raises an exception otherwise.
+        assert hasattr(fnc, "__method_properties__")
+        for method_properties in fnc.__method_properties__:
             method_properties.authorization_metadata = AuthorizationMetadata(
                 method_properties, auth_label, read_only=read_only, environment_param=environment_param
             )
@@ -90,7 +88,10 @@ def internal_auth[F: Callable[..., object]](*, environment_param: str | None = N
     """
 
     def wrapper(fnc: F) -> F:
-        for method_properties in validate_usage_auth_decorator(fnc, "internal_auth", environment_param):
+        validate_usage_auth_decorator(fnc, "internal_auth", environment_param)
+        # Make mypy happy. Holds because validate_usage_auth_decorator() raises an exception otherwise.
+        assert hasattr(fnc, "__method_properties__")
+        for method_properties in fnc.__method_properties__:
             if method_properties.is_external_interface():
                 raise Exception(
                     f"The @internal_auth decorator cannot be used on API endpoint {fnc.__name__}, because it's used by"
