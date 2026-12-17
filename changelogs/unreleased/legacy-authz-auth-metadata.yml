@@ -1,0 +1,9 @@
+description: >-
+  Fixed a bug where the legacy authorization provider rejected an environment-scoped token with a 403 error on
+  `POST /api/v1/environment/<id>`, `DELETE /api/v1/environment/<id>`, `POST /api/v2/environment/<id>`,
+  `DELETE /api/v2/environment/<id>`, `HEAD /api/v1/notify/<id>` and `GET /api/v1/agentproc`, even when the request
+  was for the environment of the token.
+change-type: patch
+destination-branches: [master, iso9]
+sections:
+  bugfix: "{{description}}"

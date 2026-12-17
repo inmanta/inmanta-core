@@ -20,7 +20,7 @@ Module defining the v1 rest api
 
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, Optional, Union
+from typing import TYPE_CHECKING, Literal, Optional, Union
 
 import inmanta.types
 from inmanta import const, resources
@@ -30,7 +30,7 @@ from inmanta.dto.compile import CompileRun
 from inmanta.dto.install import PipConfig
 from inmanta.dto.status import StatusResponse
 from inmanta.protocol import exceptions
-from inmanta.protocol.auth.decorators import auth
+from inmanta.protocol.auth.decorators import auth, internal_auth
 from inmanta.protocol.common import ArgOption
 from inmanta.protocol.decorators import method, typedmethod
 from inmanta.types import JsonType, PrimitiveTypes, ResourceIdStr
@@ -48,30 +48,10 @@ async def convert_environment(env: uuid.UUID, metadata: dict) -> "data.Environme
     # also imported by every client, including the compiler.
     from inmanta import data
 
-    metadata[const.INMANTA_URN + "env"] = str(env)
     env = await data.Environment.get_by_id(env)
     if env is None:
         raise exceptions.NotFound("The given environment id does not exist!")
     return env
-
-
-async def add_env(env: uuid.UUID, metadata: dict) -> uuid.UUID:
-    """
-
-    :meta private:
-    """
-    metadata[const.INMANTA_URN + "env"] = str(env)
-    return env
-
-
-async def ignore_env(obj: Any, metadata: dict) -> Any:
-    """
-    This mapper only adds an env all for authz
-
-    :meta private:
-    """
-    metadata[const.INMANTA_URN + "env"] = "all"
-    return obj
 
 
 async def convert_resource_version_id(rvid: inmanta.types.ResourceVersionIdStr, metadata: dict) -> "resources.Id":
@@ -88,7 +68,7 @@ async def convert_resource_version_id(rvid: inmanta.types.ResourceVersionIdStr, 
 ENV_OPTS: dict[str, ArgOption] = {
     "tid": ArgOption(header=const.INMANTA_MT_HEADER, reply_header=True, getter=convert_environment)
 }
-AGENT_ENV_OPTS: dict[str, ArgOption] = {"tid": ArgOption(header=const.INMANTA_MT_HEADER, reply_header=True, getter=add_env)}
+AGENT_ENV_OPTS: dict[str, ArgOption] = {"tid": ArgOption(header=const.INMANTA_MT_HEADER, reply_header=True)}
 RVID_OPTS = {"rvid": ArgOption(getter=convert_resource_version_id)}
 
 
@@ -144,7 +124,7 @@ def get_project(id: uuid.UUID):
 
 
 # Methods for working with environments
-@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_CREATE, read_only=False, environment_param="environment_id")
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_CREATE, read_only=False)
 @method(path="/environment", operation="PUT", client_types=[const.ClientType.api])
 def create_environment(
     project_id: uuid.UUID,
@@ -331,7 +311,7 @@ def clear_environment(id: uuid.UUID):
     agent_server=True,
     api=True,
     client_types=[const.ClientType.api, const.ClientType.agent, const.ClientType.compiler],
-    arg_options={"id": ArgOption(getter=ignore_env)},
+    allow_env_scoped_tokens=True,
 )
 def upload_file(id: str, content: str):
     """
@@ -349,7 +329,7 @@ def upload_file(id: str, content: str):
     agent_server=True,
     api=True,
     client_types=[const.ClientType.api, const.ClientType.agent, const.ClientType.compiler],
-    arg_options={"id": ArgOption(getter=ignore_env)},
+    allow_env_scoped_tokens=True,
 )
 def stat_file(id: str):
     """
@@ -366,7 +346,7 @@ def stat_file(id: str):
     agent_server=True,
     api=True,
     client_types=[const.ClientType.api, const.ClientType.agent, const.ClientType.compiler],
-    arg_options={"id": ArgOption(getter=ignore_env)},
+    allow_env_scoped_tokens=True,
 )
 def get_file(id: str):
     """
@@ -381,7 +361,7 @@ def get_file(id: str):
     path="/file",
     api=True,
     client_types=[const.ClientType.api, const.ClientType.agent, const.ClientType.compiler],
-    arg_options={"files": ArgOption(getter=ignore_env)},
+    allow_env_scoped_tokens=True,
 )
 def stat_files(files: list):
     """
@@ -474,6 +454,7 @@ def delete_version(tid: uuid.UUID, id: int):
     """
 
 
+@internal_auth(environment_param="tid")
 @method(path="/version", operation="PUT", arg_options=ENV_OPTS, client_types=[const.ClientType.compiler])
 def put_version(
     tid: uuid.UUID,
@@ -986,6 +967,7 @@ def trigger_read_version(tid: uuid.UUID) -> int:
 # Methods for the agent to get its initial state from the server
 
 
+@internal_auth(environment_param="tid")
 @typedmethod(
     path="/agentrecovery",
     operation="GET",

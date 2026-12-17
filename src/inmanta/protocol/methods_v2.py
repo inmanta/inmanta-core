@@ -61,7 +61,7 @@ from inmanta.dto.status import DataBaseReport
 from inmanta.graphql.rest_filter import ResourceFilterArg
 from inmanta.graphql.result import GraphQLResult
 from inmanta.protocol import methods
-from inmanta.protocol.auth.decorators import auth
+from inmanta.protocol.auth.decorators import auth, internal_auth
 from inmanta.protocol.common import ArgOption, ReturnValue
 from inmanta.protocol.decorators import typedmethod
 from inmanta.protocol.openapi.model import OpenAPI
@@ -267,7 +267,6 @@ def environment_list(details: bool = False) -> list[Environment]:
     path="/environment/<id>",
     operation="GET",
     client_types=[ClientType.api],
-    arg_options={"id": ArgOption(getter=methods.add_env)},
     api_version=2,
 )
 def environment_get(id: uuid.UUID, details: bool = False) -> Environment:
@@ -474,6 +473,7 @@ def environment_setting_delete(tid: uuid.UUID, id: str) -> ReturnValue[None]:
     """
 
 
+@internal_auth(environment_param="tid")
 @typedmethod(
     path="/protected_environment_settings",
     operation="POST",
@@ -808,6 +808,7 @@ def get_resource_events(
     """
 
 
+@internal_auth(environment_param="tid")
 @typedmethod(
     path="/resource/<rvid>/did_dependency_change",
     operation="GET",
@@ -1878,6 +1879,7 @@ def unassign_role(username: str, environment: uuid.UUID, role: str) -> None:
     """
 
 
+@internal_auth(environment_param="tid")
 @typedmethod(
     path="/discovered/<discovered_resource_id>",
     operation="POST",
@@ -1904,6 +1906,7 @@ def discovered_resource_create(
     """
 
 
+@internal_auth(environment_param="tid")
 @typedmethod(
     path="/discovered/",
     operation="POST",

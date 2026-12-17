@@ -49,7 +49,7 @@ import typing_extensions
 from inmanta import const, types, util
 from inmanta.protocol import exceptions
 from inmanta.protocol.auth import auth
-from inmanta.protocol.auth.decorators import AuthorizationMetadata
+from inmanta.protocol.auth.decorators import AuthorizationMetadata, BaseAuthorizationMetadata
 from inmanta.protocol.openapi import model as openapi_model
 from inmanta.stable_api import stable_api
 from inmanta.types import ArgumentTypes, BaseModel, DateTimeNormalizerModel, HandlerType, JsonType, ReturnTypes
@@ -121,7 +121,7 @@ class ArgOption:
 
     def __init__(
         self,
-        getter: Callable[[Any, dict[str, str]], types.AsyncioCoroutine[Any]],
+        getter: Optional[Callable[[Any, dict[str, str]], types.AsyncioCoroutine[Any]]] = None,
         # Type is Any to Any because it transforms from method to handler but in the current typing there is no link
         header: Optional[str] = None,
         reply_header: bool = True,
@@ -564,7 +564,7 @@ class MethodProperties(Generic[R]):
             self.function.__method_properties__ = []
         self.function.__method_properties__.append(self)
 
-        self.authorization_metadata: AuthorizationMetadata | None = None
+        self.authorization_metadata: BaseAuthorizationMetadata | None = None
         self.allow_env_scoped_tokens: bool = allow_env_scoped_tokens
 
     @classmethod
@@ -577,11 +577,12 @@ class MethodProperties(Generic[R]):
         for method_properties_list in cls.methods.values():
             for method_properties in method_properties_list:
                 auth_metadata = method_properties.authorization_metadata
-                if auth_metadata is None:
+                if not isinstance(auth_metadata, AuthorizationMetadata):
+                    # Endpoints without metadata or with @internal_auth metadata are not evaluated by the access policy.
                     continue
                 endpoint_id = f"{method_properties.operation} {method_properties.get_full_path()}"
                 environment_param = (
-                    method_properties._get_argument_name_for_policy_engine(auth_metadata.environment_param)
+                    method_properties.get_argument_name_on_api(auth_metadata.environment_param)
                     if auth_metadata.environment_param
                     else None
                 )
@@ -593,16 +594,14 @@ class MethodProperties(Generic[R]):
                 }
         return {"endpoints": endpoints}
 
-    def _get_argument_name_for_policy_engine(self, arg_name: str) -> str:
+    def get_argument_name_on_api(self, arg_name: str) -> str:
         """
-        Return the name for the given argument as it should be fed into the access policy.
+        Return the name of the given argument as it appears on the API, i.e. the name of the header
+        if the argument is set using a header, otherwise the name of the argument itself.
 
         :param arg_name: The name of the argument as mentioned in the method annotated with @method or @typedmethod.
         """
         if arg_name in self.arg_options and self.arg_options[arg_name].header:
-            # Make sure we use the name of the header if the parameter was set using a header.
-            # The data in the access policy needs to be structured like on the API, because
-            # that is the structure that end-users know.
             header_name = self.arg_options[arg_name].header
             assert header_name is not None  # Make mypy happy
             return header_name

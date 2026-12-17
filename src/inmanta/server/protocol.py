@@ -33,6 +33,7 @@ from inmanta import tracing, types  # noqa: F401
 from inmanta.dto.status import ExtensionStatus, ReportedStatus, SliceStatus
 from inmanta.protocol import Client, Result, TypedClient, common, endpoints, handle, methods, methods_v2, rest  # noqa: F401
 from inmanta.protocol.auth import providers
+from inmanta.protocol.auth.decorators import AuthorizationMetadata
 from inmanta.protocol.exceptions import ShutdownInProgress  # noqa: F401
 from inmanta.protocol.rest import server as rest_server
 from inmanta.server import SLICE_TRANSPORT
@@ -143,7 +144,7 @@ class Server(endpoints.Endpoint):
         for method_name, properties_list in common.MethodProperties.methods.items():
             for properties in properties_list:
                 # All endpoints used by end-users must have an @auth annotation.
-                has_auth_annotation = properties.authorization_metadata is not None
+                has_auth_annotation = isinstance(properties.authorization_metadata, AuthorizationMetadata)
                 if (
                     properties.is_external_interface()
                     and not has_auth_annotation

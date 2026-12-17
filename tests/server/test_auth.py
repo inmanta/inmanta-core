@@ -20,7 +20,7 @@ import os
 import uuid
 from dataclasses import dataclass
 from functools import partial
-from typing import Mapping
+from typing import Callable, Mapping
 
 import pytest
 
@@ -28,7 +28,7 @@ import nacl.pwhash
 import utils
 from inmanta import config, const, data
 from inmanta.dto.auth import AuthMethod, RoleAssignmentsPerEnvironment
-from inmanta.protocol import common, exceptions
+from inmanta.protocol import common, exceptions, methods, methods_v2
 from inmanta.protocol.auth import auth, decorators, policy_engine, providers
 from inmanta.protocol.decorators import handle, method, typedmethod
 from inmanta.protocol.endpoints import Client
@@ -45,6 +45,45 @@ class SupportAuthorizationLabel(const.AuthorizationLabel):
     """
 
     SUPPORT_SUPPORT_ARCHIVE_READ = "support.support-archive.read"
+
+
+# API endpoints used to test the environment restrictions enforced by the legacy authorization provider.
+@decorators.auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False, environment_param="tid")
+@typedmethod(
+    path="/legacy-provider/environment-scoped",
+    operation="POST",
+    client_types=[const.ClientType.api, const.ClientType.compiler],
+    arg_options={"tid": common.ArgOption(header=const.INMANTA_MT_HEADER)},
+)
+def legacy_provider_environment_scoped_method(tid: uuid.UUID) -> None:  # NOQA
+    pass
+
+
+@decorators.auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+@typedmethod(
+    path="/legacy-provider/environment-agnostic",
+    operation="GET",
+    client_types=[const.ClientType.api, const.ClientType.compiler],
+)
+def legacy_provider_environment_agnostic_method() -> None:  # NOQA
+    pass
+
+
+@decorators.auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+@typedmethod(
+    path="/legacy-provider/environment-scoped-tokens-allowed",
+    operation="GET",
+    client_types=[const.ClientType.api, const.ClientType.compiler],
+    allow_env_scoped_tokens=True,
+)
+def legacy_provider_env_scoped_tokens_allowed_method() -> None:  # NOQA
+    pass
+
+
+@decorators.internal_auth(environment_param="env")
+@typedmethod(path="/legacy-provider/internal/<env>", operation="POST", client_types=[const.ClientType.compiler])
+def legacy_provider_internal_method(env: uuid.UUID) -> None:  # NOQA
+    pass
 
 
 @pytest.fixture
@@ -523,7 +562,6 @@ async def test_authorize_request_custom_handler(server_with_test_slice: protocol
     await authorization_provider.authorize_request_custom_handler(
         auth_token=encode_and_decode_token([const.ClientType.compiler]),
         method_properties=method_properties,
-        metadata={},
         call_args_dct={},
     )
     assert policy_engine_input is None, "Service tokens should not be evaluated against the access policy."
@@ -534,7 +572,6 @@ async def test_authorize_request_custom_handler(server_with_test_slice: protocol
         await authorization_provider.authorize_request_custom_handler(
             auth_token=encode_and_decode_token([const.ClientType.api]),
             method_properties=method_properties,
-            metadata={},
             call_args_dct={"key": "value"},
         )
     assert policy_engine_input is not None
@@ -566,7 +603,15 @@ async def test_policy_engine_data() -> None:
     def test_param(tid: uuid.UUID) -> None:  # NOQA
         pass
 
+    @decorators.internal_auth(environment_param="tid")
+    @typedmethod(path="/internal/<tid>", operation="POST", client_types=[const.ClientType.compiler])
+    def test_internal(tid: uuid.UUID) -> None:  # NOQA
+        pass
+
     data: dict[str, object] = common.MethodProperties.get_open_policy_agent_data()
+    # Endpoints annotated with @internal_auth are not evaluated by the access policy.
+    assert "POST /api/v1/internal/<tid>" not in data["endpoints"]
+
     endpoint_id = "GET /api/v1/read-only"
     assert endpoint_id in data["endpoints"]
     read_only_method_metadata = data["endpoints"][endpoint_id]
@@ -713,6 +758,85 @@ async def test_auth_annotation() -> None:
         "read_only": False,
         "environment_param": None,
     }
+
+
+async def test_internal_auth_annotation() -> None:
+    """
+    Verify that the @internal_auth annotation can only be used on endpoints that are exclusively used by other
+    software components and that the environment_param must be a parameter of the endpoint.
+    """
+    with pytest.raises(Exception) as excinfo:
+
+        @decorators.internal_auth()
+        @typedmethod(path="/internal-auth-external", operation="GET", client_types=[const.ClientType.api])
+        def external_method() -> None:  # NOQA
+            pass
+
+    assert "The @internal_auth decorator cannot be used on API endpoint external_method" in str(excinfo.value)
+
+    with pytest.raises(Exception) as excinfo:
+
+        @decorators.internal_auth(environment_param="tid")
+        @typedmethod(path="/internal-auth-unknown-param", operation="GET", client_types=[const.ClientType.compiler])
+        def unknown_environment_param_method() -> None:  # NOQA
+            pass
+
+    assert "environment_param tid is not a parameter of the API endpoint unknown_environment_param_method" in str(excinfo.value)
+
+
+ENV_ID_1 = uuid.UUID("4e0b6a5c-2f3e-4a4c-9d6b-3c1f6f0f1a01")
+ENV_ID_2 = uuid.UUID("4e0b6a5c-2f3e-4a4c-9d6b-3c1f6f0f1a02")
+
+
+@pytest.mark.parametrize(
+    "token_environment, endpoint, call_args, is_authorized",
+    [
+        # A token that is not environment-scoped can call any endpoint.
+        (None, legacy_provider_environment_scoped_method, {const.INMANTA_MT_HEADER: ENV_ID_2}, True),
+        (None, legacy_provider_environment_agnostic_method, {}, True),
+        # An environment-scoped token can only call an environment-scoped endpoint for its own environment.
+        (ENV_ID_1, legacy_provider_environment_scoped_method, {const.INMANTA_MT_HEADER: ENV_ID_1}, True),
+        (ENV_ID_1, legacy_provider_environment_scoped_method, {const.INMANTA_MT_HEADER: ENV_ID_2}, False),
+        (ENV_ID_1, legacy_provider_internal_method, {"env": ENV_ID_1}, True),
+        (ENV_ID_1, legacy_provider_internal_method, {"env": ENV_ID_2}, False),
+        # An environment-scoped token can only call an environment-agnostic endpoint if the endpoint explicitly allows it.
+        (ENV_ID_1, legacy_provider_environment_agnostic_method, {}, False),
+        (ENV_ID_1, legacy_provider_env_scoped_tokens_allowed_method, {}, True),
+        # The endpoints to create an environment are not scoped to the environment they create.
+        (ENV_ID_1, methods.create_environment, {"project_id": ENV_ID_2, "name": "env", "environment_id": ENV_ID_1}, False),
+        (
+            ENV_ID_1,
+            methods_v2.environment_create,
+            {"project_id": ENV_ID_2, "name": "env", "environment_id": ENV_ID_1},
+            False,
+        ),
+    ],
+)
+async def test_legacy_provider_environment_restrictions(
+    token_environment: uuid.UUID | None,
+    endpoint: Callable[..., None],
+    call_args: dict[str, object],
+    is_authorized: bool,
+) -> None:
+    """
+    Verify that the legacy authorization provider uses the authorization metadata of an API endpoint
+    to enforce the environment restrictions of environment-scoped tokens.
+    """
+    authorization_provider = providers.LegacyAuthorizationProvider()
+    await authorization_provider.start()
+    method_properties: common.MethodProperties = endpoint.__method_properties__[0]
+    auth_token: auth.claim_type = {
+        const.INMANTA_URN + "ct": [ct.value for ct in method_properties.client_types],
+    }
+    if token_environment is not None:
+        auth_token[const.INMANTA_URN + "env"] = str(token_environment)
+
+    if is_authorized:
+        await authorization_provider.authorize_request_custom_handler(auth_token, method_properties, call_args)
+    else:
+        with pytest.raises(exceptions.Forbidden):
+            await authorization_provider.authorize_request_custom_handler(auth_token, method_properties, call_args)
+    await authorization_provider.stop()
 
 
 @dataclass
