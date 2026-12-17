@@ -31,8 +31,9 @@ from inmanta.agent import config as cfg
 from inmanta.agent import executor, forking_executor
 from inmanta.agent.reporting import collect_report
 from inmanta.const import AGENT_SCHEDULER_ID
-from inmanta.data.model import DataBaseReport, SchedulerStatusReport
 from inmanta.deploy import scheduler
+from inmanta.dto.scheduler import SchedulerStatusReport
+from inmanta.dto.status import DataBaseReport
 from inmanta.protocol import SessionEndpoint, methods, methods_v2
 from inmanta.resources import Id
 from inmanta.server.services.databaseservice import DatabaseMonitor
@@ -306,7 +307,8 @@ class Agent(SessionEndpoint):
         """
         Run a dryrun of the given version. When <resources> is given, only those resources are considered.
 
-        Paused agents are silently ignored
+        Undefined resources and the resources of paused agents are not dry-run.
+        The scheduler saves their diff status and skips them.
         """
         assert env == self.environment
         assert agent == AGENT_SCHEDULER_ID

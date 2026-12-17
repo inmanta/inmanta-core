@@ -41,6 +41,7 @@ from inmanta.data.model import InmantaModule as InmantaModuleDTO
 from inmanta.data.model import ModuleSourceMetadata
 from inmanta.deploy import persistence, state
 from inmanta.protocol import Client
+from inmanta.protocol.auth import auth
 from inmanta.resources import Id
 from inmanta.server import SLICE_AGENT_MANAGER, SLICE_ORCHESTRATION, SLICE_SERVER
 from inmanta.server import config as opt
@@ -669,7 +670,7 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
         return
 
     test_token = client_multi._transport_instance.token
-    token = await client_multi.create_token(environment_multi, ["compiler"], idempotent=True)
+    token = await client_multi.create_token(environment_multi, ["compiler"])
     jot = token.result["token"]
 
     assert jot != test_token
@@ -683,8 +684,9 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
     result = await client_multi.list_params(environment_multi)
     assert result.code == 200
 
-    token = await client_multi.create_token(environment_multi, ["agent"], idempotent=True)
-    agent_jot = token.result["token"]
+    # Tokens with the agent client type cannot be created through the API.
+    # Hence we create it directly via the encode_token() method.
+    agent_jot = auth.encode_token([const.ClientType.agent.value], environment_multi)
 
     client_multi._transport_instance.token = agent_jot
     result = await client_multi.list_versions(environment_multi)
@@ -693,7 +695,7 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
 
 async def test_token_without_auth(server, client, environment):
     """Generating a token when auth is not enabled is not allowed"""
-    token = await client.create_token(environment, ["api"], idempotent=True)
+    token = await client.create_token(environment, ["api"])
     assert token.code == 400
 
 
@@ -1137,7 +1139,6 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
             date=datetime.now(),
             total=1,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
         resource_set = data.ResourceSet(environment=env.id, id=uuid.uuid4())
@@ -1264,7 +1265,6 @@ async def test_send_in_progress(server, client, environment, agent):
         date=datetime.now().astimezone(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -1353,7 +1353,6 @@ async def test_send_in_progress_action_id_conflict(server, client, environment, 
         date=datetime.now().astimezone(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -1569,7 +1568,6 @@ async def test_send_deploy_done_error_handling(server, client, environment, agen
         date=datetime.now().astimezone(),
         total=1,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     )
     await cm.insert()
 
@@ -1680,7 +1678,6 @@ async def test_cleanup_old_agents(server, client, env1_halted, env2_halted):
         total=1,
         released=True,
         version_info={},
-        is_suitable_for_partial_compiles=False,
     ).insert()
 
     name = "file1"

@@ -20,7 +20,7 @@ import uuid
 
 import pytest
 
-import inmanta.data.sqlalchemy as models
+import inmanta.db.models as models
 import inmanta.graphql.schema as graphql_schema
 import strawberry
 from inmanta import const, data
@@ -29,6 +29,7 @@ from inmanta.deploy import state
 from inmanta.graphql.graphql import GraphQLSlice
 from inmanta.graphql.schema import (
     CONTRIBUTABLE_MODELS,
+    CoreResourceFilter,
     GraphQLContribution,
     ResourceFilterABC,
     StrawberryFilter,
@@ -42,6 +43,7 @@ from inmanta.server import SLICE_COMPILER, SLICE_GRAPHQL
 from inmanta.server.services.compilerservice import CompilerService
 from inmanta.util import retry_limited
 from sqlalchemy import Select, func, literal, select, true
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import query_expression, with_expression
 from strawberry_sqlalchemy_mapper import StrawberrySQLAlchemyMapper
 from strawberry_sqlalchemy_mapper.mapper import _GENERATED_FIELD_KEYS_KEY
@@ -131,7 +133,6 @@ async def setup_database(project_default, server, client):
             total=1,
             released=i != 1 and i != 9,
             version_info={},
-            is_suitable_for_partial_compiles=False,
         )
         await cm.insert()
 
@@ -1723,14 +1724,27 @@ async def test_query_resources_model_version(server, client, environment, setup_
                     }
                 }
             }
+            resourceIdsByModelVersion (filter: {environment: "%s" %s}) {
+                modelVersion
+                resourceIds
+            }
         }
         """ % (
+            environment,
+            extra_filter,
             environment,
             extra_filter,
         )
         result = await client.graphql(query=query)
         check_correct_graphql_response(result)
-        return result.result["data"]["data"]["resources"]
+        resources = result.result["data"]["data"]["resources"]
+        # Every query here fits on one page, so resourceIdsByModelVersion holds the ids of the edges, grouped by model version
+        ids_by_version: dict[int, list[str]] = {}
+        for edge in resources["edges"]:
+            ids_by_version.setdefault(edge["node"]["modelVersion"], []).append(edge["node"]["resourceId"])
+        resource_ids = result.result["data"]["data"]["resourceIdsByModelVersion"]
+        assert {ids["modelVersion"]: ids["resourceIds"] for ids in resource_ids} == ids_by_version
+        return resources
 
     def assert_resources(
         resources: dict[str, object], expected: set[tuple[str, str]], model_version: int | None = None
@@ -1864,7 +1878,8 @@ async def test_custom_extension_resource_filter(server, environment, client, cap
     Test that an extension can contribute its own resource filter fields: they are composed into the `resources` query's
     ResourceFilter input, the extension's apply_filter runs after core's.
     The extension can take over version selection through handles_version / apply_filter, by filtering on
-    `configurationmodel.version` (mutually exclusive with core's own version selection).
+    `configurationmodel.version` (mutually exclusive with core's own version selection and with other extensions'). The
+    resourceIdsByModelVersion query applies the extension's filter as well.
     """
 
     def get_example(root: "ExampleResourceMixin") -> str:
@@ -1907,12 +1922,34 @@ async def test_custom_extension_resource_filter(server, environment, client, cap
         def get_filter_input_class(cls) -> type[ResourceFilterABC] | None:
             return ExampleResourceFilter
 
+    @strawberry.input
+    class OtherResourceFilter(ResourceFilterABC):
+        other_version: int | None = strawberry.UNSET
+
+        def handles_version(self) -> bool:
+            return is_provided(self.other_version)
+
+        def apply_filter[*Ts](self, stmt: Select[*Ts]) -> Select[*Ts]:
+            if self.handles_version():
+                stmt = stmt.where(models.Configurationmodel.version == self.other_version)
+            return stmt
+
+    class OtherQueryContribution(GraphQLContribution):
+        @classmethod
+        def get_target_model(cls) -> type:
+            return models.Resource
+
+        @classmethod
+        def get_filter_input_class(cls) -> type[ResourceFilterABC] | None:
+            return OtherResourceFilter
+
     graphql_slice = server.get_slice(SLICE_GRAPHQL)
     assert isinstance(graphql_slice, GraphQLSlice)
 
     # GraphQLSlice has already started, so we reset its schema to make registering possible again for this test.
     graphql_slice.schema = None
     graphql_slice.register_graphql_contribution_for_extension("example", ExampleQueryContribution)
+    graphql_slice.register_graphql_contribution_for_extension("other", OtherQueryContribution)
     await graphql_slice.start()
 
     instances = 1
@@ -1951,15 +1988,19 @@ async def test_custom_extension_resource_filter(server, environment, client, cap
             {
                 resources (filter: {environment: "%s" atVersion: 1}) {
                     totalCount
-                    edges { node { resourceIdValue } }
+                    edges { node { resourceId resourceIdValue } }
                 }
+                resourceIdsByModelVersion (filter: {environment: "%s" atVersion: 1}) { modelVersion resourceIds }
             }
-            """ % environment)
+            """ % (environment, environment))
         check_correct_graphql_response(result)
         log_contains(caplog, __name__, logging.INFO, "Applied version filter 1")
     at_version_1 = result.result["data"]["data"]["resources"]
     assert at_version_1["totalCount"] == resources_per_version
     assert {edge["node"]["resourceIdValue"] for edge in at_version_1["edges"]} == {str(i) for i in range(resources_per_version)}
+    assert result.result["data"]["data"]["resourceIdsByModelVersion"] == [
+        {"modelVersion": 1, "resourceIds": [edge["node"]["resourceId"] for edge in at_version_1["edges"]]}
+    ]
 
     # Without `atVersion` the extension does not handle the version (handles_version() is False), so core selects
     # the version by default: the latest version plus the orphaned resources.
@@ -1973,53 +2014,38 @@ async def test_custom_extension_resource_filter(server, environment, client, cap
     check_correct_graphql_response(result)
     assert result.result["data"]["data"]["resources"]["totalCount"] == resources_per_version + orphans
 
-    # An extension and core (via modelVersion) both trying to select the version is rejected.
-    result = await client.graphql(query="""
-        {
-            resources (filter: {environment: "%s" atVersion: 1 modelVersion: 2}) {
-                totalCount
+    # The extension selecting the version together with core (modelVersion or isOrphan) or with another extension is
+    # rejected.
+    for conflicting_filter, error in (
+        ("modelVersion: 2", "modelVersion cannot be combined with another filter that selects a model version"),
+        ("isOrphan: true", "isOrphan cannot be combined with another filter that selects a model version"),
+        ("otherVersion: 2", "At most one filter can select a model version"),
+    ):
+        result = await client.graphql(query="""
+            {
+                resources (filter: {environment: "%s" atVersion: 1 %s}) {
+                    totalCount
+                }
             }
-        }
-        """ % environment)
-    assert result.code == 400
-    assert result.result["data"]["data"] is None
-    assert len(result.result["data"]["errors"]) == 1
-    assert result.result["data"]["errors"][0] == (
-        "Multiple filter components tried to control version selection; at most one may: "
-        "an extension (via handles_version), or core (via isOrphan / modelVersion)."
-    )
-
-    # Likewise for an extension and core (via isOrphan) both selecting the version.
-    result = await client.graphql(query="""
-        {
-            resources (filter: {environment: "%s" atVersion: 1 isOrphan: true}) {
-                totalCount
-            }
-        }
-        """ % environment)
-    assert result.code == 400
-    assert result.result["data"]["data"] is None
-    assert len(result.result["data"]["errors"]) == 1
-    assert result.result["data"]["errors"][0] == (
-        "Multiple filter components tried to control version selection; at most one may: "
-        "an extension (via handles_version), or core (via isOrphan / modelVersion)."
-    )
+            """ % (environment, conflicting_filter))
+        assert result.code == 400
+        assert result.result["data"]["data"] is None
+        assert result.result["data"]["errors"] == [error], conflicting_filter
 
 
-async def test_resources_count_path(server, environment, client, monkeypatch, mixed_resource_generator):
+async def test_resources_count_path(
+    server, environment, client, monkeypatch, mixed_resource_generator, project_default, environment_creator
+):
     """
-    The resources query computes totalCount with an efficient ResourcePersistentState-only statement only when every
-    filter component can express its filters on that table (apply_filter_fast_count). It falls back to counting the full
-    version-aware query (count_stmt is None) as soon as one component can not: core when it filters on the Resource
-    table (purged) or pins a model version, an extension whenever it filters on anything at all (the default behaviour).
-
-    Both paths return the same totalCount, so this asserts the *path actually taken* by capturing the count_stmt the
-    resolver hands to get_connection.
+    The count runs on ResourcePersistentState alone when every filter component has a fast form. When an extension
+    filters too, the resources are matched in a subquery on that table, unless an extension selects the model version.
+    Both paths return the same results, so this checks the statements the resolver builds, and that the extension matches
+    what core's agent filter does, next to another environment with the same resource ids.
     """
 
     @strawberry.input
     class CountResourceFilter(ResourceFilterABC):
-        # This filter does not override apply_filter_fast_count(), so the default decides: with at_version unset it
+        # This filter does not override apply_filter_fast_mode(), so the default decides: with at_version unset it
         # filters on nothing and the fast count stands; with it set the fast count is disabled, which is required here
         # because a version pinned to the past can not be expressed on ResourcePersistentState.
         at_version: int | None = strawberry.UNSET
@@ -2033,6 +2059,30 @@ async def test_resources_count_path(server, environment, client, monkeypatch, mi
                 stmt = stmt.where(models.Configurationmodel.version == self.at_version)
             return stmt
 
+    @strawberry.input
+    class AgentResourceFilter(ResourceFilterABC):
+        # Can be counted on ResourcePersistentState. With managed_only, it selects the model version itself, like
+        # core's isOrphan: false.
+        on_agent: str | None = strawberry.UNSET
+        managed_only: bool | None = strawberry.UNSET
+
+        def handles_version(self) -> bool:
+            return self.managed_only is True
+
+        def apply_filter[*Ts](self, stmt: Select[*Ts]) -> Select[*Ts]:
+            if self.handles_version():
+                stmt = stmt.where(
+                    models.Configurationmodel.version == CoreResourceFilter.latest_scheduled_version(self.environment)
+                )
+            return self.apply_filter_fast_mode(stmt)
+
+        def apply_filter_fast_mode[*Ts](self, stmt: Select[*Ts]) -> Select[*Ts]:
+            if is_provided(self.on_agent):
+                stmt = stmt.where(models.ResourcePersistentState.agent == self.on_agent)
+            if self.handles_version():
+                stmt = stmt.where(models.ResourcePersistentState.orphaned_after.is_(None))
+            return stmt
+
     class CountContribution(GraphQLContribution):
         @classmethod
         def get_target_model(cls) -> type:
@@ -2042,51 +2092,77 @@ async def test_resources_count_path(server, environment, client, monkeypatch, mi
         def get_filter_input_class(cls) -> type[ResourceFilterABC] | None:
             return CountResourceFilter
 
+    class AgentContribution(CountContribution):
+        @classmethod
+        def get_filter_input_class(cls) -> type[ResourceFilterABC] | None:
+            return AgentResourceFilter
+
     graphql_slice = server.get_slice(SLICE_GRAPHQL)
     assert isinstance(graphql_slice, GraphQLSlice)
-    # The slice already started, so reset its schema to register a contribution and rebuild.
+    # The slice already started, so reset its schema to register the contributions and rebuild.
     graphql_slice.schema = None
     graphql_slice.register_graphql_contribution_for_extension("count", CountContribution)
+    graphql_slice.register_graphql_contribution_for_extension("agent", AgentContribution)
     await graphql_slice.start()
 
-    await mixed_resource_generator(environment, 1, 6)
+    await mixed_resource_generator(environment, 2, 6)
+    # The same resource ids, at the same versions, in another environment
+    other_environment = await environment_creator(client, project_id=project_default, env_name="other")
+    await mixed_resource_generator(other_environment, 2, 6)
 
-    # Capture the count_stmt the resolver builds and hands to get_connection: None -> full version-aware fallback,
-    # a ResourcePersistentState-only select -> efficient path.
-    captured: list[object] = []
+    # Capture the count_stmt and the statement the resolver hands to get_connection
+    captured: list[tuple[object, str]] = []
     real_get_connection = graphql_schema.get_connection
 
-    async def spy_get_connection(*args: object, **kwargs: object) -> object:
-        captured.append(kwargs.get("count_stmt"))
-        return await real_get_connection(*args, **kwargs)
+    async def spy_get_connection(stmt: Select[models.Resource], **kwargs: object) -> object:
+        captured.append((kwargs.get("count_stmt"), str(stmt.compile(dialect=postgresql.dialect()))))
+        return await real_get_connection(stmt, **kwargs)
 
     monkeypatch.setattr(graphql_schema, "get_connection", spy_get_connection)
 
-    async def is_count_path_efficient(extra_filter: str) -> bool:
+    async def query_resources(extra_filter: str) -> dict[str, object]:
         captured.clear()
         query = """
         {
             resources (filter: {environment: "%s" %s}) {
                 totalCount
-                edges {
-                    node {
-                        resourceId
-                        }
-                    }
+                edges { node { resourceId modelVersion } }
             }
+            resourceIdsByModelVersion (filter: {environment: "%s" %s}) { modelVersion resourceIds }
         }
-        """ % (environment, extra_filter)
+        """ % (environment, extra_filter, environment, extra_filter)
         result = await client.graphql(query=query)
         check_correct_graphql_response(result)
-        assert len(captured) == 1, "expected exactly one resources query"
-        count_stmt = captured[0]
-        return count_stmt is not None
+        return result.result["data"]["data"]
 
-    assert await is_count_path_efficient('agent: {eq: ["agent0"]}')
-    assert await is_count_path_efficient("isOrphan: false")
-    assert not await is_count_path_efficient("purged: false")
-    assert not await is_count_path_efficient("modelVersion: 1")
-    assert not await is_count_path_efficient("atVersion: 1")
+    async def paths_taken(extra_filter: str) -> tuple[bool, bool]:
+        """
+        Return whether the count runs on ResourcePersistentState alone, and whether the resources are matched in a
+        subquery on it.
+        """
+        await query_resources(extra_filter)
+        assert len(captured) == 1, "expected exactly one resources query"
+        count_stmt, stmt = captured[0]
+        return count_stmt is not None, "IN (SELECT unnest((SELECT array_agg(" in stmt and ") IS true" in stmt
+
+    assert await paths_taken('agent: {eq: ["agent0"]}') == (True, False)
+    assert await paths_taken("isOrphan: false") == (True, False)
+    assert await paths_taken('onAgent: "agent0"') == (True, True)
+    assert await paths_taken('onAgent: "agent0" isOrphan: false') == (True, True)
+    assert await paths_taken("purged: false") == (False, False)
+    assert await paths_taken("modelVersion: 1") == (False, False)
+    assert await paths_taken('onAgent: "agent0" modelVersion: 1') == (False, False)
+    assert await paths_taken("atVersion: 1") == (False, False)
+    assert await paths_taken('onAgent: "agent0" atVersion: 1') == (False, False)
+    assert await paths_taken('onAgent: "agent0" managedOnly: true') == (True, False)
+
+    # The extension selects the same resources as core's filter on the agent, at the same versions, and counts them
+    for version_filter in ("", "isOrphan: true", "isOrphan: false"):
+        by_extension = await query_resources(f'onAgent: "agent0" {version_filter}')
+        by_core = await query_resources(f'agent: {{eq: ["agent0"]}} {version_filter}')
+        assert by_extension == by_core
+        assert by_extension["resources"]["edges"]
+        assert by_extension["resources"]["totalCount"] == len(by_extension["resources"]["edges"])
 
 
 async def test_custom_extension_environment_filter(server, client, project_default, caplog):

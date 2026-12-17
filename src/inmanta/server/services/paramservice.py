@@ -26,7 +26,7 @@ from inmanta import data
 from inmanta.const import ParameterSource
 from inmanta.data import InvalidSort
 from inmanta.data.dataview import FactsView, ParameterView
-from inmanta.data.model import Fact, Parameter
+from inmanta.dto.parameter import Fact, Parameter
 from inmanta.protocol import handle, methods, methods_v2
 from inmanta.protocol.common import ReturnValue, attach_warnings
 from inmanta.protocol.exceptions import BadRequest, NotFound
@@ -102,7 +102,7 @@ class ParameterService(protocol.ServerSlice):
     @handle(methods.get_param, param_id="id", env="tid")
     async def get_param(self, env: data.Environment, param_id: str, resource_id: Optional[ResourceIdStr] = None) -> Apireturn:
         if resource_id is None:
-            params = await data.Parameter.get_list(environment=env.id, name=param_id)
+            params = await data.Parameter.get_list(environment=env.id, name=param_id, limit=1)
         else:
             params = await data.Parameter.get_list(environment=env.id, name=param_id, resource_id=resource_id)
 

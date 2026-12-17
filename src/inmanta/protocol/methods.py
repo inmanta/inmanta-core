@@ -20,18 +20,23 @@ Module defining the v1 rest api
 
 import uuid
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
 import inmanta.types
-from inmanta import const, data, resources
+from inmanta import const, resources
 from inmanta.const import ResourceState
-from inmanta.data import model
-from inmanta.data.model import InmantaModule, PipConfig
+from inmanta.dto.code import InmantaModule
+from inmanta.dto.compile import CompileRun
+from inmanta.dto.install import PipConfig
+from inmanta.dto.status import StatusResponse
 from inmanta.protocol import exceptions
 from inmanta.protocol.auth.decorators import auth
 from inmanta.protocol.common import ArgOption
 from inmanta.protocol.decorators import method, typedmethod
 from inmanta.types import JsonType, PrimitiveTypes, ResourceIdStr
+
+if TYPE_CHECKING:
+    from inmanta import data
 
 
 async def convert_environment(env: uuid.UUID, metadata: dict) -> "data.Environment":
@@ -39,6 +44,10 @@ async def convert_environment(env: uuid.UUID, metadata: dict) -> "data.Environme
 
     :meta private:
     """
+    # Imported here rather than at module scope: this getter only ever runs server side, while these method definitions are
+    # also imported by every client, including the compiler.
+    from inmanta import data
+
     metadata[const.INMANTA_URN + "env"] = str(env)
     env = await data.Environment.get_by_id(env)
     if env is None:
@@ -278,15 +287,14 @@ def delete_setting(tid: uuid.UUID, id: str):
     arg_options=ENV_OPTS,
     client_types=[const.ClientType.api, const.ClientType.compiler],
 )
-def create_token(tid: uuid.UUID, client_types: list, idempotent: bool = False):
+def create_token(tid: uuid.UUID, client_types: list):
     """
-    Create or get a new token for the given client types.
+    Create a new token for the given client types. The token is tracked in the token registry and can be listed and
+    revoked.
 
     :param tid: The environment id.
-    :param client_types: The client types for which this token is valid (api, agent, compiler).
-    :param idempotent: Optional. The token should be idempotent, meaning it does not have an expire or issued at set,
-                       so its value will not change, but it cannot be individually revoked. By default a unique token
-                       is created that is tracked in the token registry and can be listed and revoked.
+    :param client_types: The client types for which this token is valid (api, compiler). The client type agent
+                         is refused.
     """
 
 
@@ -523,7 +531,7 @@ def put_version(
     """
     Store a new version of the configuration model
 
-    The version number must be obtained through the reserve_version call
+    The version number must be obtained through the reserve_version call.
 
     :param tid: The id of the environment
     :param version: The version of the configuration model
@@ -537,7 +545,7 @@ def put_version(
     :param module_version_info: Map of (module name, module version) to InmantaModule
     :param project_constraints: String of all the constraints set at the project level (if any) to be enforced during agent
         code install
-
+    :raises BadRequest: When the requires relationships of the resources contain a cycle.
     """
 
 
@@ -618,18 +626,6 @@ def dryrun_report(tid: uuid.UUID, id: uuid.UUID):
 
     :param tid: The id of the environment
     :param id: The version dryrun to report
-    """
-
-
-@method(path="/dryrun/<id>", operation="PUT", agent_server=True, arg_options=ENV_OPTS, client_types=[const.ClientType.agent])
-def dryrun_update(tid: uuid.UUID, id: uuid.UUID, resource: str, changes: dict):
-    """
-    Store dryrun results at the server
-
-    :param tid: The id of the environment
-    :param id: The version dryrun to report
-    :param resource: The id of the resource
-    :param changes: The required changes
     """
 
 
@@ -1046,7 +1042,7 @@ def get_state(tid: uuid.UUID, sid: uuid.UUID, agent: str):
 
 @auth(auth_label=const.CoreAuthorizationLabel.STATUS_READ, read_only=True)
 @typedmethod(path="/serverstatus", operation="GET", client_types=[const.ClientType.api])
-def get_server_status() -> model.StatusResponse:
+def get_server_status() -> StatusResponse:
     """
     Get the status of the server
     """
@@ -1061,7 +1057,7 @@ def get_server_status() -> model.StatusResponse:
     api_version=1,
     envelope_key="queue",
 )
-def get_compile_queue(tid: uuid.UUID) -> list[model.CompileRun]:
+def get_compile_queue(tid: uuid.UUID) -> list[CompileRun]:
     """
     Get the current compiler queue on the server, ordered by increasing `requested` timestamp.
 
