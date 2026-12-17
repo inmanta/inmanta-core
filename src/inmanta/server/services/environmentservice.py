@@ -451,7 +451,7 @@ class EnvironmentService(protocol.ServerSlice):
             parsed_url = urllib.parse.urlsplit(repository)
             if parsed_url.scheme.lower() not in self.allowed_repository_url_schemes or not parsed_url.netloc:
                 raise BadRequest(
-                    f"The repository url {repository} is not allowed. Supported url schemes:"
+                    f"The repository url {repository} has an invalid schema. Supported url schemes:"
                     f" {', '.join(sorted(self.allowed_repository_url_schemes))}."
                 )
             return
