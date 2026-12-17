@@ -785,9 +785,7 @@ class DatabaseStatusChecker:
         :param conn: the connection to use to query the db
         :raises ServerStartFailure: If the versions differ and an index depends on a collation other than C or POSIX.
         """
-        server_version_num = await conn.fetchval("SHOW server_version_num")
-        assert isinstance(server_version_num, str)
-        if int(server_version_num) < 150000:
+        if await PostgreSQLVersion.from_database(conn) < PostgreSQLVersion(150000):
             LOGGER.debug("Skipping the collation version check: PostgreSQL only records collation versions from version 15.")
             return
         record = await conn.fetchrow("""
