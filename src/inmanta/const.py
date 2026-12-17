@@ -278,6 +278,9 @@ EXPORT_META_DATA = "export_metadata"
 META_DATA_COMPILE_STATE = "inmanta:compile:state"
 INMANTA_MT_HEADER = "X-Inmanta-tid"
 
+# Maximum number of results an API call returns
+APILIMIT = 1000
+
 
 class ClientType(str, Enum):
     # api: The method with this client type can be used by external clients like the Web-console, cli or 3rd party services

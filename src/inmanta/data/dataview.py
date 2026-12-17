@@ -28,7 +28,6 @@ from asyncpg import Record
 
 from inmanta import const, data
 from inmanta.data import (
-    APILIMIT,
     Agent,
     AgentOrder,
     CompileReportOrder,
@@ -65,6 +64,7 @@ from inmanta.dto.log import ResourceLog
 from inmanta.dto.paging import PagingBoundaries
 from inmanta.dto.parameter import Fact
 from inmanta.dto.resource import LatestReleasedResource, ResourceHistory
+from inmanta.protocol.common import validate_api_limit
 from inmanta.protocol.exceptions import BadRequest
 from inmanta.protocol.return_value_meta import ReturnValueWithMeta
 from inmanta.resources import Id
@@ -206,7 +206,7 @@ class DataView(FilterValidator, Generic[T_ORDER, T_DTO], ABC):
         :param start: primary boundary value for min bound. If first_id is None, boundary is `> start`.
         :param end: primary boundary value for max bound. If last_id is None, boundary is `< end`.
         """
-        self.limit = self.validate_limit(limit)
+        self.limit = validate_api_limit(limit)
         self.raw_filter = filter or {}
         self.filter: dict[str, QueryFilter] = self.process_filters(filter)
         self.order = order
@@ -464,13 +464,6 @@ class DataView(FilterValidator, Generic[T_ORDER, T_DTO], ABC):
         )
         # TODO: last links
         return links
-
-    def validate_limit(self, limit: Optional[int]) -> int:
-        if limit is None:
-            return APILIMIT
-        if limit > APILIMIT:
-            raise BadRequest(f"limit parameter can not exceed {APILIMIT}, got {limit}.")
-        return limit
 
 
 class ResourceView(DataView[ResourceStatusOrder, dto_resource.LatestReleasedResource]):
