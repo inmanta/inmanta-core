@@ -36,7 +36,7 @@ from inmanta.server import protocol
 from inmanta.server.agentmanager import AgentManager
 from inmanta.server.server import Server
 from inmanta.server.validate_filter import InvalidFilter
-from inmanta.types import Apireturn, JsonType, ResourceIdStr
+from inmanta.types import Apireturn, JsonType, ResourceIdStr, StrictJson
 
 LOGGER = logging.getLogger(__name__)
 
@@ -395,7 +395,7 @@ class ParameterService(protocol.ServerSlice):
         name: str,
         source: ParameterSource,
         value: str,
-        metadata: Optional[Mapping[str, object]] = None,
+        metadata: Optional[Mapping[str, StrictJson]] = None,
         recompile: bool = False,
     ) -> ReturnValue[Parameter]:
         param, warnings = await self._update_and_recompile(env, name, value, source, dict(metadata or {}), recompile)
@@ -412,7 +412,7 @@ class ParameterService(protocol.ServerSlice):
         source: ParameterSource,
         value: str,
         resource_id: str,
-        metadata: Optional[Mapping[str, object]] = None,
+        metadata: Optional[Mapping[str, StrictJson]] = None,
         recompile: bool = False,
         expires: Optional[bool] = True,
     ) -> ReturnValue[Fact]:

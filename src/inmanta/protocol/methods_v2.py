@@ -1320,16 +1320,13 @@ def get_parameters(
     arg_options=methods.ENV_OPTS,
     client_types=[ClientType.api, ClientType.compiler, ClientType.agent],
     api_version=2,
-    # The metadata is an arbitrary JSON object, so it can only be annotated as Mapping[str, object] -- which requires
-    # opting out of strict typing.
-    strict_typing=False,
 )
 def set_parameter(
     tid: uuid.UUID,
     name: str,
     source: ParameterSource,
     value: str,
-    metadata: Optional[Mapping[str, object]] = None,
+    metadata: Optional[Mapping[str, inmanta.types.StrictJson]] = None,
     recompile: bool = False,
 ) -> ReturnValue[Parameter]:
     """
@@ -1397,9 +1394,6 @@ def get_all_facts(
     arg_options=methods.ENV_OPTS,
     client_types=[ClientType.api, ClientType.compiler, ClientType.agent],
     api_version=2,
-    # The metadata is an arbitrary JSON object, so it can only be annotated as Mapping[str, object] -- which requires
-    # opting out of strict typing.
-    strict_typing=False,
 )
 def set_fact(
     tid: uuid.UUID,
@@ -1407,7 +1401,7 @@ def set_fact(
     source: ParameterSource,
     value: str,
     resource_id: str,
-    metadata: Optional[Mapping[str, object]] = None,
+    metadata: Optional[Mapping[str, inmanta.types.StrictJson]] = None,
     recompile: bool = False,
     expires: Optional[bool] = True,
 ) -> ReturnValue[Fact]:

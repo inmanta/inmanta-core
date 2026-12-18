@@ -63,7 +63,7 @@ from inmanta.protocol.return_value_meta import ReturnValueWithMeta
 from inmanta.server import config as opt
 from inmanta.server.config import server_bind_port
 from inmanta.server.protocol import Server, ServerSlice
-from inmanta.types import Apireturn, BaseModel
+from inmanta.types import Apireturn, BaseModel, StrictJson
 from inmanta.util import hash_file, parse_timestamp
 from utils import make_random_file
 
@@ -1934,6 +1934,24 @@ async def test_2277_typedmethod_return_optional(async_finalizer, return_value: o
         assert response.result == {"data": return_value}
     else:
         assert response.code == 400
+
+
+def test_method_strict_json() -> None:
+    """
+    StrictJson is a valid argument type in strict mode, in the body of a request only.
+    """
+
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+    @protocol.typedmethod(path="/testmethod_strict_json", operation="POST", client_types=[const.ClientType.api])
+    def test_method(arg: StrictJson, mapping: Optional[Mapping[str, StrictJson]] = None) -> None:
+        pass
+
+    with pytest.raises(InvalidMethodDefinition, match="Type StrictJson of argument arg is not allowed for GET"):
+
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/testmethod_strict_json_get", operation="GET", client_types=[const.ClientType.api])
+        def test_method2(arg: StrictJson) -> None:
+            pass
 
 
 def test_method_strict_exception_object() -> None:
