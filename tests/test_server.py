@@ -24,7 +24,7 @@ import os
 import sys
 import uuid
 from collections.abc import AsyncIterator, Sequence
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from functools import partial
 
 import pytest
@@ -44,6 +44,7 @@ from inmanta.dto.diff import AttributeStateChange
 from inmanta.dto.install import PipConfig
 from inmanta.dto.log import LogLine
 from inmanta.protocol import Client
+from inmanta.protocol.auth import auth
 from inmanta.resources import Id
 from inmanta.server import SLICE_AGENT_MANAGER, SLICE_ORCHESTRATION, SLICE_SERVER
 from inmanta.server import config as opt
@@ -393,6 +394,18 @@ async def test_get_resource_on_invalid_resource_id(server, client, environment) 
     assert f"{invalid_resource_version_id} is not a valid resource version id" in result.result["message"]
 
 
+async def test_list_versions_limit(client, environment) -> None:
+    """
+    list_versions rejects a limit lower than 1.
+    """
+    result = await client.list_versions(tid=environment, start=0, limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.list_versions(tid=environment, start=0, limit=1)
+    assert result.code == 200
+
+
 async def get_module_code_row_counts(environment: str) -> dict[str, int]:
     """
     The number of rows that each of the tables holding the code of the inmanta modules has for the given environment.
@@ -677,7 +690,7 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
         return
 
     test_token = client_multi._transport_instance.token
-    token = await client_multi.create_token(environment_multi, ["compiler"], idempotent=True)
+    token = await client_multi.create_token(environment_multi, ["compiler"])
     jot = token.result["token"]
 
     assert jot != test_token
@@ -691,8 +704,9 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
     result = await client_multi.list_params(environment_multi)
     assert result.code == 200
 
-    token = await client_multi.create_token(environment_multi, ["agent"], idempotent=True)
-    agent_jot = token.result["token"]
+    # Tokens with the agent client type cannot be created through the API.
+    # Hence we create it directly via the encode_token() method.
+    agent_jot = auth.encode_token([const.ClientType.agent.value], environment_multi)
 
     client_multi._transport_instance.token = agent_jot
     result = await client_multi.list_versions(environment_multi)
@@ -701,7 +715,7 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
 
 async def test_token_without_auth(server, client, environment):
     """Generating a token when auth is not enabled is not allowed"""
-    token = await client.create_token(environment, ["api"], idempotent=True)
+    token = await client.create_token(environment, ["api"])
     assert token.code == 400
 
 
@@ -740,10 +754,7 @@ async def test_resource_action_log(server, client, environment, clienthelper, sn
         parser.parse(f"{parts[0]} {parts[1]}")
 
 
-@pytest.mark.parametrize("tz_aware_timestamp", [True, False])
-async def test_get_param(server, client, environment, tz_aware_timestamp: bool):
-    config.Config.set("server", "tz-aware-timestamps", str(tz_aware_timestamp).lower())
-
+async def test_get_param(server, client, environment):
     metadata = {"key1": "val1", "key2": "val2"}
 
     await client.set_param(environment, "param", ParameterSource.user, "val", "", metadata, False)
@@ -752,17 +763,7 @@ async def test_get_param(server, client, environment, tz_aware_timestamp: bool):
     res = await client.list_params(tid=environment, query={"key1": "val1"})
     assert res.code == 200
 
-    def check_datetime_serialization(timestamp: str, tz_aware_timestamp):
-        """
-        Check that the given timestamp was serialized appropriately according to the server.tz-aware-timestamps option.
-        """
-        expected_format: str = const.TIME_ISOFMT
-        if tz_aware_timestamp:
-            expected_format += "%z"
-        is_aware = datetime.strptime(timestamp, expected_format).tzinfo is not None
-        assert is_aware == tz_aware_timestamp
-
-    check_datetime_serialization(res.result["now"], tz_aware_timestamp)
+    assert datetime.fromisoformat(res.result["now"]).tzinfo is not None
 
     parameters = res.result["parameters"]
     assert len(parameters) == 1
@@ -1093,6 +1094,9 @@ async def test_get_resource_actions(postgresql_client, client, clienthelper, ser
     result = await client.get_resource_actions(tid=environment, first_timestamp=now - timedelta(minutes=1), action_id=action_id)
     assert result.code == 200
     assert len(result.result["data"]) == 3
+    result = await client.get_resource_actions(tid=environment, limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
 
     exclude_changes = [const.Change.nochange.value, const.Change.created.value]
     result = await client.get_resource_actions(tid=environment, exclude_changes=exclude_changes)
@@ -1241,6 +1245,73 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
     response = json.loads(response.body.decode("utf-8"))
     action_ids = [uuid.UUID(resource_action["action_id"]) for resource_action in response["data"]]
     assert action_ids == third_page_action_ids
+
+
+async def test_resource_action_default_limit(postgresql_client, client, clienthelper, environment) -> None:
+    """
+    Without a limit, get_resource_actions and the logs of get_resource return the 1000 newest resource actions.
+    """
+    version = await clienthelper.get_version()
+    resource_id = "std::testing::NullResource[agent1,name=file1]"
+    rvid = f"{resource_id},v={version}"
+    await clienthelper.put_version_simple(
+        resources=[
+            {
+                "id": rvid,
+                "group": "root",
+                "hash": "89bf880a0dc5ffc1156c8d958b4960971370ee6a",
+                "owner": "root",
+                "path": "/tmp/file1",
+                "permissions": 644,
+                "purged": False,
+                "reload": False,
+                "requires": [],
+            }
+        ],
+        version=version,
+    )
+
+    # One action more than the default limit, all newer than the store action of put_version
+    env_id = uuid.UUID(environment)
+    start = datetime.now().astimezone()
+    actions = [
+        data.ResourceAction(
+            environment=env_id,
+            version=version,
+            resource_version_ids=[rvid],
+            action_id=uuid.uuid4(),
+            action=const.ResourceAction.deploy,
+            started=start + timedelta(seconds=i),
+        )
+        for i in range(1001)
+    ]
+    # Unlike ResourceAction.insert, insert_many doesn't link the actions to their resource
+    await data.ResourceAction.insert_many(actions)
+    await postgresql_client.execute(
+        "INSERT INTO public.resourceaction_resource (resource_id, resource_version, environment, resource_action_id)"
+        " SELECT $1, $2, $3, unnest($4::uuid[])",
+        resource_id,
+        version,
+        env_id,
+        [action.action_id for action in actions],
+    )
+    newest_action_ids = {action.action_id for action in actions[1:]}
+
+    result = await client.get_resource_actions(tid=environment)
+    assert result.code == 200
+    assert {uuid.UUID(action["action_id"]) for action in result.result["data"]} == newest_action_ids
+
+    result = await client.get_resource(tid=environment, id=rvid, logs=True)
+    assert result.code == 200
+    assert {uuid.UUID(action["action_id"]) for action in result.result["logs"]} == newest_action_ids
+
+    result = await client.get_resource(tid=environment, id=rvid, logs=True, log_limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.get_resource(tid=environment, id=rvid, logs=True, log_limit=1001)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter can not exceed 1000, got 1001."
 
 
 @pytest.mark.parametrize("no_agent", [True])
@@ -1481,11 +1552,7 @@ async def test_send_deploy_done(server, client, environment, null_agent, caplog,
     assert resource_action["started"] is not None
     assert resource_action["finished"] is not None
 
-    expected_timestamp: str
-    if opt.server_tz_aware_timestamps.get():
-        expected_timestamp = now.astimezone().isoformat(timespec="microseconds")
-    else:
-        expected_timestamp = now.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+    expected_timestamp = now.astimezone().isoformat(timespec="microseconds")
 
     expected_resource_action_messages = [
         {

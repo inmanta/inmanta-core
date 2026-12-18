@@ -75,14 +75,14 @@ def test_basic_install(tmpdir, deactive_venv):
 
     assert not venv1.are_installed(["lorem"])
 
-    venv1.install_from_list(["lorem"])
+    venv1.install_for_config(inmanta.util.parse_requirements(["lorem"]), config=PipConfig(use_system_config=True))
     assert venv1.are_installed(["lorem"])
 
     assert not venv1.are_installed(["dummy-yummy"])
 
     venv1 = env.VirtualEnv(env_dir1)
     venv1.use_virtual_env()
-    venv1.install_from_list(["dummy-yummy"])
+    venv1.install_for_config(inmanta.util.parse_requirements(["dummy-yummy"]), config=PipConfig(use_system_config=True))
     assert venv1.are_installed(["dummy-yummy"])
 
 
@@ -97,7 +97,10 @@ def test_git_based_install(tmpdir: py.path.local, deactive_venv) -> None:
     assert not venv.are_installed([pkg_name])
 
     try:
-        venv.install_from_list([f"{pkg_name}@git+https://github.com/inmanta/{pkg_name}"])
+        venv.install_for_config(
+            inmanta.util.parse_requirements([f"{pkg_name}@git+https://github.com/inmanta/{pkg_name}"]),
+            config=PipConfig(use_system_config=True),
+        )
     except CalledProcessError as ep:
         print(ep.stdout)
         raise
@@ -133,7 +136,7 @@ def test_install_package_already_installed_in_parent_env(tmpdir, deactive_venv):
 
     # test installing a package that is already present in the parent venv
     assert "more-itertools" in parent_installed
-    venv.install_from_list(["more-itertools"])
+    venv.install_for_config(inmanta.util.parse_requirements(["more-itertools"]), config=PipConfig(use_system_config=True))
 
     # site_dir should only contain a sitecustomize.py file that sets up inheritance from the parent venv
     assert not _list_dir(site_dir, ignore=["inmanta-inherit-from-parent-venv.pth", "__pycache__"])
@@ -348,15 +351,16 @@ def test_process_env_install_from_source(
         assert package_name in env.process_env.get_installed_packages(only_editable=True)
 
 
-# v1 plugin loader overrides loader paths so verify that it doesn't interfere with env.process_env installs
-@pytest.mark.parametrize("v1_plugin_loader", [True, False])
+# The agent's plugin loader for code exported by older versions overrides loader paths, so verify that it doesn't
+# interfere with env.process_env installs
+@pytest.mark.parametrize("plugin_module_finder", [True, False])
 @pytest.mark.parametrize("package_name", ["lorem", "more-itertools", "inmanta-module-minimalv2module"])
 @pytest.mark.slowtest
 def test_active_env_get_module_file(
     local_module_package_index: str,
     tmpdir: py.path.local,
     tmpvenv_active: tuple[py.path.local, py.path.local],
-    v1_plugin_loader: bool,
+    plugin_module_finder: bool,
     package_name: str,
 ) -> None:
     """
@@ -386,7 +390,7 @@ def test_active_env_get_module_file(
             del sys.modules[sub]
     importlib.invalidate_caches()
 
-    if v1_plugin_loader:
+    if plugin_module_finder:
         loader.PluginModuleFinder.configure_module_finder([os.path.join(str(tmpdir), "libs")])
 
     assert env.ActiveEnv.get_module_file(module_name) is None

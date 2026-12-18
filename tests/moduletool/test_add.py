@@ -17,7 +17,6 @@ Contact: code@inmanta.com
 """
 
 import os
-import shutil
 from typing import Optional
 
 import py
@@ -27,7 +26,7 @@ import inmanta.util
 from inmanta import env
 from inmanta.command import CLIException
 from inmanta.dto.install import PipConfig
-from inmanta.module import ModuleV1, ModuleV2, ModuleV2Source, Project, ProjectMetadata
+from inmanta.module import ModuleV2, ModuleV2Source, Project, ProjectMetadata
 from inmanta.moduletool import ModuleTool
 from packaging.version import Version
 from utils import PipIndex, module_from_template
@@ -84,22 +83,22 @@ def test_module_add_v2_module_to_project(
     assert pkg_name not in env.process_env.get_installed_packages().keys()
 
     version_constraint = f"{module_name}==1.2.3"
-    ModuleTool().add(module_req=version_constraint, v2=True, override=False)
+    ModuleTool().add(module_req=version_constraint, override=False)
     _assert_project_state(pkg_name=pkg_name, expected_version=Version("1.2.3"), project_requires_constraint=version_constraint)
 
     new_version_constraint = f"{module_name}==1.2.0"
     with pytest.raises(CLIException, match="A dependency on the given module was already defined"):
-        ModuleTool().add(module_req=new_version_constraint, v2=True, override=False)
+        ModuleTool().add(module_req=new_version_constraint, override=False)
     _assert_project_state(pkg_name=pkg_name, expected_version=Version("1.2.3"), project_requires_constraint=version_constraint)
 
-    ModuleTool().add(module_req=new_version_constraint, v2=True, override=True)
+    ModuleTool().add(module_req=new_version_constraint, override=True)
     _assert_project_state(
         pkg_name=pkg_name, expected_version=Version("1.2.0"), project_requires_constraint=new_version_constraint
     )
 
     # Use extra optional
     new_version_constraint = f"{module_name}[optional]==1.2.0"
-    ModuleTool().add(module_req=new_version_constraint, v2=True, override=True)
+    ModuleTool().add(module_req=new_version_constraint, override=True)
     _assert_project_state(
         pkg_name=pkg_name,
         expected_version=Version("1.2.0"),
@@ -126,49 +125,15 @@ def test_module_add_v2_module_to_v2_module(tmpdir: py.path.local, monkeypatch, m
     installed_packages = env.process_env.get_installed_packages()
 
     name_dependent_module = "a_module"
-    ModuleTool().add(module_req="a_module", v2=True, override=False)
+    ModuleTool().add(module_req="a_module", override=False)
     _assert_module_requirements(expected_requirements=[ModuleV2Source.get_package_name_for(name_dependent_module)])
 
     with pytest.raises(CLIException, match="A dependency on the given module was already defined"):
-        ModuleTool().add(module_req=f"{name_dependent_module}==1.1.1", v2=True, override=False)
+        ModuleTool().add(module_req=f"{name_dependent_module}==1.1.1", override=False)
     _assert_module_requirements(expected_requirements=[ModuleV2Source.get_package_name_for(name_dependent_module)])
 
-    ModuleTool().add(module_req=f"{name_dependent_module}==1.1.1", v2=True, override=True)
+    ModuleTool().add(module_req=f"{name_dependent_module}==1.1.1", override=True)
     _assert_module_requirements(expected_requirements=[f"{ModuleV2Source.get_package_name_for(name_dependent_module)}==1.1.1"])
-
-    # Ensure no new packages were installed as a side-effect of `inmanta modules add`
-    assert env.process_env.get_installed_packages() == installed_packages
-
-
-def test_module_add_v2_module_to_v1_module(tmpdir: py.path.local, modules_dir: str, monkeypatch) -> None:
-    """
-    Add a V2 module to a V1 module using the `inmanta module add` command.
-    """
-    original_module_dir = os.path.join(modules_dir, "mod1")
-    module_dir = os.path.join(tmpdir, "mod1")
-    shutil.copytree(original_module_dir, module_dir)
-    requirements_txt_file = os.path.join(module_dir, "requirements.txt")
-    monkeypatch.chdir(module_dir)
-
-    def _assert_module_requirements(expected_requirement: str) -> None:
-        module_v1 = ModuleV1(project=None, path=module_dir)
-        assert module_v1.metadata.requires == []
-        with open(requirements_txt_file, encoding="utf-8") as fd:
-            assert fd.read().strip() == expected_requirement
-
-    assert not os.path.exists(requirements_txt_file)
-    installed_packages = env.process_env.get_installed_packages()
-
-    name_dependent_module = "a_module"
-    ModuleTool().add(module_req=name_dependent_module, v2=True, override=False)
-    _assert_module_requirements(expected_requirement=ModuleV2Source.get_package_name_for(name_dependent_module))
-
-    with pytest.raises(CLIException, match="A dependency on the given module was already defined"):
-        ModuleTool().add(module_req=f"{name_dependent_module}==1.1.1", v2=True, override=False)
-    _assert_module_requirements(expected_requirement=ModuleV2Source.get_package_name_for(name_dependent_module))
-
-    ModuleTool().add(module_req=f"{name_dependent_module}==1.1.1", v2=True, override=True)
-    _assert_module_requirements(expected_requirement=f"{ModuleV2Source.get_package_name_for(name_dependent_module)}==1.1.1")
 
     # Ensure no new packages were installed as a side-effect of `inmanta modules add`
     assert env.process_env.get_installed_packages() == installed_packages
@@ -214,11 +179,11 @@ def test_module_add_preinstalled(
     )
 
     # verify that compatible constraint does not reinstall or update
-    ModuleTool().add(module_req=f"{module_name}~=1.0", v2=True, override=True)
+    ModuleTool().add(module_req=f"{module_name}~=1.0", override=True)
     assert ModuleTool().get_module(module_name).version == Version("1.0.0")
 
     # verify that incompatible constraint reinstalls
-    ModuleTool().add(module_req=f"{module_name}~=2.0", v2=True, override=True)
+    ModuleTool().add(module_req=f"{module_name}~=2.0", override=True)
     assert ModuleTool().get_module(module_name).version == Version("2.0.0")
 
 
@@ -232,9 +197,9 @@ def test_module_add_v2_wrong_name_error(tmpdir: py.path.local, monkeypatch, modu
     monkeypatch.chdir(module_dir)
 
     with pytest.raises(ValueError, match="Invalid Inmanta module requirement: Inmanta module names use '_', not '-'."):
-        ModuleTool().add(module_req="a-module", v2=True, override=False)
+        ModuleTool().add(module_req="a-module", override=False)
 
     with pytest.raises(
         ValueError, match="Invalid Inmanta module requirement: Use the Inmanta module name instead of the Python package name"
     ):
-        ModuleTool().add(module_req="inmanta-module-a-module", v2=True, override=False)
+        ModuleTool().add(module_req="inmanta-module-a-module", override=False)

@@ -195,7 +195,7 @@ class PolicyEngine:
         :param input_data: The input_data for the query.
         :return: The response body of the call to the policy engine or an empty dictionary if the query fails to execute.
         """
-        body: str = json.dumps(input_data, default=util.api_boundary_json_encoder) if input_data is not None else ""
+        body: str = util.to_json(input_data).decode() if input_data is not None else ""
         request = HTTPRequest(
             url=f"http://{self._hostname}/v1/data/policy/{query}",
             method="POST",

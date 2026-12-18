@@ -28,8 +28,6 @@ from asyncpg import Record
 
 from inmanta import const, data
 from inmanta.data import (
-    APILIMIT,
-    PRIMITIVE_SQL_TYPES,
     Agent,
     AgentOrder,
     CompileReportOrder,
@@ -66,10 +64,10 @@ from inmanta.dto.log import ResourceLog
 from inmanta.dto.paging import PagingBoundaries
 from inmanta.dto.parameter import Fact
 from inmanta.dto.resource import LatestReleasedResource, ResourceHistory
+from inmanta.protocol.common import validate_api_limit
 from inmanta.protocol.exceptions import BadRequest
 from inmanta.protocol.return_value_meta import ReturnValueWithMeta
 from inmanta.resources import Id
-from inmanta.server import config as opt
 from inmanta.server.validate_filter import (
     BooleanEqualityFilter,
     BooleanIsNotNullFilter,
@@ -84,7 +82,7 @@ from inmanta.server.validate_filter import (
     InvalidFilter,
     LogLevelFilter,
 )
-from inmanta.types import BaseModel, ResourceIdStr, ResourceVersionIdStr, SimpleTypes
+from inmanta.types import PRIMITIVE_SQL_TYPES, BaseModel, ResourceIdStr, ResourceVersionIdStr, SimpleTypes
 from inmanta.util import datetime_iso_format
 
 T_ORDER = TypeVar("T_ORDER", bound=DatabaseOrderV2)
@@ -208,7 +206,7 @@ class DataView(FilterValidator, Generic[T_ORDER, T_DTO], ABC):
         :param start: primary boundary value for min bound. If first_id is None, boundary is `> start`.
         :param end: primary boundary value for max bound. If last_id is None, boundary is `< end`.
         """
-        self.limit = self.validate_limit(limit)
+        self.limit = validate_api_limit(limit)
         self.raw_filter = filter or {}
         self.filter: dict[str, QueryFilter] = self.process_filters(filter)
         self.order = order
@@ -428,7 +426,7 @@ class DataView(FilterValidator, Generic[T_ORDER, T_DTO], ABC):
             if isinstance(value, datetime):
                 # Accross API boundaries, all naive datetime instances are assumed UTC.
                 # Returns ISO timestamp.
-                return datetime_iso_format(value, tz_aware=opt.server_tz_aware_timestamps.get())
+                return datetime_iso_format(value)
             return str(value)
 
         def make_link(**args: Optional[Union[str, int, UUID, datetime]]) -> str:
@@ -466,13 +464,6 @@ class DataView(FilterValidator, Generic[T_ORDER, T_DTO], ABC):
         )
         # TODO: last links
         return links
-
-    def validate_limit(self, limit: Optional[int]) -> int:
-        if limit is None:
-            return APILIMIT
-        if limit > APILIMIT:
-            raise BadRequest(f"limit parameter can not exceed {APILIMIT}, got {limit}.")
-        return limit
 
 
 class ResourceView(DataView[ResourceStatusOrder, dto_resource.LatestReleasedResource]):
@@ -1239,12 +1230,14 @@ class DiscoveredResourceView(DataView[DiscoveredResourceOrder, dto_discovery.Dis
         start: Optional[str] = None,
         end: Optional[str] = None,
         filter: Optional[Mapping[str, Sequence[str]]] = None,
+        first_id: Optional[str] = None,
+        last_id: Optional[str] = None,
     ) -> None:
         super().__init__(
             order=DiscoveredResourceOrder.parse_from_string(sort),
             limit=limit,
-            first_id=None,
-            last_id=None,
+            first_id=first_id,
+            last_id=last_id,
             start=start,
             end=end,
             filter=filter,

@@ -95,15 +95,6 @@ class NonDeployingResourceState(str, Enum):
     non_compliant = ResourceState.non_compliant.value
 
 
-class DeprecatedResourceState(str, Enum):
-    """
-    Deprecated resource states kept for backwards compatibility.
-    """
-
-    # deprecated in iso5
-    processing_events = "processing_events"
-
-
 """
 The following consts are considered to be part of the stable API.
 Modifying them may break some libraries:
@@ -287,6 +278,9 @@ EXPORT_META_DATA = "export_metadata"
 META_DATA_COMPILE_STATE = "inmanta:compile:state"
 INMANTA_MT_HEADER = "X-Inmanta-tid"
 
+# Maximum number of results an API call returns
+APILIMIT = 1000
+
 
 class ClientType(str, Enum):
     # api: The method with this client type can be used by external clients like the Web-console, cli or 3rd party services
@@ -332,11 +326,6 @@ PLUGINS_PACKAGE = "inmanta_plugins"
 # The packaging files of a V2 module, at the root of its python package tree
 SETUP_CFG_FILE = "setup.cfg"
 PYPROJECT_TOML_FILE = "pyproject.toml"
-# The pyproject.toml every V2 module ships. A V1 module has none of its own, so it gets this one, to build the same way.
-MODULE_PYPROJECT_TOML: bytes = b"""[build-system]
-requires = ["setuptools>=70.1"]
-build-backend = "setuptools.build_meta"
-"""
 
 # namespace in which extensions are discovered
 EXTENSION_NAMESPACE = "inmanta_ext"

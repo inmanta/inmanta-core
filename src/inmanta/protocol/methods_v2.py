@@ -346,20 +346,16 @@ def environment_clear(id: uuid.UUID) -> None:
     client_types=[ClientType.api, ClientType.compiler],
     api_version=2,
 )
-def environment_create_token(
-    tid: uuid.UUID, client_types: Sequence[str], idempotent: bool = False, expire: int | None = None
-) -> str:
+def environment_create_token(tid: uuid.UUID, client_types: Sequence[str], expire: int | None = None) -> str:
     """
-    Create or get a new token for the given client types. Tokens generated with this call are scoped to the current
-    environment.
+    Create a new token for the given client types. Tokens generated with this call are scoped to the current
+    environment, are tracked in the token registry and can be listed and revoked.
 
     :param tid: The environment id
-    :param client_types: The client types for which this token is valid (api, agent, compiler)
-    :param idempotent: The token should be idempotent, such tokens do not have an expire or issued at set so their
-                       value will not change, but they cannot be individually revoked. By default a unique token is
-                       created that is tracked in the token registry and can be listed and revoked.
+    :param client_types: The client types for which this token is valid (api, compiler). The client type agent
+                         is refused.
     :param expire: The lifetime of the token in seconds. When not set, the expiry configured on the signing
-                   configuration applies, if any. Cannot be combined with an idempotent token, which never expires.
+                   configuration applies, if any.
     """
 
 
@@ -373,10 +369,8 @@ def environment_create_token(
 )
 def environment_token_list(tid: uuid.UUID) -> list[Token]:
     """
-    List the registered, revocable tokens for an environment. Only non-idempotent tokens are tracked in
-    the registry; idempotent (reproducible) tokens are not listed. Expired and revoked tokens remain
-    listed for auditing until they are cleaned up, as configured by
-    :inmanta.config:option:`server.token-retention`.
+    List the registered, revocable tokens for an environment. Expired and revoked tokens remain listed for auditing
+    until they are cleaned up, as configured by :inmanta.config:option:`server.token-retention`.
 
     :param tid: The id of the environment.
     """
@@ -746,7 +740,7 @@ def get_resource_actions(
     attribute: Optional[str] = None,
     attribute_value: Optional[str] = None,
     log_severity: Optional[str] = None,
-    limit: Optional[int] = 0,
+    limit: Optional[int] = None,
     action_id: Optional[uuid.UUID] = None,
     first_timestamp: Optional[datetime.datetime] = None,
     last_timestamp: Optional[datetime.datetime] = None,
@@ -761,7 +755,8 @@ def get_resource_actions(
     :param attribute: Attribute name used for filtering
     :param attribute_value: Attribute value used for filtering. Attribute and attribute value should be supplied together.
     :param log_severity: Only include ResourceActions which have a log message with this severity.
-    :param limit: Limit the number of resource actions included in the response, up to 1000
+    :param limit: Limit the number of resource actions included in the response, between 1 and 1000.
+            If None, a default limit (set to 1000) is applied.
     :param action_id: Start the query from this action_id.
             To be used in combination with either the first or last timestamp.
     :param first_timestamp: Limit the results to resource actions that started later
@@ -772,7 +767,7 @@ def get_resource_actions(
     :param exclude_changes: only return ResourceActions where the change type is different from the one in this list.
     :return: The list of matching Resource Actions.
             The order is ascending if first_timestamp is provided, otherwise descending.
-            If a limit is specified, also return links to the next and previous pages.
+            Also returns links to the next and previous pages.
             The "next" page refers to actions that started earlier, while the "prev" page refers to actions that started later.
 
 
@@ -1452,7 +1447,8 @@ def deploy_filtered(
         values as their GraphQL names). Omitted selects all resources; a malformed filter is rejected with a 400.
     :param agent_trigger_method: Incremental deploy (only non-compliant matches) or full deploy/repair (all matches).
     :return: The resource ids that matched and were scheduled for deploy.
-    :raise BadRequest: The filter sets `modelVersion` or `isOrphan: true` (a deploy acts on the current desired state).
+    :raise BadRequest: The filter sets `modelVersion`, `isOrphan: true` or another filter that selects a model version.
+        A deploy acts on the current desired state, which it selects by setting `isOrphan: false`.
     :raise Conflict: The environment is halted.
     :raise ServiceUnavailable: The scheduler for this environment could not be reached.
     """
@@ -1956,6 +1952,8 @@ def discovered_resources_get_batch(
     end: Optional[str] = None,
     sort: str = "discovered_resource_id.asc",
     filter: Optional[Mapping[str, Sequence[str]]] = None,
+    first_id: Optional[ResourceIdStr] = None,
+    last_id: Optional[ResourceIdStr] = None,
 ) -> list[DiscoveredResourceOutput]:
     """
     Get a list of discovered resources.
@@ -1986,6 +1984,10 @@ def discovered_resources_get_batch(
             - filter.resource_type: filter by resource type.
             - filter.agent: filter by agent.
             - filter.resource_id_value: filter by resource id value.
+    :param first_id: The discovered resource id to use as a continuation token for paging, in combination with the 'start'
+            value, because the order by column might contain non-unique values
+    :param last_id: The discovered resource id to use as a continuation token for paging, in combination with the 'end'
+            value, because the order by column might contain non-unique values
 
     :return: A list of all matching released resources
     :raise NotFound: This exception is raised when the referenced environment is not found
