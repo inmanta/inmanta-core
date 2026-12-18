@@ -42,7 +42,7 @@ Metadata API endpoints
 Every API endpoint on the server is annotated with the following authorization-related metadata:
 
 * **client_types**: The client types for which the API endpoint is intended (api, agent or compiler).
-* **auth_label**: API endpoints that manipulate/inspect similar data are grouped together by applying the same label to them. This property indicates the label of the endpoint. The labels can be used to define shorter and better structured access policies.
+* **auth_label**: API endpoints that manipulate/inspect similar data are grouped together by applying the same label to them. This property indicates the label of the endpoint. The labels can be used to define shorter and better structured access policies. The endpoints used for the communication between the server and the agents/scheduler have the label ``internal_api``. These endpoints are not intended to be called by end-users.
 * **read_only**: A boolean value that indicates whether the API endpoint is read-only or not.
 * **environment_param**: The parameter in the API request that contains the ID of the environment on which the API call is executed. Or null, if the API endpoint is environment independent.
 

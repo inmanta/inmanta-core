@@ -116,23 +116,31 @@ async def server_with_test_slice(
     def support_archive_method() -> None:  # NOQA
         pass
 
+    # An environment-independent, read-only endpoint that carries the internal_api label,
+    # mimicking the endpoints used for the communication between the server and the agents/scheduler.
+    @decorators.auth(auth_label=const.CoreAuthorizationLabel.INTERNAL_API, read_only=True)
+    @typedmethod(path="/internal-api", operation="GET", client_types=[const.ClientType.api])
+    def internal_api_method() -> None:  # NOQA
+        pass
+
     @decorators.auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
     @typedmethod(path="/enforce-auth-disabled", operation="GET", client_types=[const.ClientType.api], enforce_auth=False)
     def enforce_auth_disabled_method() -> None:  # NOQA
         pass
 
-    async def _idempotent_getter(val: uuid.UUID, metadata: dict) -> uuid.UUID:
-        """
-        Getter that can be passed to the ArgOption constructor that doesn't alter the value.
-        """
-        return val
+    @decorators.auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+    @typedmethod(
+        path="/env-scoped-tokens-allowed", operation="GET", client_types=[const.ClientType.api], allow_env_scoped_tokens=True
+    )
+    def env_scoped_tokens_allowed_method() -> None:  # NOQA
+        pass
 
-    @decorators.auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+    @decorators.auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False, environment_param="tid")
     @typedmethod(
         path="/method-with-call-context",
         operation="GET",
         client_types=[const.ClientType.api],
-        arg_options={"tid": common.ArgOption(header=const.INMANTA_MT_HEADER, reply_header=True, getter=_idempotent_getter)},
+        arg_options={"tid": common.ArgOption(header=const.INMANTA_MT_HEADER, reply_header=True)},
     )
     def call_context_method(tid: uuid.UUID, arg1: uuid.UUID, arg2: str) -> None:  # NOQA
         pass
@@ -158,8 +166,16 @@ async def server_with_test_slice(
         async def handle_support_archive_method(self) -> None:  # NOQA
             return
 
+        @handle(internal_api_method)
+        async def handle_internal_api_method(self) -> None:  # NOQA
+            return
+
         @handle(enforce_auth_disabled_method)
         async def handle_enforce_auth_disabled(self) -> None:  # NOQA
+            return
+
+        @handle(env_scoped_tokens_allowed_method)
+        async def handle_env_scoped_tokens_allowed_method(self) -> None:  # NOQA
             return
 
         @handle(call_context_method, test="arg1")
@@ -332,6 +348,38 @@ async def test_default_policy_support_archive(
 
 @pytest.mark.parametrize(
     "access_policy",
+    [
+        utils.read_file(
+            os.path.join(os.path.dirname(__file__), "..", "..", "src", "inmanta", "protocol", "auth", "default_policy.rego")
+        )
+    ],
+)
+@pytest.mark.parametrize(
+    "env_to_role_dct, is_admin, expected_return_code",
+    [
+        ({"11111111-1111-1111-1111-111111111111": ["read-only"]}, False, 403),
+        ({"11111111-1111-1111-1111-111111111111": ["environment-expert-admin"]}, False, 403),
+        ({}, True, 200),
+    ],
+)
+async def test_default_policy_internal_api(
+    init_dataclasses_and_load_schema,
+    server_with_test_slice: protocol.Server,
+    env_to_role_dct: dict[str, list[str]],
+    is_admin: bool,
+    expected_return_code: int,
+) -> None:
+    """
+    Verify that the default policy only allows global admins to call the environment-independent,
+    read-only endpoints that have the internal_api label.
+    """
+    client = utils.get_auth_client(env_to_role_dct=env_to_role_dct, is_admin=is_admin)
+    result = await client.internal_api_method()
+    assert result.code == expected_return_code
+
+
+@pytest.mark.parametrize(
+    "access_policy",
     ["""
         package policy
 
@@ -404,6 +452,74 @@ async def test_authorization_providers(
             assert result.code == 403
         case _:
             raise Exception(f"Unknown authorization_provider: {authorization_provider.value}")
+
+
+TOKEN_ENVIRONMENT_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
+OTHER_ENVIRONMENT_ID = uuid.UUID("22222222-2222-2222-2222-222222222222")
+
+
+@pytest.mark.parametrize("authorization_provider", [server_config.AuthorizationProviderName.legacy])
+@pytest.mark.parametrize(
+    "method_name, call_kwargs, expected_return_code",
+    [
+        # Environment provided as a regular parameter
+        ("environment_scoped_method", {"env": TOKEN_ENVIRONMENT_ID}, 200),
+        ("environment_scoped_method", {"env": OTHER_ENVIRONMENT_ID}, 403),
+        # Environment provided as a header parameter
+        ("call_context_method", {"tid": TOKEN_ENVIRONMENT_ID, "arg1": uuid.uuid4(), "arg2": "test"}, 200),
+        ("call_context_method", {"tid": OTHER_ENVIRONMENT_ID, "arg1": uuid.uuid4(), "arg2": "test"}, 403),
+        # Environment-independent endpoint
+        ("read_only_method", {}, 403),
+        # Environment-independent endpoint that allows environment-scoped tokens
+        ("env_scoped_tokens_allowed_method", {}, 200),
+    ],
+)
+async def test_legacy_provider_environment_scoped_token(
+    server_with_test_slice: protocol.Server, method_name: str, call_kwargs: dict[str, object], expected_return_code: int
+) -> None:
+    """
+    Verify that the legacy authorization provider uses the environment_param of the @auth annotation
+    to determine whether an environment-scoped token is allowed to call an API endpoint.
+    """
+    token = auth.encode_token(client_types=[const.ClientType.api.value], environment=str(TOKEN_ENVIRONMENT_ID), expire=None)
+    config.Config.set("client_rest_transport", "token", token)
+    client = Client("client")
+    result = await getattr(client, method_name)(**call_kwargs)
+    assert result.code == expected_return_code
+
+
+@pytest.mark.parametrize("enable_auth", [True])
+@pytest.mark.parametrize("authorization_provider", [server_config.AuthorizationProviderName.legacy])
+@pytest.mark.parametrize(
+    "method_name, environment_arg_name, use_token_environment, expected_return_code",
+    [
+        ("is_compiling", "id", True, 204),
+        ("is_compiling", "id", False, 403),
+        ("list_agent_processes", "environment", True, 200),
+        ("list_agent_processes", "environment", False, 403),
+        ("list_agent_processes", None, None, 403),
+    ],
+)
+async def test_legacy_provider_environment_scoped_token_core_endpoints(
+    server: protocol.Server,
+    environment: str,
+    method_name: str,
+    environment_arg_name: str | None,
+    use_token_environment: bool | None,
+    expected_return_code: int,
+) -> None:
+    """
+    Verify that the legacy authorization provider allows an environment-scoped token to call core API endpoints
+    on the environment the token is scoped to, and denies the call on another environment or on all environments.
+    """
+    token = auth.encode_token(client_types=[const.ClientType.api.value], environment=environment, expire=None)
+    config.Config.set("client_rest_transport", "token", token)
+    client = Client("client")
+    call_kwargs = {}
+    if environment_arg_name is not None:
+        call_kwargs[environment_arg_name] = environment if use_token_environment else OTHER_ENVIRONMENT_ID
+    result = await getattr(client, method_name)(**call_kwargs)
+    assert result.code == expected_return_code
 
 
 async def test_input_for_policy_engine(server_with_test_slice: protocol.Server, monkeypatch) -> None:
@@ -523,7 +639,6 @@ async def test_authorize_request_custom_handler(server_with_test_slice: protocol
     await authorization_provider.authorize_request_custom_handler(
         auth_token=encode_and_decode_token([const.ClientType.compiler]),
         method_properties=method_properties,
-        metadata={},
         call_args_dct={},
     )
     assert policy_engine_input is None, "Service tokens should not be evaluated against the access policy."
@@ -534,7 +649,6 @@ async def test_authorize_request_custom_handler(server_with_test_slice: protocol
         await authorization_provider.authorize_request_custom_handler(
             auth_token=encode_and_decode_token([const.ClientType.api]),
             method_properties=method_properties,
-            metadata={},
             call_args_dct={"key": "value"},
         )
     assert policy_engine_input is not None
@@ -592,13 +706,24 @@ async def test_policy_engine_data() -> None:
     assert read_write_method_metadata["environment_param"] == "tid"
 
 
-async def test_missing_auth_annotation() -> None:
+@pytest.mark.parametrize(
+    "method_kwargs",
+    [
+        {},
+        {"agent_server": True},
+        {"server_agent": True, "enforce_auth": False, "client_types": []},
+        {"client_types": [const.ClientType.agent]},
+        {"client_types": [const.ClientType.compiler]},
+        {"client_types": [const.ClientType.agent, const.ClientType.compiler]},
+    ],
+)
+async def test_missing_auth_annotation(method_kwargs: dict[str, object]) -> None:
     """
     Ensure that the validation logic of the server raises an Exception if an API endpoint
-    is missing an @auth annotation.
+    is missing an @auth annotation, including the endpoints for machine-to-machine communication.
     """
 
-    @method(path="/test/<id>", operation="GET")
+    @method(path="/test/<id>", operation="GET", **method_kwargs)
     def missing_auth_annotation(id: str):
         pass
 
@@ -606,35 +731,6 @@ async def test_missing_auth_annotation() -> None:
         protocol.Server()._validate()
 
     assert "API endpoint missing_auth_annotation is missing an @auth annotation." in str(excinfo.value)
-
-
-async def test_auth_annotation_not_required() -> None:
-    """
-    Verify that no exception is raised if the @auth annotation is missing on endpoints for machine-to-machine
-    communication.
-    """
-
-    @method(path="/test1/<id>", agent_server=True, operation="GET")
-    def method_1(id: str):
-        pass
-
-    @method(path="/test2/<id>", client_types=[const.ClientType.agent], operation="GET")
-    def method_2(id: str):
-        pass
-
-    @method(path="/test3/<id>", client_types=[const.ClientType.compiler], operation="GET")
-    def method_3(id: str):
-        pass
-
-    @method(
-        path="/test4/<id>",
-        client_types=[const.ClientType.agent, const.ClientType.compiler],
-        operation="GET",
-    )
-    def method_4(id: str):
-        pass
-
-    protocol.Server()._validate()
 
 
 async def test_provide_token_as_parameter(server: protocol.Server, client) -> None:

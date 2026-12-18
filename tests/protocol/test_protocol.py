@@ -341,9 +341,9 @@ async def test_call_arguments_defaults():
     assert call.call_args["value"] == 10
 
 
-async def test_call_arguments_policy_engine_call_args():
+async def test_call_arguments_api_call_args():
     """
-    The policy engine input names header arguments after their header and shares the argument values with the call
+    The API call arguments name header arguments after their header and share the argument values with the call
     arguments instead of copying them, because a request body can be large.
     """
 
@@ -375,11 +375,11 @@ async def test_call_arguments_policy_engine_call_args():
     )
     await call.process()
 
-    assert call.policy_engine_call_args == {
+    assert call.api_call_args == {
         "X-Inmanta-Header-Param": "header_value",
         "items": [{"name": "a"}, {"name": "b"}],
     }
-    assert call.policy_engine_call_args["items"] is call.call_args["items"]
+    assert call.api_call_args["items"] is call.call_args["items"]
 
 
 @pytest.mark.parametrize(

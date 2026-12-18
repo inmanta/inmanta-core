@@ -62,15 +62,13 @@ class AuthorizationProvider(ABC):
         await self._do_authorize_request(
             call_arguments.auth_token,
             call_arguments.method_properties,
-            call_arguments.metadata,
-            call_arguments.policy_engine_call_args,
+            call_arguments.api_call_args,
         )
 
     async def authorize_request_custom_handler(
         self,
         auth_token: auth.claim_type,
         method_properties: common.MethodProperties,
-        metadata: dict[str, object],
         call_args_dct: dict[str, object],
     ) -> None:
         """
@@ -80,14 +78,13 @@ class AuthorizationProvider(ABC):
         if not self.running:
             raise Exception("Authorization provider was not started.")
 
-        await self._do_authorize_request(auth_token, method_properties, metadata=metadata, call_args_dct=call_args_dct)
+        await self._do_authorize_request(auth_token, method_properties, call_args_dct=call_args_dct)
 
     @abstractmethod
     async def _do_authorize_request(
         self,
         auth_token: auth.claim_type | None,
         method_properties: common.MethodProperties,
-        metadata: dict[str, object],
         call_args_dct: dict[str, object],
     ) -> None:
         """
@@ -124,7 +121,6 @@ class LegacyAuthorizationProvider(AuthorizationProvider):
         self,
         auth_token: auth.claim_type | None,
         method_properties: common.MethodProperties,
-        metadata: dict[str, object],
         call_args_dct: dict[str, object],
     ) -> None:
         if auth_token is None:
@@ -136,13 +132,11 @@ class LegacyAuthorizationProvider(AuthorizationProvider):
         # Enforce environment restrictions
         env_key: str = const.INMANTA_URN + "env"
         if env_key in auth_token:
-            if env_key not in metadata:
-                if method_properties.allow_env_scoped_tokens:
-                    return
-                else:
+            requested_environment = self._get_requested_environment(method_properties, call_args_dct)
+            if requested_environment is None:
+                if not method_properties.allow_env_scoped_tokens:
                     raise exceptions.Forbidden("The authorization token is scoped to a specific environment.")
-
-            if metadata[env_key] != "all" and auth_token[env_key] != metadata[env_key]:
+            elif auth_token[env_key] != requested_environment:
                 raise exceptions.Forbidden("The authorization token is not valid for the requested environment.")
 
         # Enforce client_types restrictions
@@ -152,6 +146,21 @@ class LegacyAuthorizationProvider(AuthorizationProvider):
                 "The authorization token does not have a valid client type for this call."
                 + f" ({auth_token[ct_key]} provided, {method_properties.client_types} expected)"
             )
+
+    def _get_requested_environment(
+        self, method_properties: common.MethodProperties, call_args_dct: dict[str, object]
+    ) -> str | None:
+        """
+        Return the id of the environment the API call acts on, as indicated by the environment_param
+        of the @auth annotation, or None if the API call doesn't act on a specific environment.
+
+        :param call_args_dct: The call arguments as they appear on the API.
+        """
+        auth_metadata = method_properties.authorization_metadata
+        if auth_metadata is None or auth_metadata.environment_param is None:
+            return None
+        environment = call_args_dct.get(method_properties.get_api_argument_name(auth_metadata.environment_param))
+        return str(environment) if environment is not None else None
 
 
 class PolicyEngineAuthorizationProvider(AuthorizationProvider):
@@ -179,7 +188,6 @@ class PolicyEngineAuthorizationProvider(AuthorizationProvider):
         self,
         auth_token: auth.claim_type | None,
         method_properties: common.MethodProperties,
-        metadata: dict[str, object],
         call_args_dct: dict[str, object],
     ) -> None:
         if method_properties.function == methods_v2.login:
@@ -193,9 +201,7 @@ class PolicyEngineAuthorizationProvider(AuthorizationProvider):
             raise exceptions.UnauthorizedException()
         if auth.is_service_token(auth_token):
             # Service (machine-to-machine) requests always use the legacy provider.
-            await self._legacy_authorization_provider._do_authorize_request(
-                auth_token, method_properties, metadata, call_args_dct
-            )
+            await self._legacy_authorization_provider._do_authorize_request(auth_token, method_properties, call_args_dct)
         else:
             input_data = self._get_input_for_policy_engine(auth_token, method_properties, call_args_dct)
             if not await self._policy_engine.does_satisfy_access_policy(input_data):
