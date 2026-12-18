@@ -684,6 +684,14 @@ async def test_paging_param_validation(server, client, env_with_resources):
     result = await client.resource_list(env_with_resources.id, limit=2, first_id="1234", last_id="5678")
     assert result.code == 400
 
+    result = await client.resource_list(env_with_resources.id, limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.resource_list(env_with_resources.id, limit=-1)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got -1."
+
 
 async def test_deploy_summary(server, client, env_with_resources):
     """Test querying the deployment summary of resources."""

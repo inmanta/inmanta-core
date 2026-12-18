@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Type
 
 from inmanta.resources import Resource
 from inmanta.stable_api import stable_api
+from inmanta.warnings import warn_deprecated_parameter
 
 if TYPE_CHECKING:
     from inmanta.agent.executor import AgentInstance
@@ -95,6 +96,64 @@ class CacheItem:
             # Refreshing on access is disabled on the CacheItem.
             return
         self.expiry_time = min(now + self.refresh_after_access, self.after_creation_expiry_time)
+
+
+def get_retention_policy(
+    for_version: Optional[bool],
+    timeout: Optional[int],
+    evict_after_last_access: float,
+    evict_after_creation: float,
+) -> tuple[float, float]:
+    """
+    This function is a backwards compatibility layer to compute a "new-style" retention policy (i.e. that is using
+    evict_after_last_access and/or evict_after_creation semantics) from the parameters of the `get_or_else` method.
+
+    :param for_version: Compatibility rules for this deprecated parameter:
+        If passed and True, entries will expire <evict_after_last_access>s after their last access (60s default)
+        If passed and False, entries will expire a certain number of seconds after entering the cache. This time
+        is either <evict_after_creation>, <timeout> or a default of 5000s, whichever is set, inspected in this order.
+    :param timeout: Compatibility rules for this deprecated parameter:
+        If `for_version=False` and the new-style parameter `evict_after_creation` is not set, this parameter
+        controls the expiry time (in seconds) of entries after entering the cache.
+        If `for_version` is not set, this parameter is an alias for the new-style parameter `evict_after_creation`.
+        (If both are set, the new-style parameter `evict_after_creation` has precedence)
+    :param evict_after_last_access: This cache item will be considered stale this number of seconds after
+        it was last accessed.
+    :param evict_after_creation: This cache item will be considered stale this number of seconds after
+        entering the cache.
+    """
+    _evict_after_last_access: float
+    _evict_after_creation: float
+
+    # Legacy `for_version` parameter is used, compute
+    # evict_after_last_access and evict_after_creation
+    if for_version is not None:
+        if for_version:
+            _evict_after_creation = 0.0
+            _evict_after_last_access = evict_after_last_access if evict_after_last_access > 0 else 60.0
+        else:
+            _evict_after_last_access = 0.0
+            if evict_after_creation > 0:
+                _evict_after_creation = evict_after_creation
+            elif timeout and timeout > 0:
+                _evict_after_creation = timeout
+            else:
+                _evict_after_creation = 5000.0
+
+    else:
+        _evict_after_last_access = evict_after_last_access
+        _evict_after_creation = evict_after_creation
+
+        # Set default retention policy if both params are <= 0
+        if _evict_after_creation <= 0 and _evict_after_last_access <= 0:
+            if timeout and timeout > 0:
+                # Use legacy parameter timeout if it is set.
+                _evict_after_creation = timeout
+            else:
+                # keep entries alive in the cache for 60s after their last usage by default.
+                _evict_after_last_access = 60.0
+
+    return _evict_after_last_access, _evict_after_creation
 
 
 @stable_api
@@ -311,63 +370,12 @@ class AgentCache:
             entering the cache.
 
         """
-
-        def _get_retention_policy(
-            for_version: Optional[bool],
-            timeout: Optional[int],
-            evict_after_last_access: float,
-            evict_after_creation: float,
-        ) -> tuple[float, float]:
-            """
-            This method is a backwards compatibility layer to compute a "new-style" retention policy (i.e. that is using
-            evict_after_last_access and/or evict_after_creation semantics) from the parameters of the `get_or_else` method.
-
-            :param for_version: Compatibility rules for this deprecated parameter:
-                If passed and True, entries will expire <evict_after_last_access>s after their last access (60s default)
-                If passed and False, entries will expire a certain number of seconds after entering the cache. This time
-                is either <evict_after_creation>, <timeout> or a default of 5000s, whichever is set, inspected in this order.
-            :param timeout: Compatibility rules for this deprecated parameter:
-                If `for_version=False` and the new-style parameter `evict_after_creation` is not set, this parameter
-                controls the expiry time (in seconds) of entries after entering the cache.
-                If `for_version` is not set, this parameter is an alias for the new-style parameter `evict_after_creation`.
-                (If both are set, the new-style parameter `evict_after_creation` has precedence)
-            :param evict_after_last_access: This cache item will be considered stale this number of seconds after
-                it was last accessed.
-            :param evict_after_creation: This cache item will be considered stale this number of seconds after
-                entering the cache.
-            """
-            _evict_after_last_access: float
-            _evict_after_creation: float
-
-            # Legacy `for_version` parameter is used, compute
-            # evict_after_last_access and evict_after_creation
-            if for_version is not None:
-                if for_version:
-                    _evict_after_creation = 0.0
-                    _evict_after_last_access = evict_after_last_access if evict_after_last_access > 0 else 60.0
-                else:
-                    _evict_after_last_access = 0.0
-                    if evict_after_creation > 0:
-                        _evict_after_creation = evict_after_creation
-                    elif timeout and timeout > 0:
-                        _evict_after_creation = timeout
-                    else:
-                        _evict_after_creation = 5000.0
-
-            else:
-                _evict_after_last_access = evict_after_last_access
-                _evict_after_creation = evict_after_creation
-
-                # Set default retention policy if both params are <= 0
-                if _evict_after_creation <= 0 and _evict_after_last_access <= 0:
-                    if timeout and timeout > 0:
-                        # Use legacy parameter timeout if it is set.
-                        _evict_after_creation = timeout
-                    else:
-                        # keep entries alive in the cache for 60s after their last usage by default.
-                        _evict_after_last_access = 60.0
-
-            return _evict_after_last_access, _evict_after_creation
+        if for_version is not None:
+            warn_deprecated_parameter(
+                "AgentCache.get_or_else", "for_version", "evict_after_creation or evict_after_last_access"
+            )
+        if timeout is not None:
+            warn_deprecated_parameter("AgentCache.get_or_else", "timeout", "evict_after_creation")
 
         acceptable = {"resource"}
         args = {k: v for k, v in kwargs.items() if k in acceptable and k not in ignore}
@@ -389,7 +397,7 @@ class AgentCache:
                 except KeyError:
                     value = function(**kwargs)
                     if cache_none or value is not None:
-                        _evict_after_last_access, _evict_after_creation = _get_retention_policy(
+                        _evict_after_last_access, _evict_after_creation = get_retention_policy(
                             for_version=for_version,
                             timeout=timeout,
                             evict_after_last_access=evict_after_last_access,
