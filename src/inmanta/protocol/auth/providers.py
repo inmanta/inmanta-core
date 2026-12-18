@@ -132,11 +132,11 @@ class LegacyAuthorizationProvider(AuthorizationProvider):
         # Enforce environment restrictions
         env_key: str = const.INMANTA_URN + "env"
         if env_key in auth_token:
-            requested_environment = self._get_requested_environment(method_properties, call_args_dct)
-            if requested_environment is None:
+            requested_environments = self._get_requested_environments(method_properties, call_args_dct)
+            if not requested_environments:
                 if not method_properties.allow_env_scoped_tokens:
                     raise exceptions.Forbidden("The authorization token is scoped to a specific environment.")
-            elif auth_token[env_key] != requested_environment:
+            elif requested_environments != {auth_token[env_key]}:
                 raise exceptions.Forbidden("The authorization token is not valid for the requested environment.")
 
         # Enforce client_types restrictions
@@ -147,20 +147,23 @@ class LegacyAuthorizationProvider(AuthorizationProvider):
                 + f" ({auth_token[ct_key]} provided, {method_properties.client_types} expected)"
             )
 
-    def _get_requested_environment(
+    def _get_requested_environments(
         self, method_properties: common.MethodProperties, call_args_dct: dict[str, object]
-    ) -> str | None:
+    ) -> set[str]:
         """
-        Return the id of the environment the API call acts on, as indicated by the environment_param
-        of the @auth annotation, or None if the API call doesn't act on a specific environment.
+        Return the ids of the environments provided in the parameters indicated by the environment_param
+        of the @auth annotation. Returns an empty set if the API call doesn't act on a specific environment.
 
         :param call_args_dct: The call arguments as they appear on the API.
         """
         auth_metadata = method_properties.authorization_metadata
-        if auth_metadata is None or auth_metadata.environment_param is None:
-            return None
-        environment = call_args_dct.get(method_properties.get_api_argument_name(auth_metadata.environment_param))
-        return str(environment) if environment is not None else None
+        if auth_metadata is None:
+            return set()
+        environments = (
+            call_args_dct.get(method_properties.get_api_argument_name(param))
+            for param in auth_metadata.get_environment_params()
+        )
+        return {str(environment) for environment in environments if environment is not None}
 
 
 class PolicyEngineAuthorizationProvider(AuthorizationProvider):

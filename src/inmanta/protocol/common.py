@@ -580,11 +580,15 @@ class MethodProperties(Generic[R]):
                 if auth_metadata is None:
                     continue
                 endpoint_id = f"{method_properties.operation} {method_properties.get_full_path()}"
-                environment_param = (
-                    method_properties.get_api_argument_name(auth_metadata.environment_param)
-                    if auth_metadata.environment_param
-                    else None
-                )
+                environment_param: str | list[str] | None
+                if auth_metadata.environment_param is None:
+                    environment_param = None
+                elif isinstance(auth_metadata.environment_param, str):
+                    environment_param = method_properties.get_api_argument_name(auth_metadata.environment_param)
+                else:
+                    environment_param = [
+                        method_properties.get_api_argument_name(param) for param in auth_metadata.environment_param
+                    ]
                 endpoints[endpoint_id] = {
                     "client_types": [c.value for c in method_properties.client_types],
                     "auth_label": auth_metadata.auth_label.value,

@@ -145,6 +145,20 @@ async def server_with_test_slice(
     def call_context_method(tid: uuid.UUID, arg1: uuid.UUID, arg2: str) -> None:  # NOQA
         pass
 
+    # An endpoint that accepts the environment using a header or a query parameter. Its auth_label
+    # is one the read-only role has access to in the default policy.
+    @decorators.auth(
+        auth_label=const.CoreAuthorizationLabel.DOCS_READ, read_only=True, environment_param=("tid", "environment")
+    )
+    @typedmethod(
+        path="/multiple-environment-params",
+        operation="GET",
+        client_types=[const.ClientType.api],
+        arg_options={"tid": common.ArgOption(header=const.INMANTA_MT_HEADER, reply_header=True)},
+    )
+    def multiple_environment_params_method(tid: uuid.UUID | None = None, environment: uuid.UUID | None = None) -> None:  # NOQA
+        pass
+
     class TestSlice(protocol.ServerSlice):
         @handle(read_only_method)
         async def handle_read_only_method(self) -> None:  # NOQA
@@ -181,6 +195,12 @@ async def server_with_test_slice(
         @handle(call_context_method, test="arg1")
         async def handle_call_context_method(
             self, call_context: common.CallContext, tid: uuid.UUID, test: uuid.UUID, arg2: str
+        ) -> None:  # NOQA
+            return
+
+        @handle(multiple_environment_params_method)
+        async def handle_multiple_environment_params_method(
+            self, tid: uuid.UUID | None, environment: uuid.UUID | None
         ) -> None:  # NOQA
             return
 
@@ -380,6 +400,42 @@ async def test_default_policy_internal_api(
 
 @pytest.mark.parametrize(
     "access_policy",
+    [
+        utils.read_file(
+            os.path.join(os.path.dirname(__file__), "..", "..", "src", "inmanta", "protocol", "auth", "default_policy.rego")
+        )
+    ],
+)
+@pytest.mark.parametrize(
+    "call_kwargs, expected_return_code",
+    [
+        ({"tid": "11111111-1111-1111-1111-111111111111"}, 200),
+        ({"environment": "11111111-1111-1111-1111-111111111111"}, 200),
+        ({"tid": "11111111-1111-1111-1111-111111111111", "environment": "11111111-1111-1111-1111-111111111111"}, 200),
+        ({"tid": "22222222-2222-2222-2222-222222222222"}, 403),
+        ({"environment": "22222222-2222-2222-2222-222222222222"}, 403),
+        ({"tid": "11111111-1111-1111-1111-111111111111", "environment": "22222222-2222-2222-2222-222222222222"}, 403),
+        ({}, 403),
+    ],
+)
+async def test_default_policy_multiple_environment_params(
+    init_dataclasses_and_load_schema,
+    server_with_test_slice: protocol.Server,
+    call_kwargs: dict[str, object],
+    expected_return_code: int,
+) -> None:
+    """
+    Verify that the default policy determines the environment of a request using any of the parameters
+    in the environment_param of the @auth annotation, and denies the request if these parameters contain
+    different environments.
+    """
+    client = utils.get_auth_client(env_to_role_dct={"11111111-1111-1111-1111-111111111111": ["read-only"]}, is_admin=False)
+    result = await client.multiple_environment_params_method(**call_kwargs)
+    assert result.code == expected_return_code
+
+
+@pytest.mark.parametrize(
+    "access_policy",
     ["""
         package policy
 
@@ -468,6 +524,14 @@ OTHER_ENVIRONMENT_ID = uuid.UUID("22222222-2222-2222-2222-222222222222")
         # Environment provided as a header parameter
         ("call_context_method", {"tid": TOKEN_ENVIRONMENT_ID, "arg1": uuid.uuid4(), "arg2": "test"}, 200),
         ("call_context_method", {"tid": OTHER_ENVIRONMENT_ID, "arg1": uuid.uuid4(), "arg2": "test"}, 403),
+        # Environment can be provided using a header parameter or a regular parameter
+        ("multiple_environment_params_method", {"tid": TOKEN_ENVIRONMENT_ID}, 200),
+        ("multiple_environment_params_method", {"environment": TOKEN_ENVIRONMENT_ID}, 200),
+        ("multiple_environment_params_method", {"tid": TOKEN_ENVIRONMENT_ID, "environment": TOKEN_ENVIRONMENT_ID}, 200),
+        ("multiple_environment_params_method", {"tid": OTHER_ENVIRONMENT_ID}, 403),
+        ("multiple_environment_params_method", {"environment": OTHER_ENVIRONMENT_ID}, 403),
+        ("multiple_environment_params_method", {"tid": TOKEN_ENVIRONMENT_ID, "environment": OTHER_ENVIRONMENT_ID}, 403),
+        ("multiple_environment_params_method", {}, 403),
         # Environment-independent endpoint
         ("read_only_method", {}, 403),
         # Environment-independent endpoint that allows environment-scoped tokens
@@ -796,6 +860,15 @@ async def test_auth_annotation() -> None:
     def method_4(id: str) -> None:
         pass
 
+    @decorators.auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True, environment_param=("tid", "environment"))
+    @typedmethod(
+        path="/test5",
+        operation="GET",
+        arg_options={"tid": common.ArgOption(header=const.INMANTA_MT_HEADER, reply_header=True)},
+    )
+    def method_5(tid: uuid.UUID | None = None, environment: uuid.UUID | None = None) -> None:
+        pass
+
     data: dict[str, object] = common.MethodProperties.get_open_policy_agent_data()
     assert data["endpoints"]["GET /api/v1/test1/<id>"] == {
         "client_types": ["api"],
@@ -821,6 +894,34 @@ async def test_auth_annotation() -> None:
         "read_only": False,
         "environment_param": None,
     }
+    assert data["endpoints"]["GET /api/v1/test5"] == {
+        "client_types": ["api"],
+        "auth_label": "test",
+        "read_only": True,
+        "environment_param": [const.INMANTA_MT_HEADER, "environment"],
+    }
+
+
+@pytest.mark.parametrize(
+    "environment_param, expected_error",
+    [
+        ("unknown", "environment_param unknown is not a parameter of the API endpoint invalid_method"),
+        (("tid", "unknown"), "environment_param unknown is not a parameter of the API endpoint invalid_method"),
+        ((), "environment_param of the API endpoint invalid_method must not be an empty tuple"),
+    ],
+)
+async def test_auth_annotation_invalid_environment_param(
+    clean_reset, environment_param: str | tuple[str, ...], expected_error: str
+) -> None:
+    """
+    Verify that the @auth annotation rejects an environment_param that doesn't refer to parameters of the API endpoint.
+    """
+    with pytest.raises(Exception, match=expected_error):
+
+        @decorators.auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True, environment_param=environment_param)
+        @typedmethod(path="/invalid-environment-param", operation="GET")
+        def invalid_method(tid: uuid.UUID) -> None:
+            pass
 
 
 @dataclass

@@ -7,9 +7,26 @@ roles := ["read-only", "noc", "operator", "environment-admin", "environment-expe
 # to make the policy easier to read.
 endpoint_data := data.endpoints[input.request.endpoint_id]
 
-# The environment used in the request
-request_environment := input.request.parameters[endpoint_data.environment_param] if {
-    endpoint_data.environment_param != null
+# The names of the parameters in the request that can contain the environment.
+# The environment_param is a list if the environment can be provided using several parameters.
+environment_params := [endpoint_data.environment_param] if {
+    is_string(endpoint_data.environment_param)
+} else := endpoint_data.environment_param if {
+    is_array(endpoint_data.environment_param)
+} else := []
+
+# The environments provided in the request
+request_environments := {env |
+    some param in environment_params
+    env := input.request.parameters[param]
+    env != null
+}
+
+# The environment used in the request. Null if no environment was provided
+# or if the request contains different environments.
+request_environment := env if {
+    count(request_environments) == 1
+    some env in request_environments
 } else := null
 
 # Don't allow anything that is not explicitly allowed.
