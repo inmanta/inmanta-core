@@ -22,7 +22,7 @@ import pytest
 
 from inmanta import compiler, env, module, util
 from inmanta.agent.cache import AgentCache
-from inmanta.agent.handler import HandlerAPI, cache
+from inmanta.agent.handler import Commander, HandlerAPI, cache, provider
 
 
 @pytest.mark.parametrize(
@@ -153,6 +153,24 @@ def test_deprecated_handler_io(recwarn: pytest.WarningsRecorder) -> None:
     with pytest.warns(DeprecationWarning, match="The io parameter of the handler constructor is deprecated") as record:
         HandlerWithIo(Agent())
     assert record[0].filename == __file__
+
+
+def test_deprecated_handler_io_at_registration(recwarn: pytest.WarningsRecorder) -> None:
+    """
+    Registering a handler whose constructor takes io raises a deprecation warning that points at the registration.
+    """
+    try:
+        provider("test::WithoutIo")(HandlerWithoutIo)
+        assert not [warning for warning in recwarn.list if issubclass(warning.category, DeprecationWarning)]
+
+        with pytest.warns(
+            DeprecationWarning, match="The io parameter of the constructor of handler HandlerWithIo is deprecated"
+        ) as record:
+            provider("test::WithIo")(HandlerWithIo)
+        assert record[0].filename == __file__
+    finally:
+        for resource_type in ("test::WithoutIo", "test::WithIo"):
+            Commander.get_handlers().pop(resource_type, None)
 
 
 @pytest.mark.parametrize("method, arguments", [("install_from_index", [[]]), ("install_from_list", [[]])])

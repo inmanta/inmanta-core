@@ -80,6 +80,9 @@ class provider:  # noqa: N801
         The wrapping
         """
         Commander.add_provider(self._resource_type, function)
+        # Warn at import time, so a compile shows it: the constructor only runs in the executor.
+        if function.__init__ is not HandlerAPI.__init__ and "io" in inspect.signature(function.__init__).parameters:
+            warn_deprecated_parameter(f"the constructor of handler {function.__name__}", "io")
         return function
 
 
