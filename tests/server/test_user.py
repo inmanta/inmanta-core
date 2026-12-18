@@ -34,6 +34,7 @@ from inmanta.protocol import endpoints
 from inmanta.protocol.auth import auth
 from inmanta.protocol.endpoints import Client
 from inmanta.server import SLICE_USER, protocol
+from inmanta.server.config import AuthorizationProviderName
 
 
 @pytest.fixture
@@ -721,6 +722,42 @@ async def test_create_token_refuses_agent_client_type(
         response = await client.create_token(tid=env_id, client_types=client_types)
     else:
         response = await client.environment_create_token(tid=env_id, client_types=client_types)
+    assert response.code == expected_status_code, response.result
+
+
+@pytest.mark.parametrize("authorization_provider", [AuthorizationProviderName.legacy])
+@pytest.mark.parametrize(
+    "api_version, env_scoped_token, expected_status_code",
+    [
+        (1, True, 403),
+        (1, False, 200),
+        (2, True, 403),
+        (2, False, 200),
+    ],
+)
+async def test_legacy_authorization_env_scoped_token_modify_environment(
+    admin_environment: AdminEnvironment, api_version: int, env_scoped_token: bool, expected_status_code: int
+) -> None:
+    """
+    Verify that, with the legacy authorization provider, an environment-scoped token cannot modify an environment,
+    while a user token can.
+    """
+    env_id = admin_environment.environment_id
+    if env_scoped_token:
+        response = await admin_environment.client.environment_create_token(
+            tid=env_id, client_types=[const.ClientType.api.value]
+        )
+        assert response.code == 200
+        config.Config.set("client_rest_transport", "token", response.result["data"])
+        client = Client("client")
+    else:
+        client = admin_environment.client
+
+    repository = "https://github.com/inmanta/other-project.git"
+    if api_version == 1:
+        response = await client.modify_environment(id=env_id, name="test", repository=repository, branch="master")
+    else:
+        response = await client.environment_modify(id=env_id, name="test", repository=repository, branch="master")
     assert response.code == expected_status_code, response.result
 
 

@@ -1,0 +1,7 @@
+description: "The default access policy refuses environment-scoped tokens on the `POST /api/v1/environment/<id>` and `POST /api/v2/environment/<id>` endpoints when the `repository` or `branch` parameter is set. The `PUT /api/v1/environment`, `PUT /api/v2/environment`, `POST /api/v1/environment/<id>` and `POST /api/v2/environment/<id>` endpoints only accept http(s), ftp(s), ssh, git+ssh, ssh+git, git and scp-like repository URLs."
+issue-repo: inmanta-service-orchestrator
+issue-nr: 669
+change-type: patch
+destination-branches: [master, iso9]
+sections:
+  upgrade-note: "{{description}} Note that if you override the policy at /etc/inmanta/authorization/policy.rego you will not get this updated policy automatically after an upgrade of the orchestrator."
