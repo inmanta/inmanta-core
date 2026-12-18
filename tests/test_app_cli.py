@@ -148,7 +148,7 @@ def test_module_help(inmanta_config, capsys):
     assert info.value.args[0].startswith("A subcommand is required.")
 
 
-@pytest.mark.parametrize_any("push_method", [([]), (["-d"]), (["-d", "--full"])])
+@pytest.mark.parametrize_any("push_method", [([]), (["-d"])])
 @pytest.mark.parametrize_any("set_server", [True, False])
 @pytest.mark.parametrize_any("set_port", [True, False])
 async def test_export(
@@ -382,7 +382,7 @@ vm1.name = "other"
     shutil.rmtree(workspace)
 
 
-@pytest.mark.parametrize_any("push_method", [([]), (["-d"]), (["-d", "--full"])])
+@pytest.mark.parametrize_any("push_method", [([]), (["-d"])])
 async def test_export_without_environment(tmpdir, server, client, push_method):
     server_port = Config.get("client_rest_transport", "port")
     server_host = Config.get("client_rest_transport", "host", "localhost")

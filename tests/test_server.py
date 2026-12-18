@@ -331,7 +331,7 @@ async def test_resource_update(postgresql_client, client, clienthelper, server, 
     )
     assert res.code == 200
 
-    result = await client.release_version(environment, version, False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Start the deploy
@@ -690,8 +690,8 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
         return
 
     test_token = client_multi._transport_instance.token
-    token = await client_multi.create_token(environment_multi, ["compiler"])
-    jot = token.result["token"]
+    token = await client_multi.environment_create_token(environment_multi, ["compiler"])
+    jot = token.result["data"]
 
     assert jot != test_token
 
@@ -715,7 +715,7 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
 
 async def test_token_without_auth(server, client, environment):
     """Generating a token when auth is not enabled is not allowed"""
-    token = await client.create_token(environment, ["api"])
+    token = await client.environment_create_token(environment, ["api"])
     assert token.code == 400
 
 
@@ -1038,7 +1038,7 @@ async def test_get_resource_actions(postgresql_client, client, clienthelper, ser
     )
     assert res.code == 200
 
-    result = await client.release_version(environment, version, False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     resource_ids_nochange = [x["id"] for x in resources[0:-1]]
@@ -2011,9 +2011,7 @@ async def test_delete_active_version(client, clienthelper, server, environment, 
 
     await clienthelper.put_version_simple(resources, version)
 
-    result = await client.release_version(
-        environment, version, push=False, agent_trigger_method=const.AgentTriggerMethod.push_full_deploy
-    )
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Remove version 1
