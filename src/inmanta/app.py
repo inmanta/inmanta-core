@@ -411,10 +411,8 @@ def export_parser_config(parser: argparse.ArgumentParser, parent_parsers: abc.Se
     parser.add_argument(
         "--full",
         dest="full_deploy",
-        help="Make the agents execute a full deploy instead of an incremental deploy. "
-        "Should be used together with the -d option",
-        action="store_true",
-        default=False,
+        help="[Deprecated] This flag is ignored. It will be removed in the next major version.",
+        action=moduletool.DeprecatedFlag,
     )
     parser.add_argument("--server_address", dest="server", help="The address of the server to submit the model to")
     parser.add_argument("--server_port", dest="port", help="The port of the server to submit the model to")

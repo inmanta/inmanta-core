@@ -577,22 +577,23 @@ class MethodProperties(Generic[R]):
         self.deprecated: Optional[str] = deprecated
         self.deprecated_arguments: Sequence[str] = deprecated_arguments
 
-    def get_deprecation_notices(self, arguments: Mapping[str, object]) -> list[str]:
+    def get_deprecation_notices(self, arguments: Mapping[str, object], *, by_endpoint: bool = False) -> list[str]:
         """
         Returns a notice for each deprecated element a call uses: the method itself and each deprecated argument
         that has a value.
 
         :param arguments: The arguments of the call, by name.
+        :param by_endpoint: Name the method by its endpoint, e.g. GET /api/v1/agent, instead of by its Python name.
         """
+        subject: str = (
+            f"{self.operation} {self.get_full_path()} API endpoint" if by_endpoint else f"{self.function_name} API method"
+        )
         notices: list[str] = []
         if self.deprecated is not None:
-            notices.append(
-                f"The {self.function_name} API method is deprecated and will be removed in the next major version."
-                f" {self.deprecated}"
-            )
+            notices.append(f"The {subject} is deprecated and will be removed in the next major version. {self.deprecated}")
         notices.extend(
-            f"The {name} argument of the {self.function_name} API method is deprecated and will be removed in the next"
-            " major version: it is ignored."
+            f"The {name} argument of the {subject} is deprecated and will be removed in the next major version:"
+            " it is ignored."
             for name in self.deprecated_arguments
             if arguments.get(name) is not None
         )

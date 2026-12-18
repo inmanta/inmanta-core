@@ -1,5 +1,5 @@
-description: "Calling a deprecated API method or setting a deprecated argument now logs a warning on the server and raises a deprecation warning in the Python client. The OpenAPI definition marks them as deprecated."
+description: "Calling a deprecated API endpoint or setting a deprecated argument now logs a warning on the server, once for each caller, and raises a deprecation warning in the Python client. The OpenAPI definition marks them as deprecated."
 change-type: minor
 destination-branches: [master]
 sections:
-  deprecation-note: "The `set_param` API method (use `set_fact` or `set_parameter`), the `list_agents` API method (use `get_agents`), the `push` and `agent_trigger_method` arguments of `release_version` and the `trigger_method` argument of `promote_desired_state_version` are deprecated and will be removed in the next major version. The arguments are ignored."
+  deprecation-note: "The `PUT /api/v1/parameter/<id>` endpoint (use `PUT /api/v2/facts/<name>` or `PUT /api/v2/parameters/<name>`), the `GET /api/v1/agent` endpoint (use `GET /api/v2/agents`), the `push` and `agent_trigger_method` arguments of `POST /api/v1/version/<id>`, the `trigger_method` argument of `POST /api/v2/desiredstate/<version>/promote` and the `--full` option of `inmanta export` are deprecated and will be removed in the next major version. The arguments and the option are ignored. In the Python client these are `set_param`, `list_agents`, `release_version` and `promote_desired_state_version`."
