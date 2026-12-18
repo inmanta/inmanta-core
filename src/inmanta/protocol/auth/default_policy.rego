@@ -27,7 +27,7 @@ allow if {
 # troubleshooting information and are therefore restricted to global admins only (see below).
 download_support_archive_label := "support.support-archive.read"
 
-# Label for the endpoints used for the communication between the server and the agents/scheduler.
+# Label for the endpoints used for the communication between the internal components of the Inmanta server.
 # These endpoints are not intended to be called by end-users.
 internal_api_label := "internal_api"
 
