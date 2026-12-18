@@ -1926,6 +1926,22 @@ async def test_set_fact_v2(
     assert result.result["data"][0] == fact
 
 
+async def test_set_parameter_json_metadata(server, client, environment):
+    """
+    The metadata of a parameter or a fact can hold any json value, not only strings.
+    """
+    metadata = {"values": ["a", "b"], "nested": {"count": 1}, "flag": True}
+    result = await client.set_parameter(
+        tid=environment, name="param", source=ParameterSource.user, value="val", metadata=metadata
+    )
+    assert result.code == 200, result.result
+    assert result.result["data"]["metadata"] == metadata
+
+    result = await client.get_parameters(tid=environment)
+    assert result.code == 200
+    assert [parameter["metadata"] for parameter in result.result["data"]] == [metadata]
+
+
 async def test_set_param_v2(server, client, environment):
     """
     Test the set_parameter endpoint. Create a parameters and verify that expires is set to false.

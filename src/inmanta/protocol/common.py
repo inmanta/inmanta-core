@@ -783,6 +783,13 @@ class MethodProperties(Generic[R]):
                 in_url=in_url,
             )
 
+        # Any json value: a recursive type alias without Any, so it is valid in strict mode
+        json_alias: object = types.StrictJson
+        if arg_type is json_alias:
+            if in_url:
+                raise InvalidMethodDefinition(f"Type StrictJson of argument {arg} is not allowed for {self.operation}")
+            return
+
         if arg_type is Any or arg_type is object:
             if strict:
                 raise InvalidMethodDefinition(

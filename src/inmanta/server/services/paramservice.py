@@ -19,7 +19,7 @@ Contact: code@inmanta.com
 import datetime
 import logging
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, Optional, Union, cast
 
 from inmanta import data
@@ -36,7 +36,7 @@ from inmanta.server import protocol
 from inmanta.server.agentmanager import AgentManager
 from inmanta.server.server import Server
 from inmanta.server.validate_filter import InvalidFilter
-from inmanta.types import Apireturn, JsonType, ResourceIdStr
+from inmanta.types import Apireturn, JsonType, ResourceIdStr, StrictJson
 
 LOGGER = logging.getLogger(__name__)
 
@@ -354,7 +354,7 @@ class ParameterService(protocol.ServerSlice):
         name: str,
         value: str,
         source: ParameterSource,
-        metadata: dict[str, str],
+        metadata: JsonType,
         recompile: bool,
         resource_id: Optional[str] = None,
         expires: Optional[bool] = None,
@@ -395,12 +395,10 @@ class ParameterService(protocol.ServerSlice):
         name: str,
         source: ParameterSource,
         value: str,
-        metadata: Optional[dict[str, str]] = None,
+        metadata: Optional[Mapping[str, StrictJson]] = None,
         recompile: bool = False,
     ) -> ReturnValue[Parameter]:
-        if metadata is None:
-            metadata = {}
-        param, warnings = await self._update_and_recompile(env, name, value, source, metadata, recompile)
+        param, warnings = await self._update_and_recompile(env, name, value, source, dict(metadata or {}), recompile)
         return_value = ReturnValue(response=param.as_param())
         if warnings:
             return_value.add_warnings(warnings)
@@ -414,13 +412,13 @@ class ParameterService(protocol.ServerSlice):
         source: ParameterSource,
         value: str,
         resource_id: str,
-        metadata: Optional[dict[str, str]] = None,
+        metadata: Optional[Mapping[str, StrictJson]] = None,
         recompile: bool = False,
         expires: Optional[bool] = True,
     ) -> ReturnValue[Fact]:
-        if metadata is None:
-            metadata = {}
-        param, warnings = await self._update_and_recompile(env, name, value, source, metadata, recompile, resource_id, expires)
+        param, warnings = await self._update_and_recompile(
+            env, name, value, source, dict(metadata or {}), recompile, resource_id, expires
+        )
         return_value = ReturnValue(response=param.as_fact())
         if warnings:
             return_value.add_warnings(warnings)
