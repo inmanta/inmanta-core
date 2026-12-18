@@ -1,0 +1,14 @@
+description: >
+  Every text column of the database uses the C collation, so its indexes no longer depend on the operating system of the
+  database server.
+issue-nr: 10824
+change-type: minor
+destination-branches: [master]
+sections:
+  minor-improvement: "{{description}}"
+  upgrade-note: |
+    - The upgrade rebuilds the database indexes on text columns. On a very large database this can take a few minutes.
+    - If such an index was damaged by an earlier operating system upgrade, the upgrade can stop with an error naming a
+      duplicated value. Don't just remove one of the duplicate rows: see
+      [upgrading the operating system of the database server](upgrading_database_server_os).
+    - Sorting and filtering on text only ignore case for the letters `a` to `z`: `École` and `école` are different names.

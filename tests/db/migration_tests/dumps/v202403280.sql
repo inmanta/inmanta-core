@@ -978,14 +978,6 @@ ALTER TABLE ONLY public.report
 
 
 --
--- Name: resource_persistent_state resource_persistent_state_derived_id; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.resource_persistent_state
-    ADD CONSTRAINT resource_persistent_state_derived_id UNIQUE (environment, resource_type, agent, resource_id_value);
-
-
---
 -- Name: resource_persistent_state resource_persistent_state_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1285,6 +1277,27 @@ CREATE INDEX resource_environment_resource_type_index ON public.resource USING b
 --
 
 CREATE INDEX resource_environment_status_model_idx ON public.resource USING btree (environment, status, model DESC);
+
+
+--
+-- Name: resource_persistent_state_environment_agent_resource_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX resource_persistent_state_environment_agent_resource_id_idx ON public.resource_persistent_state USING btree (environment, agent, resource_id);
+
+
+--
+-- Name: resource_persistent_state_environment_resource_id_value_res_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX resource_persistent_state_environment_resource_id_value_res_idx ON public.resource_persistent_state USING btree (environment, resource_id_value, resource_id);
+
+
+--
+-- Name: resource_persistent_state_environment_resource_type_resourc_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX resource_persistent_state_environment_resource_type_resourc_idx ON public.resource_persistent_state USING btree (environment, resource_type, resource_id);
 
 
 --
