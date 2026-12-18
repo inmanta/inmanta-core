@@ -533,31 +533,10 @@ async def test_resources_paging_tiebreak_case_insensitive(server, client, client
 
     result = await client.resource_list(environment, limit=2, sort=f"resource_type.{order}")
     assert result.code == 200
-    pages = [[resource["resource_id"] for resource in result.result["data"]]]
-    links = result.result["links"]
-
-    port = config.server_bind_port.get()
-    http_client = AsyncHTTPClient()
-
-    async def follow(link: str) -> dict[str, object]:
-        response = await http_client.fetch(
-            HTTPRequest(url=f"http://localhost:{port}{link}", headers={"X-Inmanta-tid": environment}), raise_error=False
-        )
-        assert response.code == 200
-        return json.loads(response.body.decode("utf-8"))
-
-    while "next" in links:
-        page = await follow(links["next"])
-        pages.append([resource["resource_id"] for resource in page["data"]])
-        links = page["links"]
-    assert [resource_id for page_ids in pages for resource_id in page_ids] == expected
-
-    # Page back from the last page
-    previous_pages = [pages[-1]]
-    while "prev" in links:
-        page = await follow(links["prev"])
-        previous_pages.insert(0, [resource["resource_id"] for resource in page["data"]])
-        links = page["links"]
+    pages, previous_pages = await utils.follow_paging_links(environment, result.result)
+    assert [[resource["resource_id"] for resource in page] for page in pages] == [
+        expected[i : i + 2] for i in range(0, len(expected), 2)
+    ]
     assert previous_pages == pages
 
 

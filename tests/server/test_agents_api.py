@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
+import utils
 from inmanta import data
 from inmanta.data.dataview import AgentView
 from inmanta.server import SLICE_AGENT_MANAGER, config
@@ -246,31 +247,8 @@ async def test_agents_paging_case_insensitive(server, client, environment: str, 
 
     result = await client.get_agents(environment, limit=2, sort=f"{sort_key}.{order}")
     assert result.code == 200
-    pages = [agent_names(result.result["data"])]
-    links = result.result["links"]
-
-    port = config.server_bind_port.get()
-    http_client = AsyncHTTPClient()
-
-    async def follow(link: str) -> dict[str, object]:
-        response = await http_client.fetch(
-            HTTPRequest(url=f"http://localhost:{port}{link}", headers={"X-Inmanta-tid": environment}), raise_error=False
-        )
-        assert response.code == 200
-        return json.loads(response.body.decode("utf-8"))
-
-    while "next" in links:
-        page = await follow(links["next"])
-        pages.append(agent_names(page["data"]))
-        links = page["links"]
-    assert [name for page_names in pages for name in page_names] == expected
-
-    # Page back from the last page
-    previous_pages = [pages[-1]]
-    while "prev" in links:
-        page = await follow(links["prev"])
-        previous_pages.insert(0, agent_names(page["data"]))
-        links = page["links"]
+    pages, previous_pages = await utils.follow_paging_links(environment, result.result)
+    assert [agent_names(page) for page in pages] == [expected[i : i + 2] for i in range(0, len(expected), 2)]
     assert previous_pages == pages
 
 

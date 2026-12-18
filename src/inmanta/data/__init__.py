@@ -443,8 +443,8 @@ class ForcedStringColumn(ColumnType):
 
 class LowercaseStringColumn(ColumnType):
     """
-    The lowercase form of a string column: the first of the two sort terms of a NaturalStringColumn. Sorted lists use it in
-    their ORDER BY and in their paging boundaries.
+    The lowercase form of a string column: the first of the two sort terms of a CaseInsensitiveStringColumn. Sorted lists
+    use it in their ORDER BY and in their paging boundaries.
     """
 
     def __init__(self, nullable: bool, table_prefix: Optional[str] = None) -> None:
@@ -462,7 +462,7 @@ class LowercaseStringColumn(ColumnType):
         return LowercaseStringColumn(self.nullable, table_prefix)
 
 
-class NaturalStringColumn(ColumnType):
+class CaseInsensitiveStringColumn(ColumnType):
     """
     A string column that sorts case-insensitively for ASCII letters: it orders on the lowercase form of the value first and
     on the value itself second. Values that differ only in case get a fixed order. Every text column uses the C collation,
@@ -486,13 +486,13 @@ class NaturalStringColumn(ColumnType):
         return [(name, part, order) for part in self._parts()]
 
     def with_prefix(self, table_prefix: Optional[str]) -> "ColumnType":
-        return NaturalStringColumn(self.nullable, table_prefix)
+        return CaseInsensitiveStringColumn(self.nullable, table_prefix)
 
 
 # A string column that users sort on
-StringColumn = NaturalStringColumn(nullable=False)
-# A string column that only makes the order unique, after the column the user sorts on, and whose values have no case
-TiebreakStringColumn = ColumnType(base_type=str, nullable=False)
+StringColumn = CaseInsensitiveStringColumn(nullable=False)
+# A string column that sorts on the value itself, for values without case, such as hashes
+CaseSensitiveStringColumn = ColumnType(base_type=str, nullable=False)
 
 DateTimeColumn = ColumnType(base_type=datetime.datetime, nullable=False)
 OptionalDateTimeColumn = ColumnType(base_type=datetime.datetime, nullable=True)
@@ -860,7 +860,7 @@ class ResourceHistoryOrder(AbstractDatabaseOrderV2):
     @property
     def id_column(self) -> tuple[ColumnNameStr, ColumnType]:
         """Name and type of the id column of this database order"""
-        return (ColumnNameStr("attribute_hash"), TiebreakStringColumn)
+        return (ColumnNameStr("attribute_hash"), CaseSensitiveStringColumn)
 
 
 class ResourceLogOrder(SingleDatabaseOrder):
@@ -1829,7 +1829,7 @@ class BaseDocument(metaclass=DocumentMeta):
     def _get_order_by_statement(cls, order_by_column: str, order: str) -> str:
         """
         Return the ORDER BY clause for a validated column and order. A text column sorts case-insensitively, like
-        NaturalStringColumn: on its lowercase form first, then on the value itself.
+        CaseInsensitiveStringColumn: on its lowercase form first, then on the value itself.
         """
         if cls._is_text_field(order_by_column):
             return f" ORDER BY lower({order_by_column}) {order}, {order_by_column} {order}"
