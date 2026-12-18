@@ -44,8 +44,8 @@ import inmanta.ast.export as ast_export
 import inmanta.util
 import utils
 from inmanta import config, const, data
-from inmanta.const import INMANTA_LAST_COMPILE_MARKER, INMANTA_REMOVED_SET_ID, ParameterSource
-from inmanta.data import APILIMIT, Compile, Report
+from inmanta.const import APILIMIT, INMANTA_LAST_COMPILE_MARKER, INMANTA_REMOVED_SET_ID, ParameterSource
+from inmanta.data import Compile, Report
 from inmanta.dto import compile as dto_compile
 from inmanta.dto import environment as dto_environment
 from inmanta.dto.install import PipConfig
@@ -2046,6 +2046,14 @@ async def test_compileservice_api(client, environment):
     assert result.result["message"] == f"Invalid request: limit parameter can not exceed {APILIMIT}, got {APILIMIT + 1}."
 
     result = await client.get_reports(environment, limit=APILIMIT)
+    assert result.code == 200
+
+    # Go below min value for limit
+    result = await client.get_reports(environment, limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.get_reports(environment, limit=1)
     assert result.code == 200
 
 

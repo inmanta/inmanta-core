@@ -49,7 +49,7 @@ def moved_names(module: str) -> list[tuple[str, str]]:
     [
         ("inmanta.agent", 1),
         ("inmanta.agent.agent", 2),
-        ("inmanta.data", 2),
+        ("inmanta.data", 3),
         ("inmanta.data.model", 84),
         ("inmanta.deploy.state", 6),
         ("inmanta.execute.proxy", 2),

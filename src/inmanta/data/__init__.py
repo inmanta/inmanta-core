@@ -111,13 +111,16 @@ SESSION_FACTORY: async_sessionmaker[AsyncSession] | None = None
 LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from inmanta.const import APILIMIT as APILIMIT  # noqa: F401
     from inmanta.dto.log import LogLine as LogLine  # noqa: F401
     from inmanta.types import PRIMITIVE_SQL_TYPES as PRIMITIVE_SQL_TYPES  # noqa: F401
 else:
-    __getattr__ = deprecated_import_location(__name__, {"LogLine": "inmanta.dto.log", "PRIMITIVE_SQL_TYPES": "inmanta.types"})
+    __getattr__ = deprecated_import_location(
+        __name__, {"APILIMIT": "inmanta.const", "LogLine": "inmanta.dto.log", "PRIMITIVE_SQL_TYPES": "inmanta.types"}
+    )
 
 DBLIMIT = 100000
-APILIMIT = 1000
+
 
 # TODO: disconnect
 # TODO: difference between None and not set
@@ -890,7 +893,7 @@ class NotificationOrder(AbstractDatabaseOrderV2):
         return (ColumnNameStr("id"), UUIDColumn)
 
 
-class DiscoveredResourceOrder(SingleDatabaseOrder):
+class DiscoveredResourceOrder(AbstractDatabaseOrderV2):
     """Represents the ordering by which discovered resources should be sorted"""
 
     @classmethod
@@ -902,6 +905,11 @@ class DiscoveredResourceOrder(SingleDatabaseOrder):
             ColumnNameStr("resource_type"): StringColumn,
             ColumnNameStr("resource_id_value"): StringColumn,
         }
+
+    @property
+    def id_column(self) -> tuple[ColumnNameStr, ColumnType]:
+        """Name and type of the id column of this database order"""
+        return ColumnNameStr("discovered_resource_id"), StringColumn
 
 
 class BaseQueryBuilder(ABC):
