@@ -404,3 +404,51 @@ dataclasses::takes_collection_dc(x)
         msg,
     )
     assert match is not None, msg
+
+
+def test_dataclass_typedef_attributes(snippetcompiler):
+    """
+    A dataclass can have attributes whose type is a typedef, and the typedef constraints apply to it.
+    """
+    snippetcompiler.setup_for_snippet(
+        """\
+import dataclasses::typedefs
+
+# Construct in model, into a plugin
+x = dataclasses::typedefs::Interface(name="eth", slot=1, tags=["a", "b"])
+name = dataclasses::typedefs::interface_name(x)
+name = "eth"
+
+# Construct in python
+y = dataclasses::typedefs::make_interface("lo", null)
+y.tags = ["lo"]
+        """,
+        autostd=True,
+    )
+    compiler.do_compile()
+
+    # The constraint applies to an instance constructed in the model
+    snippetcompiler.setup_for_snippet(
+        """\
+import dataclasses::typedefs
+
+x = dataclasses::typedefs::Interface(name="Eth0", slot=1, tags=[])
+        """,
+        autostd=True,
+    )
+    with pytest.raises(AttributeException, match="Could not set attribute `name`") as e:
+        compiler.do_compile()
+    assert "Invalid value 'Eth0', does not match constraint" in e.value.format_trace()
+
+    # The constraint applies to an instance a plugin returns
+    snippetcompiler.setup_for_snippet(
+        """\
+import dataclasses::typedefs
+
+x = dataclasses::typedefs::make_interface("eth", 12)
+        """,
+        autostd=True,
+    )
+    with pytest.raises(WrappingRuntimeException, match="Exception in plugin dataclasses::typedefs::make_interface") as e:
+        compiler.do_compile()
+    assert "Invalid value 12, does not match constraint" in e.value.format_trace()
