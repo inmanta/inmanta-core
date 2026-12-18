@@ -1,0 +1,5 @@
+description: "Add `ProxyMode.TEMPLATE` and the `inmanta.execute.proxy.proxy_mode` context manager, so a template renderer can allow references on attribute access while it renders, without monkeypatching the proxies."
+change-type: minor
+destination-branches: [master]
+sections:
+  feature: "{{description}}"
