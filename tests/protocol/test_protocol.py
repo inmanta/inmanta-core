@@ -347,7 +347,7 @@ async def test_call_arguments_api_call_args():
     arguments instead of copying them, because a request body can be large.
     """
 
-    async def _id(x: object, dct: dict[str, str]) -> object:
+    async def _id(x: object) -> object:
         return x
 
     @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
@@ -1824,7 +1824,7 @@ async def test_multiple_path_params(server_config, async_finalizer):
 
 
 async def test_2151_method_header_parameter_in_body(async_finalizer, unused_tcp_port) -> None:
-    async def _id(x: object, dct: dict[str, str]) -> object:
+    async def _id(x: object) -> object:
         return x
 
     @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)

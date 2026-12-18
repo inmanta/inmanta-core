@@ -121,7 +121,6 @@ class CallArguments:
         self._call_args: JsonType = {}
         self._api_call_args: JsonType = {}
         self._headers: dict[str, str] = {}
-        self._metadata: dict[str, object] = {}
         self._auth_token: Optional[auth.claim_type] = None
         self._auth_username: Optional[str] = None
 
@@ -237,7 +236,7 @@ class CallArguments:
             return value
 
         try:
-            value = await getter(value, self._metadata)
+            value = await getter(value)
             return value
         except Exception as e:
             LOGGER.exception("Failed to use getter for arg %s", arg)

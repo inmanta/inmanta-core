@@ -111,7 +111,7 @@ class Agent(protocol.SessionEndpoint):
         self.disconnect += 1
 
 
-async def get_environment(env: uuid.UUID, metadata: dict) -> data.Environment:
+async def get_environment(env: uuid.UUID) -> data.Environment:
     return data.Environment(from_postgres=True, id=env, name="test", project=env, repo_url="xx", repo_branch="xx")
 
 

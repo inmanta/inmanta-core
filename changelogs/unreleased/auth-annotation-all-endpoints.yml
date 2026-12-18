@@ -1,6 +1,6 @@
 description: >-
   Fixed a bug where the legacy authorization provider refused environment-scoped tokens on the
-  `HEAD /api/v1/notify/<id>`, `GET /api/v1/agentproc`, `PUT /api/v1/environment`, `POST /api/v1/environment/<id>`,
+  `HEAD /api/v1/notify/<id>`, `GET /api/v1/agentproc`, `POST /api/v1/environment/<id>`,
   `DELETE /api/v1/environment/<id>`, `POST /api/v2/environment/<id>` and `DELETE /api/v2/environment/<id>` endpoints,
   even when the request was about the environment the token is scoped to.
 change-type: patch

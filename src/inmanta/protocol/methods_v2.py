@@ -178,7 +178,7 @@ def project_get(id: uuid.UUID, environment_details: bool = False) -> Project:
 
 
 # Methods for working with environments
-@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_CREATE, read_only=False, environment_param="environment_id")
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_CREATE, read_only=False)
 @typedmethod(path="/environment", operation="PUT", client_types=[ClientType.api], api_version=2)
 def environment_create(
     project_id: uuid.UUID,

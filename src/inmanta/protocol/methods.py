@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from inmanta import data
 
 
-async def convert_environment(env: uuid.UUID, metadata: dict) -> "data.Environment":
+async def convert_environment(env: uuid.UUID) -> "data.Environment":
     """
 
     :meta private:
@@ -54,7 +54,7 @@ async def convert_environment(env: uuid.UUID, metadata: dict) -> "data.Environme
     return env
 
 
-async def convert_resource_version_id(rvid: inmanta.types.ResourceVersionIdStr, metadata: dict) -> "resources.Id":
+async def convert_resource_version_id(rvid: inmanta.types.ResourceVersionIdStr) -> "resources.Id":
     """
 
     :meta private:
@@ -124,7 +124,7 @@ def get_project(id: uuid.UUID):
 
 
 # Methods for working with environments
-@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_CREATE, read_only=False, environment_param="environment_id")
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_CREATE, read_only=False)
 @method(path="/environment", operation="PUT", client_types=[const.ClientType.api])
 def create_environment(
     project_id: uuid.UUID,

@@ -122,7 +122,7 @@ class ArgOption:
     def __init__(
         self,
         # Type is Any to Any because it transforms from method to handler but in the current typing there is no link
-        getter: Callable[[Any, dict[str, str]], types.AsyncioCoroutine[Any]] | None = None,
+        getter: Callable[[Any], types.AsyncioCoroutine[Any]] | None = None,
         header: Optional[str] = None,
         reply_header: bool = True,
     ) -> None:

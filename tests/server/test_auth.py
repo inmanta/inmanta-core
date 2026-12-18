@@ -491,19 +491,31 @@ async def test_legacy_provider_environment_scoped_token(
 @pytest.mark.parametrize("enable_auth", [True])
 @pytest.mark.parametrize("authorization_provider", [server_config.AuthorizationProviderName.legacy])
 @pytest.mark.parametrize(
-    "method_name, environment_arg_name, use_token_environment, expected_return_code",
+    "method_name, other_call_kwargs, environment_arg_name, use_token_environment, expected_return_code",
     [
-        ("is_compiling", "id", True, 204),
-        ("is_compiling", "id", False, 403),
-        ("list_agent_processes", "environment", True, 200),
-        ("list_agent_processes", "environment", False, 403),
-        ("list_agent_processes", None, None, 403),
+        ("is_compiling", {}, "id", True, 204),
+        ("is_compiling", {}, "id", False, 403),
+        ("list_agent_processes", {}, "environment", True, 200),
+        ("list_agent_processes", {}, "environment", False, 403),
+        ("list_agent_processes", {}, None, None, 403),
+        ("modify_environment", {"name": "new-name"}, "id", True, 200),
+        ("modify_environment", {"name": "new-name"}, "id", False, 403),
+        ("delete_environment", {}, "id", True, 200),
+        ("delete_environment", {}, "id", False, 403),
+        ("environment_modify", {"name": "new-name"}, "id", True, 200),
+        ("environment_modify", {"name": "new-name"}, "id", False, 403),
+        ("environment_delete", {}, "id", True, 200),
+        ("environment_delete", {}, "id", False, 403),
+        # Creating an environment is not scoped to the environment being created
+        ("create_environment", {"project_id": uuid.uuid4(), "name": "env"}, "environment_id", True, 403),
+        ("environment_create", {"project_id": uuid.uuid4(), "name": "env"}, "environment_id", True, 403),
     ],
 )
 async def test_legacy_provider_environment_scoped_token_core_endpoints(
     server: protocol.Server,
     environment: str,
     method_name: str,
+    other_call_kwargs: dict[str, object],
     environment_arg_name: str | None,
     use_token_environment: bool | None,
     expected_return_code: int,
@@ -515,7 +527,7 @@ async def test_legacy_provider_environment_scoped_token_core_endpoints(
     token = auth.encode_token(client_types=[const.ClientType.api.value], environment=environment, expire=None)
     config.Config.set("client_rest_transport", "token", token)
     client = Client("client")
-    call_kwargs = {}
+    call_kwargs = dict(other_call_kwargs)
     if environment_arg_name is not None:
         call_kwargs[environment_arg_name] = environment if use_token_environment else OTHER_ENVIRONMENT_ID
     result = await getattr(client, method_name)(**call_kwargs)
