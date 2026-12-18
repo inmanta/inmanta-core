@@ -409,7 +409,7 @@ def get_resource(
     id: str,
     logs: Optional[bool] = None,
     log_action: Optional[const.ResourceAction] = None,
-    log_limit: int = 0,
+    log_limit: Optional[int] = None,
 ):
     """
     Return a resource with the given id.
@@ -420,7 +420,7 @@ def get_resource(
     :param status: Optional. Only return the status of the resource
     :param log_action: Optional. The log action to include, leave empty/none for all actions. Valid actions are one of
                       the action strings in const.ResourceAction
-    :param log_limit: Optional. Limit the number of logs included in the response, up to a maximum of 1000.
+    :param log_limit: Optional. Limit the number of logs included in the response, between 1 and 1000.
                       To retrieve more entries, use  /api/v2/resource_actions
                       (:func:`~inmanta.protocol.methods_v2.get_resource_actions`)
                       If None, a default limit (set to 1000) is applied.
@@ -438,7 +438,7 @@ def list_versions(tid: uuid.UUID, start: Optional[int] = None, limit: Optional[i
 
     :param tid: The id of the environment
     :param start: Optional. parameter to control the amount of results that are returned. 0 is the latest version.
-    :param limit: Optional. parameter to control the amount of results returned, up to a maximum of 1000.
+    :param limit: Optional. parameter to control the amount of results returned, between 1 and 1000.
                   If None, a default limit (set to 1000) is applied.
     """
 
@@ -839,7 +839,7 @@ def get_reports(tid: uuid.UUID, start: Optional[str] = None, end: Optional[str] 
     :param tid: The id of the environment to get a report from
     :param start: Optional. Reports after start
     :param end: Optional. Reports before end
-    :param limit: Optional. Maximum number of results, up to a maximum of 1000
+    :param limit: Optional. Maximum number of results, between 1 and 1000
                   If None, a default limit (set to 1000) is applied.
     """
 
@@ -876,10 +876,10 @@ def list_agent_processes(
     :param expired: Optional. if true show expired processes, otherwise only living processes are shown. True by default
     :param start: Optional. Agent processes after start (sorted by sid in ASC)
     :param end: Optional. Agent processes before end (sorted by sid in ASC)
-    :param limit: Optional. Maximum number of results, up to a maximum of 1000
+    :param limit: Optional. Maximum number of results, between 1 and 1000
                   If None, a default limit (set to 1000) is applied.
 
-    :raises BadRequest: limit parameter can not exceed 1000
+    :raises BadRequest: limit parameter is lower than 1 or higher than 1000
     :raises NotFound: The given environment id does not exist!
 
     :return: A list of nodes
@@ -908,10 +908,10 @@ def list_agents(tid: uuid.UUID, start: Optional[str] = None, end: Optional[str] 
     :param tid: The environment the agents are defined in
     :param start: Optional. Agent after start (sorted by name in ASC)
     :param end: Optional. Agent before end (sorted by name in ASC)
-    :param limit: Optional. Maximum number of results, up to a maximum of 1000.
+    :param limit: Optional. Maximum number of results, between 1 and 1000.
                   If None, a default limit (set to 1000) is applied.
 
-    :raises BadRequest: limit parameter can not exceed 1000
+    :raises BadRequest: limit parameter is lower than 1 or higher than 1000
     :raises NotFound: The given environment id does not exist!
     """
 
