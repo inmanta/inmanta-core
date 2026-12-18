@@ -162,6 +162,15 @@ that environment. Like any other token, it has read-only access on the endpoints
 like listing the projects or the users. It can never be used to make modifications using the endpoints that are not specific
 to an environment, like creating a project or a user, and can never be used to change the password of a user.
 
+The roles and the admin status are copied into the token when it is created. The token keeps them when its creator
+loses these roles or is deleted, and it never expires when it was created without an expiry and the signing configuration
+doesn't set one. Such a token can be revoked by looking up its ``jti`` using the ``GET /api/v2/environment_auth``
+endpoint and passing it to the ``DELETE /api/v2/environment_auth/<jti>`` endpoint.
+
+A custom access policy must take into account that an environment-scoped token can carry the ``urn:inmanta:is_admin``
+claim. To restrict such a token to its environment, the policy must check that the ``urn:inmanta:env`` claim, when
+present, matches the environment of the request, like the default policy does.
+
 
 Integration with database authentication
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
