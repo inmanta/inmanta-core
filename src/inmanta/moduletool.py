@@ -93,7 +93,7 @@ class DeprecatedFlag(argparse.Action):
     A command line flag without effect, that raises a deprecation warning when it is used.
     """
 
-    def __init__(self, option_strings: Sequence[str], dest: str, help: Optional[str] = None) -> None:
+    def __init__(self, option_strings: Sequence[str], dest: str, help: str | None = None) -> None:
         super().__init__(option_strings, dest, nargs=0, default=False, help=help)
 
     def __call__(
@@ -101,7 +101,7 @@ class DeprecatedFlag(argparse.Action):
         parser: argparse.ArgumentParser,
         namespace: argparse.Namespace,
         values: object,
-        option_string: Optional[str] = None,
+        option_string: str | None = None,
     ) -> None:
         warnings.warn(
             CommandDeprecationWarning(

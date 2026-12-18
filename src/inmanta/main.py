@@ -639,7 +639,7 @@ def warn_deprecated_flag(ctx: click.Context, param: click.Parameter, value: bool
     """
     if value:
         warnings.warn(
-            f"The --{param.name} option is deprecated and will be removed in the next major version: it is ignored.",
+            f"The {param.opts[0]} option is deprecated and will be removed in the next major version: it is ignored.",
             category=FutureWarning,
         )
     return value
