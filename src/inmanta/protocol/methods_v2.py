@@ -1320,13 +1320,16 @@ def get_parameters(
     arg_options=methods.ENV_OPTS,
     client_types=[ClientType.api, ClientType.compiler, ClientType.agent],
     api_version=2,
+    # The metadata is an arbitrary JSON object, so it can only be annotated as Mapping[str, object] -- which requires
+    # opting out of strict typing.
+    strict_typing=False,
 )
 def set_parameter(
     tid: uuid.UUID,
     name: str,
     source: ParameterSource,
     value: str,
-    metadata: Optional[Mapping[str, str]] = None,
+    metadata: Optional[Mapping[str, object]] = None,
     recompile: bool = False,
 ) -> ReturnValue[Parameter]:
     """
@@ -1337,7 +1340,7 @@ def set_parameter(
     :param name: The name of the parameter
     :param source: The source of the parameter.
     :param value: The value of the parameter
-    :param metadata: Optional. Metadata about the parameter
+    :param metadata: Optional. Metadata about the parameter: a json object, its values can be any json value.
     :param recompile: Optional. Whether to trigger a recompile if the value of the parameter changed.
     """
 
@@ -1394,6 +1397,9 @@ def get_all_facts(
     arg_options=methods.ENV_OPTS,
     client_types=[ClientType.api, ClientType.compiler, ClientType.agent],
     api_version=2,
+    # The metadata is an arbitrary JSON object, so it can only be annotated as Mapping[str, object] -- which requires
+    # opting out of strict typing.
+    strict_typing=False,
 )
 def set_fact(
     tid: uuid.UUID,
@@ -1401,7 +1407,7 @@ def set_fact(
     source: ParameterSource,
     value: str,
     resource_id: str,
-    metadata: Optional[Mapping[str, str]] = None,
+    metadata: Optional[Mapping[str, object]] = None,
     recompile: bool = False,
     expires: Optional[bool] = True,
 ) -> ReturnValue[Fact]:
@@ -1414,7 +1420,7 @@ def set_fact(
     :param source: The source of the fact
     :param value: The value of the fact
     :param resource_id: The resource this fact belongs to
-    :param metadata: Optional. Metadata about the fact
+    :param metadata: Optional. Metadata about the fact: a json object, its values can be any json value.
     :param recompile: Optional. Whether to trigger a recompile if the value of the fact changed.
     :param expires: Optional. If the fact should expire or not. By default, facts expire.
     """
