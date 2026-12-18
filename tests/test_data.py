@@ -1018,7 +1018,7 @@ def test_text_sort_columns_sort_case_insensitively() -> None:
                 continue
             checked.add((order_class.__name__, name))
             assert (
-                isinstance(column_type, data.NaturalStringColumn) or (order_class.__name__, name) in no_case
+                isinstance(column_type, data.CaseInsensitiveStringColumn) or (order_class.__name__, name) in no_case
             ), f"{order_class.__name__} sorts text column {name} bytewise: declare it as a StringColumn"
     assert ("ResourceStatusOrder", "resource_id") in checked
     assert no_case <= checked
