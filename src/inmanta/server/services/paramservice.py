@@ -102,7 +102,7 @@ class ParameterService(protocol.ServerSlice):
     @handle(methods.get_param, param_id="id", env="tid")
     async def get_param(self, env: data.Environment, param_id: str, resource_id: Optional[ResourceIdStr] = None) -> Apireturn:
         if resource_id is None:
-            params = await data.Parameter.get_list(environment=env.id, name=param_id)
+            params = await data.Parameter.get_list(environment=env.id, name=param_id, limit=1)
         else:
             params = await data.Parameter.get_list(environment=env.id, name=param_id, resource_id=resource_id)
 

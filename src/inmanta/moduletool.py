@@ -31,6 +31,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import warnings
 import zipfile
 from argparse import ArgumentParser, RawTextHelpFormatter
 from collections import abc
@@ -66,7 +67,6 @@ from inmanta.module import (
     ModuleMetadata,
     ModuleMetadataFileNotFound,
     ModuleNotFoundException,
-    ModuleV1,
     ModuleV2,
     ModuleV2Metadata,
     ModuleV2Source,
@@ -88,6 +88,29 @@ class CommandDeprecationWarning(inmanta.warnings.InmantaWarning, FutureWarning):
     pass
 
 
+class DeprecatedFlag(argparse.Action):
+    """
+    A command line flag without effect, that raises a deprecation warning when it is used.
+    """
+
+    def __init__(self, option_strings: Sequence[str], dest: str, help: str | None = None) -> None:
+        super().__init__(option_strings, dest, nargs=0, default=False, help=help)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        warnings.warn(
+            CommandDeprecationWarning(
+                f"The {option_string} option is deprecated and will be removed in the next major version: it is ignored."
+            )
+        )
+        setattr(namespace, self.dest, True)
+
+
 def add_deps_check_arguments(parser: argparse.ArgumentParser) -> None:
     """
     Add the --no-strict-deps-check and --strict-deps-check options to the given parser.
@@ -95,16 +118,14 @@ def add_deps_check_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--no-strict-deps-check",
         dest="no_strict_deps_check",
-        action="store_true",
-        default=False,
-        help="[Deprecated] This flag is ignored. It will be removed in a future version.",
+        action=DeprecatedFlag,
+        help="[Deprecated] This flag is ignored. It will be removed in the next major version.",
     )
     parser.add_argument(
         "--strict-deps-check",
         dest="strict_deps_check",
-        action="store_true",
-        default=False,
-        help="[Deprecated] This flag is ignored. It will be removed in a future version.",
+        action=DeprecatedFlag,
+        help="[Deprecated] This flag is ignored. It will be removed in the next major version.",
     )
 
 
@@ -333,7 +354,7 @@ compatible with the dependencies specified by the updated modules.
 
     def download(self, install: bool) -> None:
         project = self.get_project()
-        downloadpath = project.downloadpath if project.downloadpath else os.path.join(project.path, "libs")
+        downloadpath = os.path.join(project.path, project.downloadpath if project.downloadpath else "libs")
         os.makedirs(downloadpath, exist_ok=True)
 
         dependencies, constraints = project.get_all_dependencies_and_constraints()
@@ -457,15 +478,6 @@ class ModuleTool(ModuleLikeTool):
         add.add_argument(
             "module_req",
             help="The name of the module, optionally with a version constraint.",
-        )
-        add.add_argument(
-            "--v2",
-            dest="v2",
-            help=(
-                "Add the given module as a V2 module. This is currently the only supported module version."
-                " This flag is kept for backwards compatibility."
-            ),
-            action="store_true",
         )
         add.add_argument(
             "--override",
@@ -644,7 +656,7 @@ When a development release is done using the --dev option, this command:
         if install:
             env.process_env.install_from_source(paths=[env.LocalPackagePath(path=paths_module_sources[0], editable=True)])
 
-    def add(self, module_req: str, v2: bool = True, override: bool = False) -> None:
+    def add(self, module_req: str, override: bool = False) -> None:
         """
         Add a module dependency to an Inmanta module or project.
 
@@ -731,16 +743,13 @@ When a development release is done using the --dev option, this command:
             return DummyProject()
 
     def construct_module(self, project: Optional[Project], path: str) -> Module:
-        """Construct a V1 or V2 module from a folder"""
+        """Construct a module from a folder"""
         try:
             return ModuleV2(project, path)
-        except (ModuleMetadataFileNotFound, InvalidMetadata, InvalidModuleException):
-            try:
-                return ModuleV1(project, path)
-            except (ModuleMetadataFileNotFound, InvalidModuleException):
-                raise InvalidModuleException(f"No module can be found at {path}")
-            except InvalidMetadata as e:
-                raise InvalidModuleException(e.msg)
+        except ModuleMetadataFileNotFound:
+            raise InvalidModuleException(f"No module can be found at {path}")
+        except InvalidMetadata as e:
+            raise InvalidModuleException(e.msg) from e
 
     def get_module(self, module: Optional[str] = None, project: Optional[Project] = None) -> Module:
         """Finds and loads a module, either based on the CWD or based on the name passed in as an argument and the project"""
@@ -750,7 +759,7 @@ When a development release is done using the --dev option, this command:
             return self.construct_module(project, path)
         else:
             project = self.get_project(load=True)
-            return project.get_module(module, allow_v1=True)
+            return project.get_module(module)
 
     # The return annotation is quoted because the list method below shadows builtins.list in this class' annotation scope.
     def get_modules(self, module: Optional[str] = None) -> "list[Module]":
@@ -804,7 +813,8 @@ When a development release is done using the --dev option, this command:
 
             reqv: str = ",".join(str(req.specifier) for req in specs[name] if len(req.specifier) > 0) or "*"
             matches: bool = all(version in req for req in specs[name])
-            editable: bool = mod.is_editable() if isinstance(mod, ModuleV2) else True
+            assert isinstance(mod, ModuleV2)
+            editable: bool = mod.is_editable()
 
             table.append((name, generation, editable, version, reqv, matches))
 
@@ -1205,9 +1215,6 @@ class Changelog:
                     "Failed to add changelog entry to section for version %s.",
                     str(version.base_version),
                 )
-
-
-ModuleChangelog = Changelog  # For backwards compatibility after class rename
 
 
 class ModuleBuildFailedError(Exception):

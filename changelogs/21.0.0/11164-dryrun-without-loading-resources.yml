@@ -1,0 +1,5 @@
+description: "A dryrun of a whole version takes the number of resources from the version, instead of loading every resource of the version."
+issue-nr: 11164
+change-type: patch
+destination-branches: [master, iso9]
+sections: {}

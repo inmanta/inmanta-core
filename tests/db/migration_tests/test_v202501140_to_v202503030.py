@@ -30,6 +30,7 @@ from inmanta.agent.code_manager import CodeManager
 from inmanta.db.repository.code import CodeRepository
 from inmanta.dto.code import InmantaModule as InmantaModuleDTO
 from inmanta.dto.code import ModuleFileMetadata
+from utils import MODULE_PYPROJECT_TOML
 
 file_name_regex = re.compile("test_v([0-9]{9})_to_v[0-9]{9}")
 part = file_name_regex.match(__name__)[1]
@@ -68,7 +69,7 @@ async def test_reregister_unchanged_module_after_upgrade(
     # The exporter transports the packaging files of the module alongside its python files
     for path, content in (
         (const.SETUP_CFG_FILE, b"[metadata]\nname = inmanta-module-std\n"),
-        (const.PYPROJECT_TOML_FILE, const.MODULE_PYPROJECT_TOML),
+        (const.PYPROJECT_TOML_FILE, MODULE_PYPROJECT_TOML),
     ):
         content_hash = hashlib.new("sha1", content).hexdigest()
         await postgresql_client.execute(

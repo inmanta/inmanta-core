@@ -34,16 +34,17 @@ from typing import Any, Callable, Generic, Optional, TypeVar, Union, cast, overl
 from tornado import concurrent
 
 import inmanta
-from inmanta import const, protocol, references, resources, tracing
+from inmanta import const, protocol, references, resources, tracing, util
 from inmanta.agent.cache import AgentCache
 from inmanta.const import ParameterSource, ResourceState
 from inmanta.dto.diff import AttributeStateChange
 from inmanta.dto.discovery import DiscoveredResourceInput
 from inmanta.dto.log import LogLine
-from inmanta.protocol import Result, json_encode
+from inmanta.protocol import Result
 from inmanta.stable_api import stable_api
 from inmanta.types import BaseModel, ResourceIdStr, SimpleTypes
 from inmanta.util import hash_file
+from inmanta.warnings import deprecated_module_attribute
 
 if typing.TYPE_CHECKING:
     import inmanta.agent.executor
@@ -507,7 +508,7 @@ class HandlerContext(LoggerABC):
             so anything not picked up by the json serializer will be lost anyways.
             """
             try:
-                return json.loads(json_encode(v))
+                return json.loads(util.to_json(v))
             except TypeError:
                 if inmanta.RUNNING_TESTS:
                     # Fail the test when the value is not serializable
@@ -1181,8 +1182,10 @@ class CRUDHandler(ResourceHandler[TPurgeableResource]):
                 )
 
 
-# This is kept for backwards compatibility with versions explicitly importing CRUDHandlerGeneric
-CRUDHandlerGeneric = CRUDHandler
+if typing.TYPE_CHECKING:
+    CRUDHandlerGeneric = CRUDHandler
+else:
+    __getattr__ = deprecated_module_attribute(__name__, {"CRUDHandlerGeneric": (CRUDHandler, "CRUDHandler")})
 
 
 @stable_api

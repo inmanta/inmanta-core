@@ -118,9 +118,9 @@ def get_libc_version() -> str:
 class EditableModuleInstall:
     """
     An inmanta module whose files are transported to the agent, because no package index can provide it: a module that
-    was installed in editable mode in the compiler venv, or a V1 module. It is rebuilt as an installable python package
-    from those files, each written at its path in the module's python package tree, and pip installed in editable mode
-    in the executor's venv.
+    was installed in editable mode in the compiler venv. It is rebuilt as an installable python package from those files,
+    each written at its path in the module's python package tree, and pip installed in editable mode in the executor's
+    venv.
 
     :param name: the inmanta module name (e.g. "std").
     :param version: the version registered for this module. The name, version and extras together are the module's

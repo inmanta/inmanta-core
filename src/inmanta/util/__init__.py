@@ -20,7 +20,6 @@ import asyncio
 import contextlib
 import dataclasses
 import datetime
-import enum
 import functools
 import hashlib
 import importlib.metadata
@@ -31,11 +30,11 @@ import logging
 import os
 import pathlib
 import pkgutil
+import re
 import socket
 import threading
 import time
 import typing
-import uuid
 import warnings
 from abc import ABC, abstractmethod
 from asyncio import AbstractEventLoop, CancelledError, Event, Lock, Task, ensure_future, gather
@@ -553,11 +552,8 @@ def parse_timestamp(timestamp: str) -> datetime.datetime:
     """
     Parse a timestamp into a timezone aware object. Naive timestamps are assumed to be UTC.
     """
-    try:
-        return datetime.datetime.strptime(timestamp, const.TIME_ISOFMT + "%z")
-    except ValueError:
-        # interpret naive datetimes as UTC
-        return datetime.datetime.strptime(timestamp, const.TIME_ISOFMT).replace(tzinfo=datetime.timezone.utc)
+    parsed = datetime.datetime.fromisoformat(timestamp)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=datetime.timezone.utc)
 
 
 class JSONSerializable(ABC):
@@ -575,100 +571,110 @@ class JSONSerializable(ABC):
         raise NotImplementedError()
 
 
-def _encode_common_types(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    Encode the types every Inmanta json encoder supports. A datetime is written as is, naive or not: the public encoders
-    below differ in how they interpret a naive datetime before they delegate to this one.
-    """
-    if isinstance(o, JSONSerializable):
-        return o.json_serialization_step()
-
-    if isinstance(o, (uuid.UUID, pydantic.AnyUrl, pydantic_core.Url)):
-        return str(o)
-
-    if isinstance(o, pydantic.SecretStr):
-        # Never serialize the secret value across a (de)serialization boundary (e.g. the policy
-        # engine input); emit the redacted form (str(SecretStr) == "**********").
-        return str(o)
-
-    if isinstance(o, datetime.datetime):
-        return o.isoformat(timespec="microseconds")
-
-    if hasattr(o, "to_dict"):
-        return o.to_dict()  # type: ignore
-
-    if isinstance(o, enum.Enum):
-        return o.name
-
-    if isinstance(o, Exception):
-        # Logs can push exceptions through RPC. Return a string representation.
-        return str(o)
-
-    if isinstance(o, pydantic.BaseModel):
-        return o.model_dump(by_alias=True)
-
-    if dataclasses.is_dataclass(o) and not isinstance(o, type):
-        return dataclasses.asdict(o)
-
-    LOGGER.error("Unable to serialize %s", o)
-    raise TypeError(repr(o) + " is not JSON serializable")
+_ANY_ADAPTER: pydantic.TypeAdapter[object] = pydantic.TypeAdapter(object)
 
 
-@stable_api
-def internal_json_encoder(o: object) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    Json encoder for values that stay inside the orchestrator, e.g. the ones stored in the database. A naive datetime is
-    taken to be local time and written with an explicit offset.
-    """
-    if isinstance(o, datetime.datetime):
-        # Internally, all naive datetime instances are assumed local. Returns ISO timestamp with explicit timezone offset.
-        return _encode_common_types(o if o.tzinfo is not None else o.astimezone())
-
-    return _encode_common_types(o)
-
-
-@stable_api
-def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> Union[ReturnTypes, "JSONSerializable"]:
-    """
-    Json encoder for values that cross the API. A naive datetime is taken to be UTC.
-
-    :param tz_aware: Whether to serialize timestamps as timezone aware objects or as naive implicit UTC.
-    """
-    if isinstance(o, datetime.datetime):
-        # Accross API boundaries, all naive datetime instances are assumed UTC.
-        return datetime_iso_format(o, tz_aware=tz_aware)
-
-    return _encode_common_types(o)
-
-
-@stable_api
-def to_jsonable(o: object) -> object:
-    """
-    Convert o into a value json can encode. Use it as a json.dumps default hook. Covers the values that cross the API and
-    the values a compile produces: an Unknown is written as its marker string and a reference is rejected. A naive datetime
-    is taken to be UTC.
-    """
+def _to_json_fallback(o: object) -> object:
+    """Encode the Inmanta types pydantic does not know."""
     # Not at module scope: inmanta.references imports this module
     from inmanta.references import Reference
 
+    if isinstance(o, JSONSerializable):
+        return o.json_serialization_step()
     if isinstance(o, Unknown):
         return const.UNKNOWN_STRING
-
     if isinstance(o, Reference):
         # Never stringify a reference, e.g. in a log argument: log the value instead. A reported change holds None instead.
         raise ValueError(f"{o!r} is a reference, it can not be serialized. Report or log its value instead.")
+    if isinstance(o, Exception):
+        # Logs can push exceptions through RPC
+        return str(o)
+    to_dict = getattr(o, "to_dict", None)
+    if callable(to_dict):
+        return to_dict()
+    raise TypeError(f"{o!r} is not JSON serializable")
 
-    return api_boundary_json_encoder(o)
+
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _replace_surrogates(value: object) -> object:
+    """Replace lone surrogates, which UTF-8 can not encode, in the string values of a json compatible value."""
+    if isinstance(value, str):
+        return _SURROGATE.sub("�", value)
+    if isinstance(value, list):
+        return [_replace_surrogates(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _replace_surrogates(v) for k, v in value.items()}
+    return value
 
 
 @stable_api
 def to_json(value: object) -> bytes:
     """
-    Encode a value as UTF-8 json, the way the API does, with to_jsonable for the values json can not encode itself.
-    Use it instead of the other json encoders: those are deprecated in ISO10, this one stays.
+    Encode a value as UTF-8 json, the way the API does: pydantic's json mode, extended with the Inmanta types (an Unknown
+    is written as its marker string, a reference is rejected). Notably, an enum is written as its value, a timestamp as
+    e.g. 2026-01-01T12:00:00Z and a naive timestamp without offset: values crossing the API must be timezone aware.
+    A lone surrogate in a string value, e.g. from undecodable command output, is written as U+FFFD.
+
+    :raises TypeError: The value holds a type that can not be serialized.
+    :raises ValueError: The value holds a reference.
     """
-    # see json_encode in tornado.escape
-    return json.dumps(value, default=to_jsonable).replace("</", "<\\/").encode()
+    # pydantic wraps an exception of the fallback without chaining it: keep it to raise it as is
+    fallback_errors: list[Exception] = []
+
+    def fallback(o: object) -> object:
+        try:
+            return _to_json_fallback(o)
+        except Exception as e:
+            fallback_errors.append(e)
+            raise
+
+    try:
+        encoded = _ANY_ADAPTER.dump_json(value, by_alias=True, fallback=fallback)
+    except pydantic_core.PydanticSerializationError as e:
+        if fallback_errors:
+            raise fallback_errors[0]
+        # Retry, replacing lone surrogates in string values, which UTF-8 can not encode. Any other problem makes the retry
+        # fail as well.
+        try:
+            plain = _ANY_ADAPTER.dump_python(value, mode="json", by_alias=True, fallback=fallback)
+            encoded = _ANY_ADAPTER.dump_json(_replace_surrogates(plain))
+        except Exception as retry_error:
+            if fallback_errors:
+                # A value the first pass did not reach
+                raise fallback_errors[0]
+            raise TypeError(str(e)) from retry_error
+    # Escape </ so the json can be embedded in html, see json_encode in tornado.escape
+    return encoded.replace(b"</", b"<\\/")
+
+
+@stable_api
+def to_jsonable(o: object) -> object:
+    """
+    Convert o into a value json can encode, like to_json does. Use it as a json.dumps default hook. For text that must stay
+    byte for byte stable, e.g. a hash: json.dumps keeps writing the separators and the plain values, only the other values
+    go through to_json.
+    """
+    return json.loads(to_json(o))
+
+
+@stable_api
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def api_boundary_json_encoder(o: object, tz_aware: bool = True) -> object:
+    """
+    Deprecated json.dumps default hook: encodes o like to_json does, tz_aware is ignored.
+    """
+    return to_jsonable(o)
+
+
+@stable_api
+@warnings.deprecated("Use inmanta.util.to_json instead")
+def internal_json_encoder(o: object) -> object:
+    """
+    Deprecated json.dumps default hook: encodes o like to_json does.
+    """
+    return to_jsonable(o)
 
 
 def add_future(future: Coroutine[object, None, T]) -> Task[T]:
