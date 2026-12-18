@@ -269,7 +269,7 @@ those types.
 
 .. note::
     The type classes themselves do not represent inmanta types, their instances do. For example, the
-    type representation for the inmanta type ``number`` is ``Number()``, not ``Number``.
+    type representation for the inmanta type ``int`` is ``Integer()``, not ``Integer``.
 
 
 Protocol
