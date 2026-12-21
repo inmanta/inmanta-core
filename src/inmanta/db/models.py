@@ -48,6 +48,7 @@ from sqlalchemy import (
     case,
     column,
     event,
+    func,
     or_,
     text,
 )
@@ -58,6 +59,22 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, class_mapper, foreign, mappe
 # The models are maintained by hand: tests/db/test_sqlalchemy_model_sync.py checks them against the database schema.
 # Most of them are read-only projections without validation beyond typing. Only write a table through a repository whose
 # model validates its values on assignment, like Token (see inmanta.db.repository.token).
+
+
+# A string that compares bytewise, through the C collation. Indexes on such a column don't depend on the collation of the
+# database, whose sort order can change when the operating system of the database server is upgraded. Every text column
+# uses it. Bytewise order isn't alphabetical, it puts "Zeta" before "alpha": a list that users see sorts on
+# (lower(col), col).
+BYTEWISE_STRING = String(collation="C")
+
+
+def bytewise_enum(enum: Enum) -> Enum:
+    """
+    Return the given enum type, stored as a string that compares bytewise, see BYTEWISE_STRING. A non-native Enum is
+    stored as a string, but its constructor doesn't accept a collation.
+    """
+    enum.collation = "C"
+    return enum
 
 
 class Base(DeclarativeBase):
@@ -122,9 +139,9 @@ class InmantaModule(Base):
         PrimaryKeyConstraint("environment", "name", "version", name="inmanta_module_pkey"),
     )
 
-    name: Mapped[str] = mapped_column(String, primary_key=True, doc="The name of the module")
+    name: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True, doc="The name of the module")
     version: Mapped[str] = mapped_column(
-        String,
+        BYTEWISE_STRING,
         primary_key=True,
         doc=(
             "The version of the module. This is either the pep 440 version of the module (if it was installed as a "
@@ -134,7 +151,7 @@ class InmantaModule(Base):
     )
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The environment this module belongs to")
     requirements: Mapped[list[str]] = mapped_column(
-        ARRAY(String()),
+        ARRAY(BYTEWISE_STRING),
         nullable=False,
         server_default=text("ARRAY[]::character varying[]"),
         doc=(
@@ -176,15 +193,15 @@ class ModuleFiles(Base):
     )
 
     inmanta_module_name: Mapped[str] = mapped_column(
-        String, primary_key=True, doc="The name of the inmanta module this file belongs to"
+        BYTEWISE_STRING, primary_key=True, doc="The name of the inmanta module this file belongs to"
     )
     inmanta_module_version: Mapped[str] = mapped_column(
-        String, primary_key=True, doc="The version of the inmanta module this file belongs to"
+        BYTEWISE_STRING, primary_key=True, doc="The version of the inmanta module this file belongs to"
     )
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The environment this module file belongs to")
-    file_content_hash: Mapped[str] = mapped_column(String, nullable=False, doc="The content hash of the file")
+    file_content_hash: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False, doc="The content hash of the file")
     path: Mapped[str] = mapped_column(
-        String,
+        BYTEWISE_STRING,
         primary_key=True,
         doc="The path of the file relative to the root of the module's python package tree, see ModuleFileMetadata.path",
     )
@@ -225,13 +242,13 @@ class ConfigurationModelModules(Base):
     )
 
     cm_version: Mapped[int] = mapped_column(Integer, primary_key=True, doc="The configuration model version")
-    inmanta_module_name: Mapped[str] = mapped_column(String, primary_key=True, doc="The name of the inmanta module")
+    inmanta_module_name: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True, doc="The name of the inmanta module")
     inmanta_module_version: Mapped[str] = mapped_column(
-        String, nullable=False, doc="The version of the inmanta module this model version uses"
+        BYTEWISE_STRING, nullable=False, doc="The version of the inmanta module this model version uses"
     )
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The environment this record belongs to")
     extras: Mapped[list[str]] = mapped_column(
-        ARRAY(String()),
+        ARRAY(BYTEWISE_STRING),
         nullable=False,
         server_default=text("ARRAY[]::character varying[]"),
         doc=(
@@ -284,8 +301,8 @@ class AgentModules(Base):
     )
 
     cm_version: Mapped[int] = mapped_column(Integer, primary_key=True, doc="The configuration model version")
-    inmanta_module_name: Mapped[str] = mapped_column(String, primary_key=True, doc="The name of the inmanta module")
-    agent_name: Mapped[str] = mapped_column(String, primary_key=True, doc="The name of the agent")
+    inmanta_module_name: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True, doc="The name of the inmanta module")
+    agent_name: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True, doc="The name of the agent")
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The environment this record belongs to")
 
     agent: Mapped["Agent"] = relationship("Agent", back_populates="agent_modules", viewonly=True)
@@ -298,7 +315,7 @@ class File(Base):
     __tablename__ = "file"
     __table_args__ = (PrimaryKeyConstraint("content_hash", name="file_pkey"),)
 
-    content_hash: Mapped[str] = mapped_column(String, primary_key=True, doc="The SHA1 hash of the file content")
+    content_hash: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True, doc="The SHA1 hash of the file content")
     content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False, doc="The content of the file")
 
     module_files: Mapped[list["ModuleFiles"]] = relationship("ModuleFiles", back_populates="file")
@@ -309,8 +326,8 @@ class InmantaUser(Base):
     __table_args__ = (PrimaryKeyConstraint("id", name="user_pkey"), UniqueConstraint("username", name="user_username_key"))
 
     id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The id of the user")
-    username: Mapped[str] = mapped_column(String, nullable=False, doc="The username")
-    password_hash: Mapped[str] = mapped_column(String, nullable=False, doc="The hashed password")
+    username: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False, doc="The username")
+    password_hash: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False, doc="The hashed password")
     auth_method: Mapped[str] = mapped_column(
         Enum("database", "oidc", name="auth_method"), nullable=False, doc="The authentication method used by this user"
     )
@@ -343,18 +360,20 @@ class Token(SetValidatedMixin, Base):
 
     jti: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The unique identifier of the token (its jti claim)")
     created_by: Mapped[str | None] = mapped_column(
-        String, doc="The user that created the token, or None when it was created by a service token"
+        BYTEWISE_STRING, doc="The user that created the token, or None when it was created by a service token"
     )
     client_types: Mapped[list[ClientType]] = mapped_column(
         ARRAY(
-            Enum(
-                ClientType,
-                native_enum=False,
-                create_constraint=False,
-                # The column is an unbounded varchar array in the database. Without this, the type would default to a
-                # varchar of the length of the longest enum value.
-                length=None,
-                values_callable=lambda enum_cls: [m.value for m in enum_cls],
+            bytewise_enum(
+                Enum(
+                    ClientType,
+                    native_enum=False,
+                    create_constraint=False,
+                    # The column is an unbounded varchar array in the database. Without this, the type would default to a
+                    # varchar of the length of the longest enum value.
+                    length=None,
+                    values_callable=lambda enum_cls: [m.value for m in enum_cls],
+                )
             )
         ),
         nullable=False,
@@ -394,7 +413,7 @@ class Project(Base):
     __table_args__ = (PrimaryKeyConstraint("id", name="project_pkey"), UniqueConstraint("name", name="project_name_key"))
 
     id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The id of the project")
-    name: Mapped[str] = mapped_column(String, nullable=False)
+    name: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
 
     environment: Mapped[list["Environment"]] = relationship("Environment", back_populates="project_")
 
@@ -404,7 +423,7 @@ class Role(Base):
     __table_args__ = (PrimaryKeyConstraint("id", name="role_pkey"), UniqueConstraint("name", name="role_name_key"))
 
     id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The id of the role")
-    name: Mapped[str] = mapped_column(String, nullable=False, doc="The name of the role")
+    name: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False, doc="The name of the role")
 
     role_assignment: Mapped[list["RoleAssignment"]] = relationship("RoleAssignment", back_populates="role")
 
@@ -413,7 +432,7 @@ class Schemamanager(Base):
     __tablename__ = "schemamanager"
     __table_args__ = (PrimaryKeyConstraint("name", name="schemamanager_pkey"),)
 
-    name: Mapped[str] = mapped_column(String, primary_key=True, doc="The name of the schema component")
+    name: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True, doc="The name of the schema component")
     installed_versions: Mapped[Optional[list[int]]] = mapped_column(
         ARRAY(Integer()), doc="The list of installed schema versions"
     )
@@ -428,15 +447,15 @@ class Environment(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
-    name: Mapped[str] = mapped_column(String, nullable=False)
+    name: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
     project: Mapped[uuid.UUID] = mapped_column(UUID, nullable=False)
     halted: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
-    repo_url: Mapped[Optional[str]] = mapped_column(String, server_default=text("''::character varying"))
-    repo_branch: Mapped[Optional[str]] = mapped_column(String, server_default=text("''::character varying"))
+    repo_url: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING, server_default=text("''::character varying"))
+    repo_branch: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING, server_default=text("''::character varying"))
     settings: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     last_version: Mapped[Optional[int]] = mapped_column(Integer, server_default=text("0"))
-    description: Mapped[Optional[str]] = mapped_column(String(255), server_default=text("''::character varying"))
-    icon: Mapped[Optional[str]] = mapped_column(String(65535), server_default=text("''::character varying"))
+    description: Mapped[Optional[str]] = mapped_column(String(255, collation="C"), server_default=text("''::character varying"))
+    icon: Mapped[Optional[str]] = mapped_column(String(65535, collation="C"), server_default=text("''::character varying"))
     is_marked_for_deletion: Mapped[Optional[bool]] = mapped_column(Boolean, server_default=text("false"))
 
     project_: Mapped["Project"] = relationship("Project", back_populates="environment")
@@ -473,7 +492,7 @@ class SchedulerSession(Base):
         Index("schedulersession_sid_expired_index", "sid", "expired", unique=True),
     )
 
-    hostname: Mapped[str] = mapped_column(String, nullable=False)
+    hostname: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
     environment: Mapped[uuid.UUID] = mapped_column(UUID, nullable=False)
     sid: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
     first_seen: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(True))
@@ -528,11 +547,11 @@ class Compile(Base):
     compile_data: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONB)
     partial: Mapped[Optional[bool]] = mapped_column(Boolean, server_default=text("false"))
     removed_resource_sets: Mapped[Optional[list[str]]] = mapped_column(
-        ARRAY(String()), server_default=text("ARRAY[]::character varying[]")
+        ARRAY(BYTEWISE_STRING), server_default=text("ARRAY[]::character varying[]")
     )
     notify_failed_compile: Mapped[Optional[bool]] = mapped_column(Boolean)
-    failed_compile_message: Mapped[Optional[str]] = mapped_column(String)
-    exporter_plugin: Mapped[Optional[str]] = mapped_column(String)
+    failed_compile_message: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING)
+    exporter_plugin: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING)
     used_environment_variables: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONB)
 
     environment_: Mapped["Environment"] = relationship("Environment", back_populates="compile")
@@ -567,7 +586,7 @@ class Configurationmodel(Base):
     total: Mapped[Optional[int]] = mapped_column(Integer, server_default=text("0"))
     partial_base: Mapped[Optional[int]] = mapped_column(Integer)
     pip_config: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONB)
-    project_constraints: Mapped[Optional[str]] = mapped_column(String)
+    project_constraints: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING)
 
     environment_: Mapped["Environment"] = relationship("Environment", back_populates="configurationmodel")
     resource_set: Mapped[list["ResourceSet"]] = relationship(
@@ -590,16 +609,22 @@ class Discoveredresource(Base):
             ["environment"], ["environment.id"], ondelete="CASCADE", name="unmanagedresource_environment_fkey"
         ),
         PrimaryKeyConstraint("environment", "discovered_resource_id", name="discoveredresource_pkey"),
+        Index(
+            "discoveredresource_env_lower_discovered_resource_id_index",
+            "environment",
+            func.lower(column("discovered_resource_id")),
+            "discovered_resource_id",
+        ),
     )
 
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
-    discovered_resource_id: Mapped[str] = mapped_column(String, primary_key=True)
+    discovered_resource_id: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True)
     values: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     discovered_at: Mapped[datetime.datetime] = mapped_column(DateTime(True), nullable=False)
-    discovery_resource_id: Mapped[str] = mapped_column(String, nullable=False)
-    resource_type: Mapped[str] = mapped_column(String, nullable=False)
-    agent: Mapped[str] = mapped_column(String, nullable=False)
-    resource_id_value: Mapped[str] = mapped_column(String, nullable=False)
+    discovery_resource_id: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
+    resource_type: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
+    agent: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
+    resource_id_value: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
 
     environment_: Mapped["Environment"] = relationship("Environment", back_populates="discoveredresource")
 
@@ -614,11 +639,11 @@ class Environmentmetricsgauge(Base):
     )
 
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
-    metric_name: Mapped[str] = mapped_column(String, primary_key=True)
+    metric_name: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True)
     timestamp: Mapped[datetime.datetime] = mapped_column(DateTime(True), primary_key=True)
     count: Mapped[int] = mapped_column(Integer, nullable=False)
     category: Mapped[str] = mapped_column(
-        String,
+        BYTEWISE_STRING,
         primary_key=True,
         server_default=text("'__None__'::character varying"),
     )
@@ -636,12 +661,12 @@ class Environmentmetricstimer(Base):
     )
 
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
-    metric_name: Mapped[str] = mapped_column(String, primary_key=True)
+    metric_name: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True)
     timestamp: Mapped[datetime.datetime] = mapped_column(DateTime(True), primary_key=True)
     count: Mapped[int] = mapped_column(Integer, nullable=False)
     value: Mapped[float] = mapped_column(Double(53), nullable=False)
     category: Mapped[str] = mapped_column(
-        String,
+        BYTEWISE_STRING,
         primary_key=True,
         server_default=text("'__None__'::character varying"),
     )
@@ -661,15 +686,15 @@ class Notification(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
     created: Mapped[datetime.datetime] = mapped_column(DateTime(True), nullable=False)
-    title: Mapped[str] = mapped_column(String, nullable=False)
-    message: Mapped[str] = mapped_column(String, nullable=False)
+    title: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
+    message: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
     read: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     cleared: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     severity: Mapped[Optional[str]] = mapped_column(
         Enum("message", "info", "success", "warning", "error", name="notificationseverity"),
         server_default=text("'message'::notificationseverity"),
     )
-    uri: Mapped[Optional[str]] = mapped_column(String)
+    uri: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING)
     compile_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID)
 
     compile: Mapped[Optional["Compile"]] = relationship("Compile", back_populates="notification")
@@ -688,12 +713,12 @@ class Parameter(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
-    name: Mapped[str] = mapped_column(String, nullable=False)
-    value: Mapped[str] = mapped_column(String, nullable=False, server_default=text("''::character varying"))
+    name: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
+    value: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False, server_default=text("''::character varying"))
     environment: Mapped[uuid.UUID] = mapped_column(UUID, nullable=False)
-    source: Mapped[str] = mapped_column(String, nullable=False)
+    source: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
     expires: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("true"))
-    resource_id: Mapped[Optional[str]] = mapped_column(String, server_default=text("''::character varying"))
+    resource_id: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING, server_default=text("''::character varying"))
     updated: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(True))
     metadata_: Mapped[Optional[dict[str, Any]]] = mapped_column("metadata", JSONB, doc="Metadata for the parameter")
 
@@ -718,7 +743,6 @@ class ResourcePersistentState(Base):
             use_alter=True,
         ),
         PrimaryKeyConstraint("environment", "resource_id", name="resource_persistent_state_pkey"),
-        Index("resource_persistent_state_environment_agent_resource_id_idx", "environment", "agent", "resource_id"),
         Index(
             "resource_persistent_state_environment_resource_id_orphaned_after", "environment", "resource_id", "orphaned_after"
         ),
@@ -728,13 +752,36 @@ class ResourcePersistentState(Base):
             postgresql_where=text("orphaned_after IS NULL"),
         ),
         Index(
-            "resource_persistent_state_environment_resource_id_value_res_idx", "environment", "resource_id_value", "resource_id"
+            "resource_persistent_state_env_lower_agent_index",
+            "environment",
+            func.lower(column("agent")),
+            "agent",
+            func.lower(column("resource_id")),
         ),
-        Index("resource_persistent_state_environment_resource_type_resourc_idx", "environment", "resource_type", "resource_id"),
+        Index(
+            "resource_persistent_state_env_lower_resource_type_index",
+            "environment",
+            func.lower(column("resource_type")),
+            "resource_type",
+            func.lower(column("resource_id")),
+        ),
+        Index(
+            "resource_persistent_state_env_lower_resource_id_value_index",
+            "environment",
+            func.lower(column("resource_id_value")),
+            "resource_id_value",
+            func.lower(column("resource_id")),
+        ),
+        Index(
+            "resource_persistent_state_env_lower_resource_id_index",
+            "environment",
+            func.lower(column("resource_id")),
+            "resource_id",
+        ),
     )
 
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
-    resource_id: Mapped[str] = mapped_column(String, primary_key=True)
+    resource_id: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True)
     last_non_deploying_status: Mapped[str] = mapped_column(
         Enum(
             "unavailable",
@@ -752,20 +799,20 @@ class ResourcePersistentState(Base):
         nullable=False,
         server_default=text("'available'::non_deploying_resource_state"),
     )
-    resource_type: Mapped[str] = mapped_column(String, nullable=False)
-    agent: Mapped[str] = mapped_column(String, nullable=False)
-    resource_id_value: Mapped[str] = mapped_column(String, nullable=False)
+    resource_type: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
+    agent: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
+    resource_id_value: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
     is_undefined: Mapped[bool] = mapped_column(Boolean, nullable=False)
     orphaned_after: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    last_handler_run: Mapped[str] = mapped_column(String, nullable=False)
-    blocked: Mapped[str] = mapped_column(String, nullable=False)
+    last_handler_run: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
+    blocked: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
     created: Mapped[datetime.datetime] = mapped_column(DateTime(True), nullable=False)
     last_handler_run_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(True))
     last_success: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(True))
     last_produced_events: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(True))
-    last_deployed_attribute_hash: Mapped[Optional[str]] = mapped_column(String)
+    last_deployed_attribute_hash: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING)
     last_deployed_version: Mapped[Optional[int]] = mapped_column(Integer)
-    current_intent_attribute_hash: Mapped[Optional[str]] = mapped_column(String)
+    current_intent_attribute_hash: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING)
     is_deploying: Mapped[Optional[bool]] = mapped_column(Boolean, server_default=text("false"))
     last_handler_run_compliant: Mapped[Optional[bool]] = mapped_column(Boolean)
     non_compliant_diff: Mapped[Optional[uuid.UUID]] = mapped_column(
@@ -839,7 +886,9 @@ class ResourceDiff(Base):
         UUID, primary_key=True, server_default=text("gen_random_uuid()"), doc="The id of this diff"
     )
     environment: Mapped[uuid.UUID] = mapped_column(UUID, nullable=False, doc="The environment this diff belongs to")
-    resource_id: Mapped[str] = mapped_column(String, nullable=False, doc="The id of the resource this diff was observed on")
+    resource_id: Mapped[str] = mapped_column(
+        BYTEWISE_STRING, nullable=False, doc="The id of the resource this diff was observed on"
+    )
     diff: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, doc="The current and desired value of each attribute that differs"
     )
@@ -856,7 +905,7 @@ class ResourceSet(Base):
 
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
     id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
-    name: Mapped[Optional[str]] = mapped_column(String)
+    name: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING)
 
     configurationmodel: Mapped[list["Configurationmodel"]] = relationship(
         "Configurationmodel", secondary="resource_set_configuration_model", back_populates="resource_set"
@@ -929,12 +978,12 @@ class DryrunResource(Base):
     )
 
     dryrun_id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The dry run this result belongs to")
-    resource_id: Mapped[str] = mapped_column(String, primary_key=True, doc="The id of the resource, without version")
+    resource_id: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True, doc="The id of the resource, without version")
     changes: Mapped[dict[str, object]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb"), doc="The changes the handler reported"
     )
     diff_status: Mapped[Optional[str]] = mapped_column(
-        String, doc="Why the resource was not dry-run, or None when its handler ran"
+        BYTEWISE_STRING, doc="Why the resource was not dry-run, or None when its handler ran"
     )
 
     dryrun: Mapped["Dryrun"] = relationship("Dryrun", back_populates="dryrun_resource")
@@ -951,12 +1000,12 @@ class Report(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
     started: Mapped[datetime.datetime] = mapped_column(DateTime(True), nullable=False)
-    command: Mapped[str] = mapped_column(String, nullable=False)
-    name: Mapped[str] = mapped_column(String, nullable=False)
+    command: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
+    name: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
     compile: Mapped[uuid.UUID] = mapped_column(UUID, nullable=False)
     completed: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(True))
-    errstream: Mapped[Optional[str]] = mapped_column(String, server_default=text("''::character varying"))
-    outstream: Mapped[Optional[str]] = mapped_column(String, server_default=text("''::character varying"))
+    errstream: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING, server_default=text("''::character varying"))
+    outstream: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING, server_default=text("''::character varying"))
     returncode: Mapped[Optional[int]] = mapped_column(Integer)
 
     compile_: Mapped["Compile"] = relationship("Compile", back_populates="report")
@@ -985,13 +1034,13 @@ class Resource(Base):
     )
 
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
-    resource_id: Mapped[str] = mapped_column(String, primary_key=True)
-    agent: Mapped[str] = mapped_column(String, nullable=False)
-    resource_type: Mapped[str] = mapped_column(String, nullable=False)
-    resource_id_value: Mapped[str] = mapped_column(String, nullable=False)
+    resource_id: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True)
+    agent: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
+    resource_type: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
+    resource_id_value: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
     resource_set: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
     attributes: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONB)
-    attribute_hash: Mapped[Optional[str]] = mapped_column(String)
+    attribute_hash: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING)
     is_undefined: Mapped[Optional[bool]] = mapped_column(Boolean, server_default=text("false"))
 
     resource_set_: Mapped["ResourceSet"] = relationship("ResourceSet", back_populates="resource")
@@ -1054,7 +1103,7 @@ class Resourceaction(Base):
     started: Mapped[datetime.datetime] = mapped_column(DateTime(True), nullable=False)
     environment: Mapped[uuid.UUID] = mapped_column(UUID, nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
-    resource_version_ids: Mapped[list[str]] = mapped_column(ARRAY(String()), nullable=False)
+    resource_version_ids: Mapped[list[str]] = mapped_column(ARRAY(BYTEWISE_STRING), nullable=False)
     finished: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime(True))
     messages: Mapped[Optional[list[dict[str, Any]]]] = mapped_column(ARRAY(JSONB()))
     status: Mapped[Optional[str]] = mapped_column(
@@ -1099,11 +1148,11 @@ class Unknownparameter(Base):
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
-    name: Mapped[str] = mapped_column(String, nullable=False)
+    name: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
     environment: Mapped[uuid.UUID] = mapped_column(UUID, nullable=False)
-    source: Mapped[str] = mapped_column(String, nullable=False)
+    source: Mapped[str] = mapped_column(BYTEWISE_STRING, nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
-    resource_id: Mapped[Optional[str]] = mapped_column(String, server_default=text("''::character varying"))
+    resource_id: Mapped[Optional[str]] = mapped_column(BYTEWISE_STRING, server_default=text("''::character varying"))
     metadata_: Mapped[Optional[dict[str, Any]]] = mapped_column("metadata", JSONB, doc="Metadata for the unknown parameter")
     resolved: Mapped[Optional[bool]] = mapped_column(Boolean, server_default=text("false"))
 
@@ -1121,7 +1170,7 @@ class Agent(Base):
     )
 
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True)
-    name: Mapped[str] = mapped_column(String, primary_key=True)
+    name: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True)
     paused: Mapped[Optional[bool]] = mapped_column(Boolean, server_default=text("false"))
     unpause_on_resume: Mapped[Optional[bool]] = mapped_column(Boolean)
 
@@ -1147,7 +1196,7 @@ class ResourceactionResource(Base):
 
     environment: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The environment this record belongs to")
     resource_action_id: Mapped[uuid.UUID] = mapped_column(UUID, primary_key=True, doc="The id of the resource action")
-    resource_id: Mapped[str] = mapped_column(String, primary_key=True, doc="The id of the resource")
+    resource_id: Mapped[str] = mapped_column(BYTEWISE_STRING, primary_key=True, doc="The id of the resource")
     resource_version: Mapped[int] = mapped_column(Integer, primary_key=True, doc="The version of the resource")
 
     resource_action: Mapped["Resourceaction"] = relationship("Resourceaction", back_populates="resourceaction_resource")
