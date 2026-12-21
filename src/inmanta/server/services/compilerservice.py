@@ -622,11 +622,9 @@ class CompileRun:
                     yield self._end_stage(0)
 
                     # clone repo and install project
-                    cmd = ["git", "clone"]
+                    cmd = ["git", "clone", repo_url, "."]
                     if repo_branch:
                         cmd.extend(["-b", repo_branch])
-                    # Make sure the repo_url is never interpreted as an option
-                    cmd.extend(["--", repo_url, "."])
                     yield self._run_compile_stage("Cloning repository", cmd, project_dir)
                     yield ensure_venv()
                     yield install_modules()

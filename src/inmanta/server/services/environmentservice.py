@@ -24,7 +24,6 @@ import logging
 import os
 import re
 import shutil
-import urllib.parse
 import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Set
@@ -109,12 +108,6 @@ class EnvironmentService(protocol.ServerSlice):
     # do not overlap.
     environment_state_operation_lock: asyncio.Lock
     icon_regex: Pattern[str] = re.compile("^(image/png|image/jpeg|image/webp|image/svg\\+xml);(base64),(.+)$")
-    allowed_repository_url_schemes: Set[str] = frozenset({"https", "http", "ssh", "git+ssh", "ssh+git", "git", "ftp", "ftps"})
-    # The scp-like syntax of git: [user@]host:path. Git only treats a value as scp-like when its first colon comes
-    # before its first slash. Otherwise (e.g. /srv/repo:x) git treats it as a path on the local file system.
-    scp_like_repository_url_regex: Pattern[str] = re.compile("^([^@/:]+@)?[^@/:]+:[^:].*$")
-    # The <transport>::<address> syntax of git, which runs a remote helper (e.g. ext::<command>).
-    transport_helper_repository_url_regex: Pattern[str] = re.compile("^[A-Za-z][A-Za-z0-9+.-]*::")
 
     def __init__(self) -> None:
         super().__init__(SLICE_ENVIRONMENT)
@@ -388,8 +381,6 @@ class EnvironmentService(protocol.ServerSlice):
 
         repository = repository.strip() if repository else ""
         branch = branch.strip() if branch else ""
-        self.validate_repository(repository)
-        self.validate_branch(branch)
 
         # fetch the project first
         project = await data.Project.get_by_id(project_id)
@@ -435,40 +426,6 @@ class EnvironmentService(protocol.ServerSlice):
         else:
             raise BadRequest("The value supplied for the icon parameter is invalid")
 
-    def validate_repository(self, repository: str) -> None:
-        """
-        Raise a BadRequest when the given repository is not a remote git url with an allowed scheme or an scp-like
-        git url. An empty string is accepted, it indicates that the environment has no repository.
-        """
-        if repository == "":
-            return
-        # The compiler passes the repository as a command line argument to git. A value starting with '-' would be
-        # interpreted as an option (e.g. --upload-pack=<command>), which can execute arbitrary commands.
-        if repository.startswith("-") or self.transport_helper_repository_url_regex.match(repository):
-            raise BadRequest(f"The repository url {repository} is not allowed.")
-        if "://" in repository:
-            parsed_url = urllib.parse.urlsplit(repository)
-            if parsed_url.scheme.lower() not in self.allowed_repository_url_schemes or not parsed_url.netloc:
-                raise BadRequest(
-                    f"The repository url {repository} has an invalid schema. Supported url schemes:"
-                    f" {', '.join(sorted(self.allowed_repository_url_schemes))}."
-                )
-            return
-        if not self.scp_like_repository_url_regex.match(repository):
-            raise BadRequest(
-                f"The repository url {repository} is not allowed. Use an url or the scp-like syntax [user@]host:path."
-            )
-
-    def validate_branch(self, branch: str) -> None:
-        """
-        Raise a BadRequest when the given branch could be interpreted as a command line option by git.
-
-        The compiler passes the branch as a command line argument to git (git clone -b <branch>,
-        git checkout <branch>). A value starting with '-' would be interpreted as an option.
-        """
-        if branch.startswith("-"):
-            raise BadRequest(f"The branch name {branch} is not allowed: it must not start with '-'.")
-
     @handle(methods_v2.environment_modify, environment_id="id")
     async def environment_modify(
         self,
@@ -494,14 +451,10 @@ class EnvironmentService(protocol.ServerSlice):
 
         fields: dict[str, str | int | uuid.UUID] = {"name": name}
         if repository is not None:
-            repository = repository.strip()
-            self.validate_repository(repository)
-            fields["repo_url"] = repository
+            fields["repo_url"] = repository.strip()
 
         if branch is not None:
-            branch = branch.strip()
-            self.validate_branch(branch)
-            fields["repo_branch"] = branch
+            fields["repo_branch"] = branch.strip()
 
         # Update the project field if requested and the project exists
         if project_id is not None:

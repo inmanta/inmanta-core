@@ -80,11 +80,10 @@ async def test_environment(server, client, cli, tmpdir):
     project_id = result.result["project"]["id"]
 
     # create a new environment
-    repo_url = "https://github.com/inmanta/test.git"
-    result = await cli.run("environment", "create", "-n", "test1", "-r", repo_url, "-b", "dev1", "-p", project_name)
+    result = await cli.run("environment", "create", "-n", "test1", "-r", "/git/repo", "-b", "dev1", "-p", project_name)
     assert result.exit_code == 0
 
-    result = await cli.run("environment", "create", "-n", "test2", "-r", repo_url, "-b", "dev2", "-p", project_id)
+    result = await cli.run("environment", "create", "-n", "test2", "-r", "/git/repo", "-b", "dev2", "-p", project_id)
     assert result.exit_code == 0
 
     environments = await client.list_environments()
@@ -109,7 +108,7 @@ async def test_environment(server, client, cli, tmpdir):
 
     result = await cli.run("environment", "show", "--format", "{id}--{name}--{project_id}--{repo_url}--{repo_branch}", env_name)
     assert result.exit_code == 0
-    assert result.output.strip() == f"{env_id}--{env_name}--{project_id}--{repo_url}--dev1"
+    assert result.output.strip() == f"{env_id}--{env_name}--{project_id}--/git/repo--dev1"
 
     result = await cli.run("environment", "show", env_id)
     assert result.exit_code == 0

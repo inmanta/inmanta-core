@@ -194,8 +194,7 @@ def environment_create(
 
     :param project_id: The id of the project this environment belongs to
     :param name: The name of the environment. The name should be unique for each project.
-    :param repository: The url of the git repository: an url with scheme http, https, ssh, git+ssh, ssh+git, git, ftp
-                       or ftps, or the scp-like syntax [user@]host:path.
+    :param repository: The url (in git form) of the repository
     :param branch: The name of the branch in the repository
     :param environment_id: A unique environment id, if none an id is allocated by the server
     :param description: The description of the environment, maximum 255 characters
@@ -225,8 +224,7 @@ def environment_modify(
 
     :param id: The id of the environment
     :param name: The name of the environment
-    :param repository: The url of the git repository: an url with scheme http, https, ssh, git+ssh, ssh+git, git, ftp
-                       or ftps, or the scp-like syntax [user@]host:path.
+    :param repository: The url (in git form) of the repository
     :param branch: The name of the branch in the repository
     :param project_id: The id of the project the environment belongs to
     :param description: The description of the environment, maximum 255 characters
