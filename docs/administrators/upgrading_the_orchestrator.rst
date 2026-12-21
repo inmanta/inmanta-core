@@ -201,3 +201,70 @@ Procedure
 
         Make sure the compilation has finished and was successful.
 
+
+
+.. _upgrading_database_server_os:
+
+Upgrading the operating system of the database server
+#####################################################
+
+PostgreSQL sorts text with the sort rules of the database's collation. These rules come from a library of the operating
+system of the database server, such as glibc. An upgrade of the operating system, or a newer image of the ``postgres``
+container on the same data volume, can change them. An index on a text column that was built with the old rules may then
+fail to find some of its rows.
+
+The orchestrator stores text in columns with the ``C`` collation, which compares bytewise and doesn't depend on these
+rules. When it starts, it checks whether the rules changed since the database recorded them:
+
+* When no index depends on them, the orchestrator records the new version of the rules and starts. If the database user
+  of the orchestrator doesn't own the database, it logs a warning with the command to record the new version instead.
+* When an index depends on them, the orchestrator refuses to start, and names these indexes. Rebuild them, then record
+  the new version, and start the orchestrator:
+
+  .. code-block:: bash
+
+      podman exec -it inmanta-db psql -U <db_user> -W -h localhost -c "REINDEX INDEX <index>;" <db_name>
+      podman exec -it inmanta-db psql -U <db_user> -W -h localhost -c "ALTER DATABASE <db_name> REFRESH COLLATION VERSION;" <db_name>
+
+  Use ``REINDEX DATABASE <db_name>;`` to rebuild all indexes at once.
+
+The commands in this section run ``psql`` in the ``inmanta-db`` container. If PostgreSQL is installed on the host, as in the
+:ref:`HA setup<administrators-ha-setup>`, run the same SQL statements on the master node with
+``sudo su - postgres -c 'psql <db_name>'``.
+
+Restoring a dump of the database, as in the migration procedure above, builds all the indexes anew, so it doesn't need
+these steps.
+
+If rebuilding an index or restoring a dump fails with ``could not create unique index`` and a
+``Key (...)=(...) is duplicated`` detail, the old rules let two rows in with the same value. Other data may refer to both
+rows, so don't just remove one of them.
+
+.. only:: iso
+
+    For example, ``service_identity_unique`` fails when two service instances have the same service identity. Contact
+    Inmanta support with the error message.
+
+.. only:: not iso
+
+    Find the rows with the duplicated value and the data that refers to them. Remove a row only once nothing refers to
+    it anymore.
+
+.. note::
+    **Upgrading in-place from ISO 9**
+
+    Before ISO 10, the indexes of the orchestrator depend on these rules. The upgrade moves them to the ``C`` collation,
+    but the check runs before that. If the rules changed since the database recorded them, the orchestrator refuses to
+    start after the upgrade. To avoid this, check the database as the last step before starting the new orchestrator,
+    after any upgrade of PostgreSQL or of its container image:
+
+    .. code-block:: bash
+
+        podman exec -it inmanta-db psql -U <db_user> -W -h localhost -c "SELECT datcollversion <> pg_database_collation_actual_version(oid) AS changed FROM pg_database WHERE datname = current_database();" <db_name>
+
+    If it returns ``t``, rebuild all indexes and record the new version. Rebuilding all indexes can take several minutes
+    on a large database.
+
+    .. code-block:: bash
+
+        podman exec -it inmanta-db psql -U <db_user> -W -h localhost -c "REINDEX DATABASE <db_name>;" <db_name>
+        podman exec -it inmanta-db psql -U <db_user> -W -h localhost -c "ALTER DATABASE <db_name> REFRESH COLLATION VERSION;" <db_name>
