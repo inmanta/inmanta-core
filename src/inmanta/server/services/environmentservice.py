@@ -26,7 +26,7 @@ import re
 import shutil
 import uuid
 from collections import defaultdict
-from collections.abc import Set
+from collections.abc import Mapping, Set
 from concurrent import futures
 from re import Pattern
 from typing import TYPE_CHECKING, Optional, cast
@@ -584,9 +584,20 @@ class EnvironmentService(protocol.ServerSlice):
             inherited_creator = context.auth_token.get(const.INMANTA_CREATED_BY_URN)
             if isinstance(inherited_creator, str):
                 created_by = inherited_creator
-        custom_claims: dict[str, str] = {}
+        custom_claims: dict[str, str | bool | Mapping[str, list[str]]] = {}
         if created_by:
             custom_claims[const.INMANTA_CREATED_BY_URN] = created_by
+
+        # Carry over the roles and the admin status of the creator, so that the access policy can authorize
+        # the token. Only the roles for this environment are carried over, because the token is scoped to it.
+        if context.auth_token is not None:
+            roles_per_environment = context.auth_token.get(const.INMANTA_ROLES_URN)
+            if isinstance(roles_per_environment, Mapping):
+                roles_in_environment = roles_per_environment.get(str(env.id))
+                if isinstance(roles_in_environment, list):
+                    custom_claims[const.INMANTA_ROLES_URN] = {str(env.id): [str(role) for role in roles_in_environment]}
+            if context.auth_token.get(const.INMANTA_IS_ADMIN_URN) is True:
+                custom_claims[const.INMANTA_IS_ADMIN_URN] = True
 
         # Give the token a unique jti and register it so it can be listed and individually revoked
         # without rotating the signing key.

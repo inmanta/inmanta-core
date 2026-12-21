@@ -26,7 +26,26 @@ import utils
 from inmanta import config, const, data
 from inmanta.dto.auth import AuthMethod
 from inmanta.protocol import endpoints
+from inmanta.protocol.auth import auth
 from inmanta.server.config import AuthorizationProviderName
+
+
+@pytest.fixture
+async def create_project_and_envs(server) -> dict[str, str]:
+    """
+    Create a project with the environments env1 and env2 and return a dictionary that maps the name of each
+    environment to its id.
+    """
+    global_admin_client = utils.get_auth_client(env_to_role_dct={}, is_admin=True)
+    result = await global_admin_client.project_create(name="test")
+    assert result.code == 200
+    project_id = result.result["data"]["id"]
+    env_ids: dict[str, str] = {}
+    for env_name in ["env1", "env2"]:
+        result = await global_admin_client.environment_create(project_id=project_id, name=env_name)
+        assert result.code == 200
+        env_ids[env_name] = result.result["data"]["id"]
+    return env_ids
 
 
 @pytest.mark.parametrize("enable_auth", [True])
@@ -190,6 +209,59 @@ async def test_default_policy_change_password(server, client) -> None:
         )
     ],
 )
+@pytest.mark.parametrize(
+    "environment_scoped,sub,is_admin,expected_response_code",
+    [
+        (False, "user1", False, 200),
+        (True, "user1", False, 403),
+        (False, None, True, 200),
+        (True, None, True, 403),
+    ],
+)
+async def test_default_policy_change_password_environment_scoped_token(
+    create_project_and_envs: dict[str, str],
+    environment_scoped: bool,
+    sub: str | None,
+    is_admin: bool,
+    expected_response_code: int,
+) -> None:
+    """
+    Verify that the default policy only allows changing the password of a user using a token that is not scoped
+    to an environment, both for the user itself and for a global admin.
+    """
+    user = data.User(
+        username="user1",
+        password_hash=nacl.pwhash.str("password".encode()).decode(),
+        auth_method=AuthMethod.database,
+    )
+    await user.insert()
+
+    custom_claims: dict[str, str | bool] = {const.INMANTA_IS_ADMIN_URN: is_admin}
+    if sub is not None:
+        custom_claims["sub"] = sub
+    token = auth.encode_token(
+        client_types=[const.ClientType.api.value],
+        environment=create_project_and_envs["env1"] if environment_scoped else None,
+        custom_claims=custom_claims,
+    )
+    config.Config.set("client_rest_transport", "token", token)
+    token_client = endpoints.Client("client")
+
+    result = await token_client.set_password(username="user1", password="Str0ng-Pass!", current_password="password")
+    assert result.code == expected_response_code
+
+
+@pytest.mark.parametrize("enable_auth", [True])
+@pytest.mark.parametrize("authentication_method", [AuthMethod.database])
+@pytest.mark.parametrize("authorization_provider", [AuthorizationProviderName.policy_engine])
+@pytest.mark.parametrize(
+    "access_policy",
+    [
+        utils.read_file(
+            os.path.join(os.path.dirname(__file__), "..", "src", "inmanta", "protocol", "auth", "default_policy.rego")
+        )
+    ],
+)
 async def test_default_policy_create_token(server) -> None:
     """
     Verify that users can only create tokens for the environment they are authorized for.
@@ -238,6 +310,148 @@ async def test_default_policy_create_token(server) -> None:
 
     result = await client.environment_create_token(tid=env_id3, client_types=[const.ClientType.api.value])
     assert result.code == 403
+
+
+@pytest.mark.parametrize("enable_auth", [True])
+@pytest.mark.parametrize("authentication_method", [AuthMethod.database])
+@pytest.mark.parametrize("authorization_provider", [AuthorizationProviderName.policy_engine])
+@pytest.mark.parametrize(
+    "access_policy",
+    [
+        utils.read_file(
+            os.path.join(os.path.dirname(__file__), "..", "src", "inmanta", "protocol", "auth", "default_policy.rego")
+        )
+    ],
+)
+@pytest.mark.parametrize(
+    "creator_roles,creator_is_admin,expected_token_roles,expected_token_is_admin",
+    [
+        (
+            {"env1": ["environment-expert-admin"], "env2": ["environment-expert-admin"]},
+            False,
+            {"env1": ["environment-expert-admin"]},
+            None,
+        ),
+        ({}, True, None, True),
+        ({"env2": ["environment-expert-admin"]}, True, None, True),
+    ],
+)
+async def test_default_policy_environment_scoped_token(
+    create_project_and_envs: dict[str, str],
+    creator_roles: dict[str, list[str]],
+    creator_is_admin: bool,
+    expected_token_roles: dict[str, list[str]] | None,
+    expected_token_is_admin: bool | None,
+) -> None:
+    """
+    Ensure that a token created using the environment_create_token endpoint carries the roles its creator has in the
+    environment of the token and the is_admin claim of its creator, and that the default policy grants that token
+    access to that environment, but not to environment independent endpoints that modify state.
+    """
+    creator_client = utils.get_auth_client(
+        env_to_role_dct={create_project_and_envs[env_name]: roles for env_name, roles in creator_roles.items()},
+        is_admin=creator_is_admin,
+    )
+    result = await creator_client.environment_create_token(
+        tid=create_project_and_envs["env1"], client_types=[const.ClientType.api.value]
+    )
+    assert result.code == 200
+    token = result.result["data"]
+
+    claims, _ = auth.decode_token(token)
+    assert claims.get(const.INMANTA_ROLES_URN) == (
+        {create_project_and_envs[env_name]: roles for env_name, roles in expected_token_roles.items()}
+        if expected_token_roles
+        else None
+    )
+    assert claims.get(const.INMANTA_IS_ADMIN_URN) == expected_token_is_admin
+
+    config.Config.set("client_rest_transport", "token", token)
+    token_client = endpoints.Client("client")
+    result = await token_client.list_versions(tid=create_project_and_envs["env1"])
+    assert result.code == 200
+    result = await token_client.project_create(name="other")
+    assert result.code == 403
+
+
+@pytest.mark.parametrize("enable_auth", [True])
+@pytest.mark.parametrize("authentication_method", [AuthMethod.database])
+@pytest.mark.parametrize("authorization_provider", [AuthorizationProviderName.policy_engine])
+@pytest.mark.parametrize(
+    "access_policy",
+    [
+        utils.read_file(
+            os.path.join(os.path.dirname(__file__), "..", "src", "inmanta", "protocol", "auth", "default_policy.rego")
+        )
+    ],
+)
+@pytest.mark.parametrize(
+    "token_roles,token_is_admin",
+    [
+        ({"env1": ["read-only"], "env2": ["read-only"]}, False),
+        ({}, True),
+    ],
+)
+async def test_default_policy_token_scoped_to_other_environment(
+    create_project_and_envs: dict[str, str], token_roles: dict[str, list[str]], token_is_admin: bool
+) -> None:
+    """
+    Verify that the default policy doesn't grant an environment-scoped token access to another environment, even when the
+    token has roles in that other environment or the is_admin claim.
+    """
+    token = auth.encode_token(
+        client_types=[const.ClientType.api.value],
+        environment=create_project_and_envs["env1"],
+        custom_claims={
+            const.INMANTA_ROLES_URN: {create_project_and_envs[env_name]: roles for env_name, roles in token_roles.items()},
+            const.INMANTA_IS_ADMIN_URN: token_is_admin,
+        },
+    )
+    config.Config.set("client_rest_transport", "token", token)
+    token_client = endpoints.Client("client")
+    result = await token_client.list_versions(tid=create_project_and_envs["env1"])
+    assert result.code == 200
+    result = await token_client.list_versions(tid=create_project_and_envs["env2"])
+    assert result.code == 403
+
+
+@pytest.mark.parametrize("enable_auth", [True])
+@pytest.mark.parametrize("authentication_method", [AuthMethod.database])
+@pytest.mark.parametrize("authorization_provider", [AuthorizationProviderName.policy_engine])
+@pytest.mark.parametrize(
+    "access_policy",
+    [
+        utils.read_file(
+            os.path.join(os.path.dirname(__file__), "..", "src", "inmanta", "protocol", "auth", "default_policy.rego")
+        )
+    ],
+)
+@pytest.mark.parametrize("environment_scoped", [False, True])
+@pytest.mark.parametrize("token_is_admin", [False, True])
+async def test_default_policy_environment_scoped_token_environment_independent_endpoint(
+    create_project_and_envs: dict[str, str], environment_scoped: bool, token_is_admin: bool
+) -> None:
+    """
+    Verify that the default policy grants an environment-scoped token read-only access on the environment
+    independent endpoints, like a token that is not scoped to an environment.
+    """
+    env_id = create_project_and_envs["env1"]
+    token = auth.encode_token(
+        client_types=[const.ClientType.api.value],
+        environment=env_id if environment_scoped else None,
+        custom_claims={
+            const.INMANTA_ROLES_URN: {} if token_is_admin else {env_id: ["read-only"]},
+            const.INMANTA_IS_ADMIN_URN: token_is_admin,
+        },
+    )
+    config.Config.set("client_rest_transport", "token", token)
+    token_client = endpoints.Client("client")
+    result = await token_client.project_list(environment_details=True)
+    assert result.code == 200
+    result = await token_client.list_users()
+    assert result.code == 200
+    result = await token_client.stat_files(files=[])
+    assert result.code == 200
 
 
 @pytest.mark.parametrize("enable_auth", [True])
