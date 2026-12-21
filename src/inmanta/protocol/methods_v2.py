@@ -590,7 +590,6 @@ def notify_timer_update(tid: uuid.UUID) -> None:
     operation="DELETE",
     server_agent=True,
     timeout=5,
-    arg_options=methods.AGENT_ENV_OPTS,
     client_types=[],
     reply=False,
     enforce_auth=False,
