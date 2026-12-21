@@ -22,15 +22,6 @@ The source is organized in modules. Each module is a git repository with the fol
     +-- pyproject.toml
     +-- setup.cfg
 
-.. note::
-    The module format shown above is the V2 module format, which is the current standard.
-    For more details on module formats and migration see :ref:`moddev-module`.
-
-.. note::
-    The legacy V1 module format used ``module.yml`` for metadata and a ``plugins/`` directory
-    for Python code. V1 modules are no longer supported. If you encounter V1 modules, migrate them
-    to V2 format.
-
 The ``model`` directory and the ``model/_init.cf`` file are required. The ``setup.cfg`` file
 defines the module's metadata and dependencies.
 
@@ -809,7 +800,7 @@ For indices on relations (instead of attributes) an alternative syntax can be us
     # a == b
 
 .. note::
-    The use of ``float`` (or ``number``) as part of index properties is
+    The use of ``float`` as part of index properties is
     generally discouraged. This is due to the reliance of index matching on precise equality,
     while floating-point numbers are represented with an inherent imprecision.
     If floating-point attributes are used in an index, it is crucial to handle arithmetic

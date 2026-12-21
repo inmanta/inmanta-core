@@ -178,7 +178,7 @@ as a baseline in the ``project.yml`` file:
 Alternatively, if you prefer to manage the pip config at the system level, refer to this
 :ref:`section <system_level_pip_config_scenario>`.
 
-If you want to allow pre-releases for v2 modules and other Python packages, set ``pip.pre = true`` in the project config
+If you want to allow pre-releases for modules and other Python packages, set ``pip.pre = true`` in the project config
 file.
 
 Make sure the agents have access to the index(es) configured at the project level.
@@ -218,7 +218,7 @@ project.yml file only. To unprotect an environment setting, remove it from the p
 Module metadata file
 ####################
 
-Inside any V2 module the compiler expects a ``setup.cfg`` file that defines metadata about the module.
+Inside any module the compiler expects a ``setup.cfg`` file that defines metadata about the module.
 
 The code snippet below provides an example of a complete ``setup.cfg`` file:
 

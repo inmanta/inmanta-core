@@ -1,0 +1,5 @@
+description: "The `GET /api/v1/parameter/<id>` endpoint without a resource id fetches a single parameter or fact, instead of every parameter and fact with that name."
+issue-nr: 11168
+change-type: patch
+destination-branches: [master, iso9]
+sections: {}

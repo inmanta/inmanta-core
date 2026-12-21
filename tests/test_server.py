@@ -331,7 +331,7 @@ async def test_resource_update(postgresql_client, client, clienthelper, server, 
     )
     assert res.code == 200
 
-    result = await client.release_version(environment, version, False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Start the deploy
@@ -392,6 +392,18 @@ async def test_get_resource_on_invalid_resource_id(server, client, environment) 
     result = await client.get_resource(tid=environment, id=invalid_resource_version_id)
     assert result.code == 400
     assert f"{invalid_resource_version_id} is not a valid resource version id" in result.result["message"]
+
+
+async def test_list_versions_limit(client, environment) -> None:
+    """
+    list_versions rejects a limit lower than 1.
+    """
+    result = await client.list_versions(tid=environment, start=0, limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.list_versions(tid=environment, start=0, limit=1)
+    assert result.code == 200
 
 
 async def get_module_code_row_counts(environment: str) -> dict[str, int]:
@@ -678,8 +690,8 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
         return
 
     test_token = client_multi._transport_instance.token
-    token = await client_multi.create_token(environment_multi, ["compiler"])
-    jot = token.result["token"]
+    token = await client_multi.environment_create_token(environment_multi, ["compiler"])
+    jot = token.result["data"]
 
     assert jot != test_token
 
@@ -703,7 +715,7 @@ async def test_tokens(server_multi, client_multi, environment_multi, request):
 
 async def test_token_without_auth(server, client, environment):
     """Generating a token when auth is not enabled is not allowed"""
-    token = await client.create_token(environment, ["api"])
+    token = await client.environment_create_token(environment, ["api"])
     assert token.code == 400
 
 
@@ -1026,7 +1038,7 @@ async def test_get_resource_actions(postgresql_client, client, clienthelper, ser
     )
     assert res.code == 200
 
-    result = await client.release_version(environment, version, False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     resource_ids_nochange = [x["id"] for x in resources[0:-1]]
@@ -1082,6 +1094,9 @@ async def test_get_resource_actions(postgresql_client, client, clienthelper, ser
     result = await client.get_resource_actions(tid=environment, first_timestamp=now - timedelta(minutes=1), action_id=action_id)
     assert result.code == 200
     assert len(result.result["data"]) == 3
+    result = await client.get_resource_actions(tid=environment, limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
 
     exclude_changes = [const.Change.nochange.value, const.Change.created.value]
     result = await client.get_resource_actions(tid=environment, exclude_changes=exclude_changes)
@@ -1230,6 +1245,73 @@ async def test_resource_action_pagination(postgresql_client, client, clienthelpe
     response = json.loads(response.body.decode("utf-8"))
     action_ids = [uuid.UUID(resource_action["action_id"]) for resource_action in response["data"]]
     assert action_ids == third_page_action_ids
+
+
+async def test_resource_action_default_limit(postgresql_client, client, clienthelper, environment) -> None:
+    """
+    Without a limit, get_resource_actions and the logs of get_resource return the 1000 newest resource actions.
+    """
+    version = await clienthelper.get_version()
+    resource_id = "std::testing::NullResource[agent1,name=file1]"
+    rvid = f"{resource_id},v={version}"
+    await clienthelper.put_version_simple(
+        resources=[
+            {
+                "id": rvid,
+                "group": "root",
+                "hash": "89bf880a0dc5ffc1156c8d958b4960971370ee6a",
+                "owner": "root",
+                "path": "/tmp/file1",
+                "permissions": 644,
+                "purged": False,
+                "reload": False,
+                "requires": [],
+            }
+        ],
+        version=version,
+    )
+
+    # One action more than the default limit, all newer than the store action of put_version
+    env_id = uuid.UUID(environment)
+    start = datetime.now().astimezone()
+    actions = [
+        data.ResourceAction(
+            environment=env_id,
+            version=version,
+            resource_version_ids=[rvid],
+            action_id=uuid.uuid4(),
+            action=const.ResourceAction.deploy,
+            started=start + timedelta(seconds=i),
+        )
+        for i in range(1001)
+    ]
+    # Unlike ResourceAction.insert, insert_many doesn't link the actions to their resource
+    await data.ResourceAction.insert_many(actions)
+    await postgresql_client.execute(
+        "INSERT INTO public.resourceaction_resource (resource_id, resource_version, environment, resource_action_id)"
+        " SELECT $1, $2, $3, unnest($4::uuid[])",
+        resource_id,
+        version,
+        env_id,
+        [action.action_id for action in actions],
+    )
+    newest_action_ids = {action.action_id for action in actions[1:]}
+
+    result = await client.get_resource_actions(tid=environment)
+    assert result.code == 200
+    assert {uuid.UUID(action["action_id"]) for action in result.result["data"]} == newest_action_ids
+
+    result = await client.get_resource(tid=environment, id=rvid, logs=True)
+    assert result.code == 200
+    assert {uuid.UUID(action["action_id"]) for action in result.result["logs"]} == newest_action_ids
+
+    result = await client.get_resource(tid=environment, id=rvid, logs=True, log_limit=0)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter must be at least 1, got 0."
+
+    result = await client.get_resource(tid=environment, id=rvid, logs=True, log_limit=1001)
+    assert result.code == 400
+    assert result.result["message"] == "Invalid request: limit parameter can not exceed 1000, got 1001."
 
 
 @pytest.mark.parametrize("no_agent", [True])
@@ -1844,6 +1926,22 @@ async def test_set_fact_v2(
     assert result.result["data"][0] == fact
 
 
+async def test_set_parameter_json_metadata(server, client, environment):
+    """
+    The metadata of a parameter or a fact can hold any json value, not only strings.
+    """
+    metadata = {"values": ["a", "b"], "nested": {"count": 1}, "flag": True}
+    result = await client.set_parameter(
+        tid=environment, name="param", source=ParameterSource.user, value="val", metadata=metadata
+    )
+    assert result.code == 200, result.result
+    assert result.result["data"]["metadata"] == metadata
+
+    result = await client.get_parameters(tid=environment)
+    assert result.code == 200
+    assert [parameter["metadata"] for parameter in result.result["data"]] == [metadata]
+
+
 async def test_set_param_v2(server, client, environment):
     """
     Test the set_parameter endpoint. Create a parameters and verify that expires is set to false.
@@ -1913,9 +2011,7 @@ async def test_delete_active_version(client, clienthelper, server, environment, 
 
     await clienthelper.put_version_simple(resources, version)
 
-    result = await client.release_version(
-        environment, version, push=False, agent_trigger_method=const.AgentTriggerMethod.push_full_deploy
-    )
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     # Remove version 1

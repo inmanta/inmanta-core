@@ -17,8 +17,11 @@ Contact: code@inmanta.com
 """
 
 import asyncio
+import inspect
 import logging
+import os
 import socket
+import warnings
 from collections.abc import Awaitable, Sequence
 from typing import Callable, Optional
 
@@ -119,6 +122,11 @@ class Client(Endpoint):
 
         def wrap(*args: object, **kwargs: object) -> common.ClientCall:
             assert method
+            for notice in method.get_deprecation_notices(
+                {**dict(zip(inspect.getfullargspec(method.function).args, args)), **kwargs}
+            ):
+                # Point at the first caller outside this package
+                warnings.warn(notice, category=DeprecationWarning, skip_file_prefixes=(os.path.dirname(__file__),))
             return common.ClientCall.create(self._call(method_properties=method, args=args, kwargs=kwargs), properties=method)
 
         return wrap
@@ -153,9 +161,6 @@ class SyncClient:
             raise Exception("Either name or client needs to be provided.")
 
         self.connection_timeout = timeout
-        # The timeout instance variable is kept for backwards compatibility.
-        # pytest-inmanta-lsm relies on it.
-        self.timeout = timeout
         self._ioloop: Optional[asyncio.AbstractEventLoop] = ioloop
         if client is None:
             assert name is not None  # Make mypy happy
@@ -164,6 +169,16 @@ class SyncClient:
         else:
             self.name = client.name
             self._client = client
+
+    @property
+    def timeout(self) -> int:
+        warnings.warn(
+            "SyncClient.timeout is deprecated and will be removed in the next major version:"
+            " use SyncClient.connection_timeout instead.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.connection_timeout
 
     def _get_call_timeout(self) -> int:
         """
@@ -201,8 +216,12 @@ class TypedClient(Client):
         with_rest_client: bool = True,
         force_instance: bool = False,
     ) -> None:
-        LOGGER.warning(
-            "The TypedClient has been deprecated. Please use the normal client as `client.method_call().value()` instead"
+        # Point at the first caller outside this package, also for a typed session client
+        warnings.warn(
+            "TypedClient is deprecated and will be removed in the next major version:"
+            " use the normal client as `client.method_call().value()` instead.",
+            category=DeprecationWarning,
+            skip_file_prefixes=(os.path.dirname(__file__),),
         )
         super().__init__(name, timeout, version_match, exact_version, with_rest_client, force_instance)
 

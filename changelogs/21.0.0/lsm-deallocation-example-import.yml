@@ -1,0 +1,4 @@
+description: Merged the two `inmanta.agent.handler` imports of the LSM deallocation docs example into one line, so the example matches its copy in the lsm module's tests.
+change-type: patch
+destination-branches: [master]
+sections: {}

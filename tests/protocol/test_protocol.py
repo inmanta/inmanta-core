@@ -63,7 +63,7 @@ from inmanta.protocol.return_value_meta import ReturnValueWithMeta
 from inmanta.server import config as opt
 from inmanta.server.config import server_bind_port
 from inmanta.server.protocol import Server, ServerSlice
-from inmanta.types import Apireturn, BaseModel
+from inmanta.types import Apireturn, BaseModel, StrictJson
 from inmanta.util import hash_file, parse_timestamp
 from utils import make_random_file
 
@@ -1936,6 +1936,24 @@ async def test_2277_typedmethod_return_optional(async_finalizer, return_value: o
         assert response.code == 400
 
 
+def test_method_strict_json() -> None:
+    """
+    StrictJson is a valid argument type in strict mode, in the body of a request only.
+    """
+
+    @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=False)
+    @protocol.typedmethod(path="/testmethod_strict_json", operation="POST", client_types=[const.ClientType.api])
+    def test_method(arg: StrictJson, mapping: Optional[Mapping[str, StrictJson]] = None) -> None:
+        pass
+
+    with pytest.raises(InvalidMethodDefinition, match="Type StrictJson of argument arg is not allowed for GET"):
+
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/testmethod_strict_json_get", operation="GET", client_types=[const.ClientType.api])
+        def test_method2(arg: StrictJson) -> None:
+            pass
+
+
 def test_method_strict_exception_object() -> None:
     """
     Verify that an `Any` or `object` annotation is rejected, both as arg type and as return type
@@ -2058,6 +2076,10 @@ async def test_method_nonstrict_allowed(async_finalizer, server_config) -> None:
         # An annotated dict behaves like the dict it annotates.
         (Annotated[dict[str, str], "metadata"], {"a": "b"}, "/api/v1/test/1/monty?filter.a=b"),
         (Optional[Annotated[dict[str, list[str]], "metadata"]], {"a": ["b"]}, "/api/v1/test/1/monty?filter.a=b"),
+        # Non-ASCII values and dict keys are sent as UTF-8
+        (dict[str, str], {"a": "École"}, "/api/v1/test/1/monty?filter.a=%C3%89cole"),
+        (list[str], ["École", "ß"], "/api/v1/test/1/monty?filter=%C3%89cole&filter=%C3%9F"),
+        (dict[str, str], {"É": "x"}, "/api/v1/test/1/monty?filter.%C3%89=x"),
     ],
 )
 async def test_dict_list_get_roundtrip(server_config, async_finalizer, param_type, param_value, expected_url):
@@ -2089,6 +2111,36 @@ async def test_dict_list_get_roundtrip(server_config, async_finalizer, param_typ
     response: Result = await client.test_method(1, "monty", filter=param_value)
     assert response.code == 200
     assert response.result["data"] == param_value
+
+
+async def test_query_string_invalid_utf8(server_config, async_finalizer) -> None:
+    """
+    Verify that a query parameter that isn't valid UTF-8 is rejected with a 400 that names the parameter.
+    """
+
+    class ProjectServer(ServerSlice):
+        @auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
+        @protocol.typedmethod(path="/test", operation="GET", client_types=[const.ClientType.api])
+        def test_method(name: str) -> str:  # NOQA
+            pass
+
+        @protocol.handle(test_method)
+        async def test_method(self, name: str) -> str:  # NOQA
+            return name
+
+    rs = Server()
+    server = ProjectServer(name="projectserver")
+    rs.add_slice(server)
+    await rs.start()
+    async_finalizer.add(server.stop)
+    async_finalizer.add(rs.stop)
+
+    # "École" encoded as Latin-1 instead of UTF-8
+    response = await AsyncHTTPClient().fetch(
+        f"http://localhost:{server_bind_port.get()}/api/v1/test?name=%C9cole", raise_error=False
+    )
+    assert response.code == 400
+    assert json.loads(response.body)["message"] == "Invalid request: query parameter name is not valid UTF-8"
 
 
 async def test_annotated_dict_query_string_post(server_config, async_finalizer):

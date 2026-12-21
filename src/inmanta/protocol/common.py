@@ -483,6 +483,8 @@ class MethodProperties(Generic[R]):
         document_in_service_swagger: bool = False,
         include_response_in_docs_swagger: bool = True,
         allow_env_scoped_tokens: bool = False,
+        deprecated: Optional[str] = None,
+        deprecated_arguments: Sequence[str] = (),
     ) -> None:
         """
         Decorator to identify a method as a RPC call. The arguments of the decorator are used by each transport to build
@@ -518,6 +520,8 @@ class MethodProperties(Generic[R]):
         :param allow_env_scoped_tokens: If the API endpoint is not scoped to a specific environment and the legacy authorization
                                        provider is used, indicates whether the API call should be allowed for environment-scoped
                                        tokens.
+        :param deprecated: Set to deprecate the method: the sentence that tells what to use instead.
+        :param deprecated_arguments: The names of the arguments of the method that are deprecated and ignored.
         """
         if api is None:
             api = not server_agent and not agent_server
@@ -566,6 +570,34 @@ class MethodProperties(Generic[R]):
 
         self.authorization_metadata: AuthorizationMetadata | None = None
         self.allow_env_scoped_tokens: bool = allow_env_scoped_tokens
+
+        unknown_arguments = set(deprecated_arguments) - set(inspect.signature(function).parameters)
+        if unknown_arguments:
+            raise InvalidMethodDefinition(f"Deprecated arguments {sorted(unknown_arguments)} are no arguments of {function}")
+        self.deprecated: Optional[str] = deprecated
+        self.deprecated_arguments: Sequence[str] = deprecated_arguments
+
+    def get_deprecation_notices(self, arguments: Mapping[str, object], *, by_endpoint: bool = False) -> list[str]:
+        """
+        Returns a notice for each deprecated element a call uses: the method itself and each deprecated argument
+        that has a value.
+
+        :param arguments: The arguments of the call, by name.
+        :param by_endpoint: Name the method by its endpoint, e.g. GET /api/v1/agent, instead of by its Python name.
+        """
+        subject: str = (
+            f"{self.operation} {self.get_full_path()} API endpoint" if by_endpoint else f"{self.function_name} API method"
+        )
+        notices: list[str] = []
+        if self.deprecated is not None:
+            notices.append(f"The {subject} is deprecated and will be removed in the next major version. {self.deprecated}")
+        notices.extend(
+            f"The {name} argument of the {subject} is deprecated and will be removed in the next major version:"
+            " it is ignored."
+            for name in self.deprecated_arguments
+            if arguments.get(name) is not None
+        )
+        return notices
 
     @classmethod
     def get_open_policy_agent_data(cls) -> dict[str, object]:
@@ -782,6 +814,13 @@ class MethodProperties(Generic[R]):
                 allow_none_type=allow_none_type,
                 in_url=in_url,
             )
+
+        # Any json value: a recursive type alias without Any, so it is valid in strict mode
+        json_alias: object = types.StrictJson
+        if arg_type is json_alias:
+            if in_url:
+                raise InvalidMethodDefinition(f"Type StrictJson of argument {arg} is not allowed for {self.operation}")
+            return
 
         if arg_type is Any or arg_type is object:
             if strict:
@@ -1187,6 +1226,21 @@ def attach_warnings(code: int, value: Optional[JsonType], warnings: Optional[lis
         warns = meta.setdefault("warnings", [])
         warns.extend(warnings)
     return code, value
+
+
+def validate_api_limit(limit: int | None) -> int:
+    """
+    Return the limit to use for an API call: the given limit, or APILIMIT when it is None.
+
+    :raises BadRequest: The limit is lower than 1 or higher than APILIMIT.
+    """
+    if limit is None:
+        return const.APILIMIT
+    if limit < 1:
+        raise exceptions.BadRequest(f"limit parameter must be at least 1, got {limit}.")
+    if limit > const.APILIMIT:
+        raise exceptions.BadRequest(f"limit parameter can not exceed {const.APILIMIT}, got {limit}.")
+    return limit
 
 
 def gzipped_json(value: JsonType) -> tuple[bool, bytes]:

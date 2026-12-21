@@ -2419,7 +2419,7 @@ def resource_container(clean_reset):
     @resource("test::BadPostCRUD", agent="agent", id_attribute="key")
     class BadPostPR(PurgeableResource):
         """
-        Raise an exception in the post() method of the CRUDHandlerGeneric.
+        Raise an exception in the post() method of the CRUDHandler.
         """
 
         fields = ("key", "value", "purged", "purge_on_delete")
@@ -2807,8 +2807,8 @@ def resource_container(clean_reset):
 
     @provider("test::Wait", name="test_wait")
     class Wait(Provider[WaitR]):
-        def __init__(self, agent, io=None):
-            super().__init__(agent, io)
+        def __init__(self, agent):
+            super().__init__(agent)
             self.traceid = uuid.uuid4()
 
         def deploy(self, ctx, resource, requires) -> None:
@@ -2824,8 +2824,8 @@ def resource_container(clean_reset):
 
     @provider("test::EventResource", name="test_event_processing")
     class EventResourceProvider(CRUDHandler[EventResource]):
-        def __init__(self, agent, io=None):
-            super().__init__(agent, io)
+        def __init__(self, agent):
+            super().__init__(agent)
             self.traceid = uuid.uuid4()
 
         def read_resource(self, ctx: HandlerContext, resource: EventResource) -> None:

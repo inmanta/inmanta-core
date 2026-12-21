@@ -742,7 +742,7 @@ def get_resource_actions(
     attribute: Optional[str] = None,
     attribute_value: Optional[str] = None,
     log_severity: Optional[str] = None,
-    limit: Optional[int] = 0,
+    limit: Optional[int] = None,
     action_id: Optional[uuid.UUID] = None,
     first_timestamp: Optional[datetime.datetime] = None,
     last_timestamp: Optional[datetime.datetime] = None,
@@ -757,7 +757,8 @@ def get_resource_actions(
     :param attribute: Attribute name used for filtering
     :param attribute_value: Attribute value used for filtering. Attribute and attribute value should be supplied together.
     :param log_severity: Only include ResourceActions which have a log message with this severity.
-    :param limit: Limit the number of resource actions included in the response, up to 1000
+    :param limit: Limit the number of resource actions included in the response, between 1 and 1000.
+            If None, a default limit (set to 1000) is applied.
     :param action_id: Start the query from this action_id.
             To be used in combination with either the first or last timestamp.
     :param first_timestamp: Limit the results to resource actions that started later
@@ -768,7 +769,7 @@ def get_resource_actions(
     :param exclude_changes: only return ResourceActions where the change type is different from the one in this list.
     :return: The list of matching Resource Actions.
             The order is ascending if first_timestamp is provided, otherwise descending.
-            If a limit is specified, also return links to the next and previous pages.
+            Also returns links to the next and previous pages.
             The "next" page refers to actions that started earlier, while the "prev" page refers to actions that started later.
 
 
@@ -1160,6 +1161,7 @@ def list_desired_state_versions(
     arg_options=methods.ENV_OPTS,
     client_types=[ClientType.api],
     api_version=2,
+    deprecated_arguments=["trigger_method"],
 )
 def promote_desired_state_version(tid: uuid.UUID, version: int, trigger_method: Optional[PromoteTriggerMethod] = None) -> None:
     """
@@ -1327,7 +1329,7 @@ def set_parameter(
     name: str,
     source: ParameterSource,
     value: str,
-    metadata: Optional[Mapping[str, str]] = None,
+    metadata: Optional[Mapping[str, inmanta.types.StrictJson]] = None,
     recompile: bool = False,
 ) -> ReturnValue[Parameter]:
     """
@@ -1338,7 +1340,7 @@ def set_parameter(
     :param name: The name of the parameter
     :param source: The source of the parameter.
     :param value: The value of the parameter
-    :param metadata: Optional. Metadata about the parameter
+    :param metadata: Optional. Metadata about the parameter: a json object, its values can be any json value.
     :param recompile: Optional. Whether to trigger a recompile if the value of the parameter changed.
     """
 
@@ -1402,7 +1404,7 @@ def set_fact(
     source: ParameterSource,
     value: str,
     resource_id: str,
-    metadata: Optional[Mapping[str, str]] = None,
+    metadata: Optional[Mapping[str, inmanta.types.StrictJson]] = None,
     recompile: bool = False,
     expires: Optional[bool] = True,
 ) -> ReturnValue[Fact]:
@@ -1415,7 +1417,7 @@ def set_fact(
     :param source: The source of the fact
     :param value: The value of the fact
     :param resource_id: The resource this fact belongs to
-    :param metadata: Optional. Metadata about the fact
+    :param metadata: Optional. Metadata about the fact: a json object, its values can be any json value.
     :param recompile: Optional. Whether to trigger a recompile if the value of the fact changed.
     :param expires: Optional. If the fact should expire or not. By default, facts expire.
     """
@@ -1448,7 +1450,8 @@ def deploy_filtered(
         values as their GraphQL names). Omitted selects all resources; a malformed filter is rejected with a 400.
     :param agent_trigger_method: Incremental deploy (only non-compliant matches) or full deploy/repair (all matches).
     :return: The resource ids that matched and were scheduled for deploy.
-    :raise BadRequest: The filter sets `modelVersion` or `isOrphan: true` (a deploy acts on the current desired state).
+    :raise BadRequest: The filter sets `modelVersion`, `isOrphan: true` or another filter that selects a model version.
+        A deploy acts on the current desired state, which it selects by setting `isOrphan: false`.
     :raise Conflict: The environment is halted.
     :raise ServiceUnavailable: The scheduler for this environment could not be reached.
     """
@@ -1952,6 +1955,8 @@ def discovered_resources_get_batch(
     end: Optional[str] = None,
     sort: str = "discovered_resource_id.asc",
     filter: Optional[Mapping[str, Sequence[str]]] = None,
+    first_id: Optional[ResourceIdStr] = None,
+    last_id: Optional[ResourceIdStr] = None,
 ) -> list[DiscoveredResourceOutput]:
     """
     Get a list of discovered resources.
@@ -1982,6 +1987,10 @@ def discovered_resources_get_batch(
             - filter.resource_type: filter by resource type.
             - filter.agent: filter by agent.
             - filter.resource_id_value: filter by resource id value.
+    :param first_id: The discovered resource id to use as a continuation token for paging, in combination with the 'start'
+            value, because the order by column might contain non-unique values
+    :param last_id: The discovered resource id to use as a continuation token for paging, in combination with the 'end'
+            value, because the order by column might contain non-unique values
 
     :return: A list of all matching released resources
     :raise NotFound: This exception is raised when the referenced environment is not found

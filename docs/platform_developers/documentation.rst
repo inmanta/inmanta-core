@@ -50,7 +50,7 @@ This script generates an RST file that provides the API documentation of a modul
 by compiling an empty project with this module included. The generator then uses the compiler representation to emit 
 RST code, using the directives from the inmanta.dsl domain extension. This script has the following options:
 
- * ``--module-sources`` A local directory where the sources of all modules (v1 or v2) required to generate the API
+ * ``--module-sources`` A local directory where the sources of all modules required to generate the API
    documentation are stored.
  * ``--module-name`` The name of the module to generate API docs for. Required.
  * ``-m`` or ``--extra-modules`` An optional argument that can be provided multiple times. This is a list of modules that should be loaded

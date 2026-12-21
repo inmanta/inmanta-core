@@ -91,7 +91,9 @@ async def test_return_types(server_config, async_finalizer):
     async_finalizer.add(server.stop)
     async_finalizer.add(rs.stop)
 
-    client = protocol.TypedClient("client")
+    with pytest.warns(DeprecationWarning, match="TypedClient is deprecated and will be removed") as record:
+        client = protocol.TypedClient("client")
+    assert record[0].filename == __file__
     obj_id = uuid.uuid4()
 
     obj = await client.test_method(Project(name="test", id=obj_id))
