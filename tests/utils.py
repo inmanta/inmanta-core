@@ -1195,7 +1195,10 @@ def validate_version_numbers_migration_scripts(versions_folder: pathlib.Path) ->
 
 
 def get_auth_client(
-    env_to_role_dct: dict[str, list[str]], is_admin: bool, client_types: abc.Sequence[const.ClientType] | None = None
+    env_to_role_dct: dict[str, list[str]],
+    is_admin: bool,
+    client_types: abc.Sequence[const.ClientType] | None = None,
+    environment: str | None = None,
 ) -> protocol.Client:
     """
     Returns a client that uses an access token to authenticate to the server.
@@ -1206,11 +1209,13 @@ def get_auth_client(
                             in that environment.
     :param id_admin: A boolean that indicates whether the user is a global admin.
     :param client_type: A sequence of client_types that should be included in the token.
+    :param environment: When set, scope the token to this environment.
     """
     if client_types is None:
         client_types = [const.ClientType.api]
     token = auth.encode_token(
         client_types=[c.value for c in client_types],
+        environment=environment,
         expire=None,
         custom_claims={
             const.INMANTA_ROLES_URN: env_to_role_dct,

@@ -24,6 +24,14 @@ token_valid_for_request_environment if {
 # Don't allow anything that is not explicitly allowed.
 default allow := false
 
+# Only user tokens should be able to modify the repository/branch of an environment.
+env_scoped_token_modifies_repo_or_branch if {
+    input.token["urn:inmanta:env"]
+    endpoint_data.auth_label == "environment.modify"
+    some param in ["repository", "branch"]
+    input.request.parameters[param] != null
+}
+
 ### General rules ###
 
 # Every user can change their own password, using a token that is not scoped to an environment.
@@ -154,6 +162,7 @@ allow if {
     "environment-admin" in input.token["urn:inmanta:roles"][request_environment]
     token_valid_for_request_environment
     endpoint_data.auth_label in all_admin_labels
+    not env_scoped_token_modifies_repo_or_branch
 }
 
 
@@ -174,6 +183,7 @@ allow if {
     "environment-expert-admin" in input.token["urn:inmanta:roles"][request_environment]
     token_valid_for_request_environment
     endpoint_data.auth_label in all_expert_admin_labels
+    not env_scoped_token_modifies_repo_or_branch
 }
 
 
@@ -186,5 +196,6 @@ allow if {
 allow if {
     input.token["urn:inmanta:is_admin"] == true
     token_valid_for_request_environment
+    not env_scoped_token_modifies_repo_or_branch
 }
 
