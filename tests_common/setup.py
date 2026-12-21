@@ -20,7 +20,7 @@ from os import path
 
 from setuptools import find_namespace_packages, setup
 
-version = "21.0.1"
+version = "22.0.0"
 
 requires = [
     "asyncpg",

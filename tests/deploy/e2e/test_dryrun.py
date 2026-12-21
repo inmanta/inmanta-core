@@ -232,7 +232,7 @@ async def test_dryrun_and_deploy(server, client, resource_container, environment
     assert changes[resources[2]["id"]]["changes"]["purged"]["desired"]
 
     # do a deploy
-    result = await client.release_version(environment, version, True, const.AgentTriggerMethod.push_full_deploy)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     assert result.result["model"]["released"]
     assert result.result["model"]["total"] == 6
@@ -683,7 +683,7 @@ async def test_dryrun_filtered(server, client, clienthelper, resource_container,
         ],
         version1,
     )
-    result = await client.release_version(environment, version1, True)
+    result = await client.release_version(environment, version1)
     assert result.code == 200
     await clienthelper.wait_for_deployed(version1)
 
@@ -755,7 +755,7 @@ async def test_dryrun_filtered_stores_filter(server, client, clienthelper, resou
     await clienthelper.put_version_simple(
         [get_resource(version, key="key1", agent="agent1"), get_resource(version, key="key1", agent="agent2")], version
     )
-    result = await client.release_version(environment, version, True)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     await clienthelper.wait_for_deployed(version)
 
@@ -792,7 +792,7 @@ async def test_dryrun_filtered_undeployable_and_paused(
         ],
         version1,
     )
-    result = await client.release_version(environment, version1, True)
+    result = await client.release_version(environment, version1)
     assert result.code == 200
     await clienthelper.wait_for_deployed(version1)
 
@@ -852,14 +852,14 @@ async def test_dryrun_filtered_validation(server, client, clienthelper, resource
     await clienthelper.put_version_simple(
         [get_resource(version1, key="key1", agent="agent1"), get_resource(version1, key="key2", agent="agent1")], version1
     )
-    result = await client.release_version(environment, version1, True)
+    result = await client.release_version(environment, version1)
     assert result.code == 200
     await clienthelper.wait_for_deployed(version1)
 
     # version 2 drops key2, which makes it an orphan once the scheduler has processed the new version
     version2 = await clienthelper.get_version()
     await clienthelper.put_version_simple([get_resource(version2, key="key1", agent="agent1")], version2)
-    result = await client.release_version(environment, version2, True)
+    result = await client.release_version(environment, version2)
     assert result.code == 200
     await clienthelper.wait_for_deployed(version2)
 
@@ -910,7 +910,7 @@ async def test_dryrun_filtered_halted(
     """
     version = await clienthelper.get_version()
     await clienthelper.put_version_simple([get_resource(version, key="key1", agent="agent1")], version)
-    result = await client.release_version(environment, version, True)
+    result = await client.release_version(environment, version)
     assert result.code == 200
     await clienthelper.wait_for_deployed(version)
 

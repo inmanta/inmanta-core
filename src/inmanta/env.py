@@ -30,6 +30,7 @@ import sys
 import tempfile
 import typing
 import venv
+import warnings
 from collections import abc
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -1021,7 +1022,14 @@ import sys
         upgrade_strategy: PipUpgradeStrategy = PipUpgradeStrategy.ONLY_IF_NEEDED,
         use_pip_config: Optional[bool] = False,
     ) -> None:
-        """This method provides backward compatibility with ISO6"""
+        """
+        Deprecated: use install_for_config instead.
+        """
+        warnings.warn(
+            "install_from_index is deprecated and will be removed in the next major version: use install_for_config instead.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
         if len(requirements) == 0:
             raise Exception("install_from_index requires at least one requirement to install")
 
@@ -1073,21 +1081,27 @@ import sys
         use_pip_config: Optional[bool] = False,
     ) -> None:
         """
+        Deprecated: use install_for_config instead.
+
         Install requirements from a list of requirement strings. This method uses the Python package repositories
         configured on the host.
         :param requirements_list: List of requirement strings to install.
         :param upgrade: Upgrade requirements to the latest compatible version.
         :param upgrade_strategy: The upgrade strategy to use for requirements' dependencies.
         :param use_pip_config: ignored
-
-        This method provides backward compatibility with ISO6
-        use_pip_config was ignored on ISO6 and it still is
         """
-        self.install_from_index(
+        warnings.warn(
+            "install_from_list is deprecated and will be removed in the next major version: use install_for_config instead.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
+        if len(requirements_list) == 0:
+            raise Exception("install_from_list requires at least one requirement to install")
+        self.install_for_config(
             requirements=inmanta.util.parse_requirements(requirements_list),
+            config=PipConfig(pre=False, use_system_config=True),
             upgrade=upgrade,
             upgrade_strategy=upgrade_strategy,
-            use_pip_config=True,
         )
 
     @classmethod

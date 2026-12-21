@@ -17,7 +17,7 @@ Contact: code@inmanta.com
 """
 
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Optional, TypeVar, Union
 
 from inmanta import const, types
@@ -74,6 +74,8 @@ def method[C: Callable](
     envelope_key: str = const.ENVELOPE_KEY,
     enforce_auth: bool = True,
     allow_env_scoped_tokens: bool = False,
+    deprecated: Optional[str] = None,
+    deprecated_arguments: Sequence[str] = (),
 ) -> Callable[[C], C]:
     """
     Decorator to identify a method as a RPC call. The arguments of the decorator are used by each transport to build
@@ -105,6 +107,10 @@ def method[C: Callable](
     :param allow_env_scoped_tokens: If the API endpoint is not scoped to a specific environment and the legacy authorization
                                     provider is used, indicates whether the API call should be allowed for environment-scoped
                                     tokens.
+    :param deprecated: Set to deprecate the method: the sentence that tells what to use instead. It is marked as deprecated
+        in the OpenAPI definition, the server logs a warning for each call and the Python client raises a DeprecationWarning.
+    :param deprecated_arguments: The names of the arguments of the method that are deprecated and ignored. They are reported
+        the same way when a call sets them.
     """
 
     def wrapper(func: MethodT) -> MethodT:
@@ -126,6 +132,8 @@ def method[C: Callable](
             envelope_key,
             enforce_auth=enforce_auth,
             allow_env_scoped_tokens=allow_env_scoped_tokens,
+            deprecated=deprecated,
+            deprecated_arguments=deprecated_arguments,
         )
         common.MethodProperties.register_method(properties)
         return func
@@ -153,6 +161,8 @@ def typedmethod[C: Callable](
     document_in_service_swagger: bool = False,
     include_response_in_docs_swagger: bool = True,
     allow_env_scoped_tokens: bool = False,
+    deprecated: Optional[str] = None,
+    deprecated_arguments: Sequence[str] = (),
 ) -> Callable[[C], C]:
     """
     Decorator to identify a method as a RPC call. The arguments of the decorator are used by each transport to build
@@ -192,6 +202,10 @@ def typedmethod[C: Callable](
     :param allow_env_scoped_tokens: If the API endpoint is not scoped to a specific environment and the legacy authorization
                                     provider is used, indicates whether the API call should be allowed for environment-scoped
                                     tokens.
+    :param deprecated: Set to deprecate the method: the sentence that tells what to use instead. It is marked as deprecated
+        in the OpenAPI definition, the server logs a warning for each call and the Python client raises a DeprecationWarning.
+    :param deprecated_arguments: The names of the arguments of the method that are deprecated and ignored. They are reported
+        the same way when a call sets them.
     """
 
     def wrapper(func: MethodT) -> MethodT:
@@ -220,6 +234,8 @@ def typedmethod[C: Callable](
                 document_in_service_swagger=document_in_service_swagger,
                 include_response_in_docs_swagger=include_response_in_docs_swagger,
                 allow_env_scoped_tokens=allow_env_scoped_tokens,
+                deprecated=deprecated,
+                deprecated_arguments=deprecated_arguments,
             )
             common.MethodProperties.register_method(properties)
         return func

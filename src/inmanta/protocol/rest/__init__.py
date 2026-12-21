@@ -40,6 +40,9 @@ from inmanta.types import Apireturn, BaseModel, JsonType
 
 LOGGER: logging.Logger = logging.getLogger(__name__)
 
+# The deprecation notices this process already logged as a warning, each with the actor that made the call
+_reported_deprecations: set[tuple[str, str]] = set()
+
 """
 
 RestServer  => manages tornado/handlers, marshalling, dispatching, and endpoints
@@ -727,6 +730,13 @@ async def execute_call(
         authorization_provider = endpoint.get_authorization_provider()
         if authorization_provider:
             await authorization_provider.authorize_request(arguments)
+
+        for notice in config.properties.get_deprecation_notices(message, by_endpoint=True):
+            # Warn once for each actor, then log at debug level: a client in a loop would flood the log
+            actor: str = arguments.describe_actor()
+            first_report: bool = (notice, actor) not in _reported_deprecations
+            _reported_deprecations.add((notice, actor))
+            LOGGER.log(logging.WARNING if first_report else logging.DEBUG, "%s Called by %s", notice, actor)
 
         LOGGER.debug(
             "Calling method %s(%s) %s",

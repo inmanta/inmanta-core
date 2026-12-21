@@ -1163,6 +1163,7 @@ def list_desired_state_versions(
     arg_options=methods.ENV_OPTS,
     client_types=[ClientType.api],
     api_version=2,
+    deprecated_arguments=["trigger_method"],
 )
 def promote_desired_state_version(tid: uuid.UUID, version: int, trigger_method: Optional[PromoteTriggerMethod] = None) -> None:
     """
@@ -1330,7 +1331,7 @@ def set_parameter(
     name: str,
     source: ParameterSource,
     value: str,
-    metadata: Optional[Mapping[str, str]] = None,
+    metadata: Optional[Mapping[str, inmanta.types.StrictJson]] = None,
     recompile: bool = False,
 ) -> ReturnValue[Parameter]:
     """
@@ -1341,7 +1342,7 @@ def set_parameter(
     :param name: The name of the parameter
     :param source: The source of the parameter.
     :param value: The value of the parameter
-    :param metadata: Optional. Metadata about the parameter
+    :param metadata: Optional. Metadata about the parameter: a json object, its values can be any json value.
     :param recompile: Optional. Whether to trigger a recompile if the value of the parameter changed.
     """
 
@@ -1405,7 +1406,7 @@ def set_fact(
     source: ParameterSource,
     value: str,
     resource_id: str,
-    metadata: Optional[Mapping[str, str]] = None,
+    metadata: Optional[Mapping[str, inmanta.types.StrictJson]] = None,
     recompile: bool = False,
     expires: Optional[bool] = True,
 ) -> ReturnValue[Fact]:
@@ -1418,7 +1419,7 @@ def set_fact(
     :param source: The source of the fact
     :param value: The value of the fact
     :param resource_id: The resource this fact belongs to
-    :param metadata: Optional. Metadata about the fact
+    :param metadata: Optional. Metadata about the fact: a json object, its values can be any json value.
     :param recompile: Optional. Whether to trigger a recompile if the value of the fact changed.
     :param expires: Optional. If the fact should expire or not. By default, facts expire.
     """
