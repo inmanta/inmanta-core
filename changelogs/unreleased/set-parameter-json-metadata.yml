@@ -1,0 +1,3 @@
+description: "The `metadata` of `PUT /api/v2/parameters/<name>` and `PUT /api/v2/facts/<name>` accepts any json value, not only strings."
+change-type: minor
+destination-branches: [master]

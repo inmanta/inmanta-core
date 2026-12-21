@@ -78,11 +78,11 @@ async def test_consistent_resource_state_reporting(
     version2 = await clienthelper.get_version()
     await _put_version(version2)
 
-    result = await client.release_version(environment, version1, push=True)
+    result = await client.release_version(environment, version1)
     assert result.code == 200
     await utils.wait_until_deployment_finishes(client, environment)
 
-    result = await client.release_version(environment, version2, push=False)
+    result = await client.release_version(environment, version2)
     assert result.code == 200
 
     env = uuid.UUID(environment)

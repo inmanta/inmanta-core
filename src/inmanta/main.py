@@ -22,6 +22,7 @@ import logging
 import os
 import shutil
 import uuid
+import warnings
 from collections import defaultdict
 from time import sleep
 from typing import Any, Callable, Optional, Union, cast
@@ -538,7 +539,7 @@ def agent(ctx: click.Context) -> None:
 @click.pass_obj
 def agent_list(client: Client, environment: str) -> None:
     env_id = client.to_environment_id(environment)
-    agents = client.get_list("list_agents", key_name="agents", arguments=dict(tid=env_id))
+    agents = client.get_list("get_agents", key_name="data", arguments=dict(tid=env_id))
     data: list[list[str]] = []
     for agent in agents:
         data.append([agent["name"], agent["environment"], str(agent["paused"])])
@@ -632,14 +633,22 @@ def version_list(client: Client, environment: str) -> None:
     )
 
 
+def warn_deprecated_flag(ctx: click.Context, param: click.Parameter, value: bool) -> bool:
+    """
+    Click callback for a flag without effect: raises a deprecation warning when the flag is used.
+    """
+    if value:
+        warnings.warn(
+            f"The {param.opts[0]} option is deprecated and will be removed in the next major version: it is ignored.",
+            category=FutureWarning,
+        )
+    return value
+
+
 @version.command(name="release")
 @click.option("--environment", "-e", help="The environment to use", required=True)
-@click.option("--push", "-p", help="[Deprecated] will be ignored", is_flag=True)
-@click.option(
-    "--full",
-    help="[Deprecated] will be ignored",
-    is_flag=True,
-)
+@click.option("--push", "-p", help="[Deprecated] will be ignored", is_flag=True, callback=warn_deprecated_flag)
+@click.option("--full", help="[Deprecated] will be ignored", is_flag=True, callback=warn_deprecated_flag)
 @click.argument("version")
 @click.pass_obj
 def version_release(client: Client, environment: str, push: bool, full: bool, version: str) -> None:
@@ -709,9 +718,9 @@ def param_set(client: Client, environment: str, name: str, value: str) -> None:
 
     param = {"source": "user", "metadata": {}} if param_data is None else param_data
     param_return = client.get_dict(
-        "set_param",
-        "parameter",
-        dict(tid=tid, id=name, value=value, source=param["source"], resource_id="", metadata=param["metadata"]),
+        "set_parameter",
+        "data",
+        dict(tid=tid, name=name, value=value, source=param["source"], metadata=param["metadata"]),
     )
 
     print_table(
@@ -861,7 +870,9 @@ def create_token(client: Client, environment: str, api: str, compiler: str) -> N
     if compiler:
         client_types.append("compiler")
 
-    token = cast(str, client.do_request("create_token", key_name="token", arguments=dict(tid=tid, client_types=client_types)))
+    token = cast(
+        str, client.do_request("environment_create_token", key_name="data", arguments=dict(tid=tid, client_types=client_types))
+    )
 
     click.echo("Token: " + token)
 

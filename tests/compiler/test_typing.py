@@ -396,7 +396,9 @@ end
     )
     with pytest.warns(
         TypeDeprecationWarning,
-        match=re.escape("Type 'number' is deprecated, use 'float' or 'int' instead"),
+        match=re.escape(
+            "Type 'number' is deprecated and will be removed in the next major version, use 'float' or 'int' instead"
+        ),
     ):
         _, scopes = compiler.do_compile()
 

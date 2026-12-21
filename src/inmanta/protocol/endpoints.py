@@ -17,7 +17,9 @@ Contact: code@inmanta.com
 """
 
 import asyncio
+import inspect
 import logging
+import os
 import socket
 import warnings
 from collections.abc import Awaitable, Sequence
@@ -120,6 +122,11 @@ class Client(Endpoint):
 
         def wrap(*args: object, **kwargs: object) -> common.ClientCall:
             assert method
+            for notice in method.get_deprecation_notices(
+                {**dict(zip(inspect.getfullargspec(method.function).args, args)), **kwargs}
+            ):
+                # Point at the first caller outside this package
+                warnings.warn(notice, category=DeprecationWarning, skip_file_prefixes=(os.path.dirname(__file__),))
             return common.ClientCall.create(self._call(method_properties=method, args=args, kwargs=kwargs), properties=method)
 
         return wrap
@@ -209,8 +216,12 @@ class TypedClient(Client):
         with_rest_client: bool = True,
         force_instance: bool = False,
     ) -> None:
-        LOGGER.warning(
-            "The TypedClient has been deprecated. Please use the normal client as `client.method_call().value()` instead"
+        # Point at the first caller outside this package, also for a typed session client
+        warnings.warn(
+            "TypedClient is deprecated and will be removed in the next major version:"
+            " use the normal client as `client.method_call().value()` instead.",
+            category=DeprecationWarning,
+            skip_file_prefixes=(os.path.dirname(__file__),),
         )
         super().__init__(name, timeout, version_match, exact_version, with_rest_client, force_instance)
 

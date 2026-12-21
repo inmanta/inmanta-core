@@ -31,6 +31,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import warnings
 import zipfile
 from argparse import ArgumentParser, RawTextHelpFormatter
 from collections import abc
@@ -87,6 +88,29 @@ class CommandDeprecationWarning(inmanta.warnings.InmantaWarning, FutureWarning):
     pass
 
 
+class DeprecatedFlag(argparse.Action):
+    """
+    A command line flag without effect, that raises a deprecation warning when it is used.
+    """
+
+    def __init__(self, option_strings: Sequence[str], dest: str, help: str | None = None) -> None:
+        super().__init__(option_strings, dest, nargs=0, default=False, help=help)
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        warnings.warn(
+            CommandDeprecationWarning(
+                f"The {option_string} option is deprecated and will be removed in the next major version: it is ignored."
+            )
+        )
+        setattr(namespace, self.dest, True)
+
+
 def add_deps_check_arguments(parser: argparse.ArgumentParser) -> None:
     """
     Add the --no-strict-deps-check and --strict-deps-check options to the given parser.
@@ -94,16 +118,14 @@ def add_deps_check_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--no-strict-deps-check",
         dest="no_strict_deps_check",
-        action="store_true",
-        default=False,
-        help="[Deprecated] This flag is ignored. It will be removed in a future version.",
+        action=DeprecatedFlag,
+        help="[Deprecated] This flag is ignored. It will be removed in the next major version.",
     )
     parser.add_argument(
         "--strict-deps-check",
         dest="strict_deps_check",
-        action="store_true",
-        default=False,
-        help="[Deprecated] This flag is ignored. It will be removed in a future version.",
+        action=DeprecatedFlag,
+        help="[Deprecated] This flag is ignored. It will be removed in the next major version.",
     )
 
 
@@ -470,20 +492,6 @@ class ModuleTool(ModuleLikeTool):
             parents=parent_parsers,
         )
 
-        install: ArgumentParser = subparser.add_parser(
-            "install",
-            parents=parent_parsers,
-            help="This command is no longer supported.",
-            description="""
-        The 'inmanta module install' command is no longer supported. Instead, use one of the following approaches:
-
-        1. To install a module in editable mode, use 'pip install -e .'.
-        2. For a non-editable installation, first run 'inmanta module build' followed by 'pip install ./dist/<dist-package>'.
-            """.strip(),
-        )
-        install.add_argument("-e", "--editable", action="store_true", help="Install in editable mode.")
-        install.add_argument("path", nargs="?", help="The path to the module.")
-
         # not currently working
         subparser.add_parser(
             "verify",
@@ -817,19 +825,6 @@ When a development release is done using the --dev option, this command:
         for row in table:
             t.add_row(row)
         print(t.draw())
-
-    def install(self, editable: bool = False, path: Optional[str] = None) -> None:
-        """
-        This command is no longer supported.
-        Use 'pip install -e .' to install a module in editable mode.
-        Use 'inmanta module build' followed by 'pip install ./dist/<dist-package>' for non-editable install.
-        """
-        raise CLIException(
-            "The 'inmanta module install' command is no longer supported. "
-            "For editable mode installation, use 'pip install -e .'. "
-            "For a regular installation, first run 'inmanta module build' and then 'pip install ./dist/<dist-package>'.",
-            exitcode=1,
-        )
 
     def verify(self) -> None:
         """
