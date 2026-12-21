@@ -385,6 +385,7 @@ async def test_environment_create_token(server: protocol.Server, auth_client: en
         username="admin",
         password_hash=nacl.pwhash.str("adminadmin".encode()).decode(),
         auth_method=AuthMethod.database,
+        is_admin=True,
     )
     await user.insert()
 
@@ -412,6 +413,8 @@ async def test_environment_create_token(server: protocol.Server, auth_client: en
     claims, _ = auth.decode_token(api_token)
     assert claims[const.INMANTA_CREATED_BY_URN] == "admin"
     assert "sub" not in claims
+    # The token carries the is_admin claim of its creator, so the access policy can authorize it.
+    assert claims[const.INMANTA_IS_ADMIN_URN] is True
 
     # The token carries a jti and is tracked in the registry so it can be listed and revoked.
     assert "jti" in claims
@@ -436,6 +439,7 @@ async def test_environment_create_token(server: protocol.Server, auth_client: en
     # though the minting token has no sub.
     chained_claims, _ = auth.decode_token(response.result["data"])
     assert chained_claims[const.INMANTA_CREATED_BY_URN] == "admin"
+    assert chained_claims[const.INMANTA_IS_ADMIN_URN] is True
     assert "sub" not in chained_claims
     assert "jti" in chained_claims
 

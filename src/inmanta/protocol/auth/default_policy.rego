@@ -12,6 +12,15 @@ request_environment := input.request.parameters[endpoint_data.environment_param]
     endpoint_data.environment_param != null
 } else := null
 
+# An environment-scoped token is only valid for the environment it is scoped to.
+token_valid_for_request_environment if {
+    not input.token["urn:inmanta:env"]
+}
+
+token_valid_for_request_environment if {
+    input.token["urn:inmanta:env"] == request_environment
+}
+
 # Don't allow anything that is not explicitly allowed.
 default allow := false
 
@@ -25,10 +34,11 @@ env_scoped_token_modifies_repo_or_branch if {
 
 ### General rules ###
 
-# Every user can change their own password
+# Every user can change their own password, using a token that is not scoped to an environment.
 allow if {
     input.request.endpoint_id == "PATCH /api/v2/user/<username>/password"
     input.token.sub == input.request.parameters.username
+    not input.token["urn:inmanta:env"]
 }
 
 # Label for the endpoints that expose support archives. These archives contain server-wide
@@ -82,6 +92,7 @@ read_only_labels := {
 
 allow if {
     "read-only" in input.token["urn:inmanta:roles"][request_environment]
+    token_valid_for_request_environment
     endpoint_data.auth_label in read_only_labels
 }
 
@@ -101,12 +112,14 @@ all_noc_labels := read_only_labels | noc_specific_labels
 
 allow if {
     "noc" in input.token["urn:inmanta:roles"][request_environment]
+    token_valid_for_request_environment
     endpoint_data.auth_label in all_noc_labels
 }
 
 allow if {
     # noc users can trigger a compile, but they cannot update the model source.
     "noc" in input.token["urn:inmanta:roles"][request_environment]
+    token_valid_for_request_environment
     input.request.endpoint_id in ["GET /api/v1/notify/<id>", "POST /api/v1/notify/<id>"]
     not input.request.parameters["update"]
 }
@@ -124,6 +137,7 @@ all_operator_labels := read_only_labels | operator_specific_labels
 
 allow if {
     "operator" in input.token["urn:inmanta:roles"][request_environment]
+    token_valid_for_request_environment
     endpoint_data.auth_label in all_operator_labels
 }
 
@@ -146,6 +160,7 @@ all_admin_labels := all_noc_labels | all_operator_labels | admin_specific_labels
 
 allow if {
     "environment-admin" in input.token["urn:inmanta:roles"][request_environment]
+    token_valid_for_request_environment
     endpoint_data.auth_label in all_admin_labels
     not env_scoped_token_modifies_repo_or_branch
 }
@@ -166,6 +181,7 @@ all_expert_admin_labels := all_admin_labels | expert_admin_specific_labels
 
 allow if {
     "environment-expert-admin" in input.token["urn:inmanta:roles"][request_environment]
+    token_valid_for_request_environment
     endpoint_data.auth_label in all_expert_admin_labels
     not env_scoped_token_modifies_repo_or_branch
 }
@@ -175,9 +191,11 @@ allow if {
 
 # Allow access to everything. This admin role is not scoped to a specific environment.
 # Users with this privilege can also create/delete project and environments and add/delete users, etc.
+# A token that is scoped to an environment only gets this access on that environment.
 
 allow if {
     input.token["urn:inmanta:is_admin"] == true
+    token_valid_for_request_environment
     not env_scoped_token_modifies_repo_or_branch
 }
 
