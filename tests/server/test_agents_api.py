@@ -24,6 +24,7 @@ from typing import Optional
 import pytest
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
+import utils
 from inmanta import data
 from inmanta.server import SLICE_AGENT_MANAGER, config
 
@@ -224,6 +225,29 @@ async def test_agents_paging(server, client, env_with_agents: None, environment:
         assert item == all_agents[idx]
         idx += 1
     assert idx == len(all_agents)
+
+
+@pytest.mark.parametrize("no_agent", [True])
+@pytest.mark.parametrize("order", ["ASC", "DESC"])
+@pytest.mark.parametrize("sort_key", ["name", "status"])
+async def test_agents_paging_case_insensitive(server, client, environment: str, order: str, sort_key: str) -> None:
+    """
+    Verify that agents sort on the lowercase form of their name first and on the name itself second, and that paging
+    through the links returns every agent once, across the case boundaries. All agents have the same status, so when
+    sorting on status, the name alone decides the order.
+    """
+    names = ["agent1", "Agent2", "agent-a", "agent_b", "internal", "Internal2", "Zeta", "alpha", "Alpha"]
+    for name in names:
+        await data.Agent(environment=uuid.UUID(environment), name=name).insert()
+    expected = ["agent-a", "agent1", "Agent2", "agent_b", "Alpha", "alpha", "internal", "Internal2", "Zeta"]
+    if order == "DESC":
+        expected.reverse()
+
+    result = await client.get_agents(environment, limit=2, sort=f"{sort_key}.{order}")
+    assert result.code == 200
+    pages, previous_pages = await utils.follow_paging_links(environment, result.result)
+    assert [agent_names(page) for page in pages] == [expected[i : i + 2] for i in range(0, len(expected), 2)]
+    assert previous_pages == pages
 
 
 @pytest.mark.parametrize("no_agent", [True])

@@ -68,7 +68,7 @@ from inmanta.moduletool import BUILD_FILE_IGNORE_PATTERN, ModuleTool
 from inmanta.protocol import Client, SessionEndpoint, methods, methods_v2
 from inmanta.protocol.auth import auth, policy_engine
 from inmanta.server.bootloader import InmantaBootloader
-from inmanta.server.config import AuthorizationProviderName, server_auth_method
+from inmanta.server.config import AuthorizationProviderName, server_auth_method, server_bind_port
 from inmanta.server.extensions import ProductMetadata
 from inmanta.server.services.compilerservice import CompilerService
 from inmanta.types import Apireturn, FailedPythonModules, ResourceIdStr
@@ -1451,3 +1451,45 @@ def build_module_package_index(modules_dir: str, cache_dir: str) -> str:
         fd.write(wheels_adapter.dump_json(wheels))
     os.replace(wheels_tmp_file, wheels_file)
     return index_dir
+
+
+async def follow_paging_links(environment: str, first_page: Mapping[str, object]) -> tuple[list[object], list[object]]:
+    """
+    Follow the next links from the given first page of a paged API response up to the last page, then the prev links back
+    up to the first page. Fails when there are more pages than items, as when a link points back to the same page.
+
+    :param environment: the environment the paged endpoint is called in
+    :param first_page: the body of the response of the first page
+    :return: the data of every page, in order, once reached through the next links and once through the prev links
+    """
+    http_client = httpclient.AsyncHTTPClient()
+
+    async def get_page(link: str) -> tuple[object, dict[str, str]]:
+        """
+        The data and the links of the page the given link points to.
+        """
+        response = await http_client.fetch(
+            HTTPRequest(url=f"http://localhost:{server_bind_port.get()}{link}", headers={"X-Inmanta-tid": environment}),
+            raise_error=False,
+        )
+        assert response.code == 200, response.body
+        page = json.loads(response.body.decode("utf-8"))
+        return page["data"], page["links"]
+
+    links = first_page["links"]
+    assert isinstance(links, dict)
+    metadata = first_page["metadata"]
+    assert isinstance(metadata, dict)
+    total = metadata["total"]
+    pages = [first_page["data"]]
+    while "next" in links:
+        assert len(pages) < total, f"More pages than items: {pages}"
+        page_data, links = await get_page(links["next"])
+        pages.append(page_data)
+
+    previous_pages = [pages[-1]]
+    while "prev" in links:
+        assert len(previous_pages) < total, f"More pages than items: {previous_pages}"
+        page_data, links = await get_page(links["prev"])
+        previous_pages.insert(0, page_data)
+    return pages, previous_pages
