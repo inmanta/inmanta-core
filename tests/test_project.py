@@ -203,7 +203,7 @@ async def test_project_api_v2(client_v2):
     assert "dev2" == result.result["data"]["name"]
 
     # modify branch and repo
-    result = await client_v2.environment_modify(id=env1_id, name="dev", repository="test")
+    result = await client_v2.environment_modify(id=env1_id, name="dev", repository="https://github.com/inmanta/test.git")
     assert result.code == 200
 
     result = await client_v2.environment_modify(id=env1_id, name="dev", branch="test")
@@ -426,6 +426,57 @@ async def test_create_env_same_name(client):
     assert f"Project with id={project_id} already has an environment with name dev1" in result.result["message"]
 
 
+@pytest.mark.parametrize("modify_existing_environment", [True, False])
+@pytest.mark.parametrize(
+    "repository, branch, expected_status_code",
+    [
+        ("", "", 200),
+        ("https://github.com/inmanta/test.git", "master", 200),
+        ("http://github.com/inmanta/test.git", "master", 200),
+        ("ssh://git@github.com/inmanta/test.git", "master", 200),
+        ("git+ssh://git@github.com/inmanta/test.git", "master", 200),
+        ("ssh+git://git@github.com/inmanta/test.git", "master", 200),
+        ("git@github.com:inmanta/test.git", "master", 200),
+        ("github.com:inmanta/test.git", "master", 200),
+        ("git://github.com/inmanta/test.git", "master", 200),
+        ("ftp://github.com/inmanta/test.git", "master", 200),
+        ("ftps://github.com/inmanta/test.git", "master", 200),
+        ("file:///etc/repo", "master", 400),
+        ("ext::sh -c touch% /tmp/pwned", "master", 400),
+        ("--upload-pack=touch /tmp/pwned", "master", 400),
+        ("/srv/repo", "master", 400),
+        ("/srv/repo:test", "master", 400),
+        ("./repo", "master", 400),
+        ("test", "master", 400),
+        ("rsync://github.com/inmanta/test.git", "master", 400),
+        ("https:///test.git", "master", 400),
+        ("https://github.com/inmanta/test.git", "--upload-pack=touch /tmp/pwned", 400),
+    ],
+)
+async def test_environment_repository_validation(
+    client_v2, modify_existing_environment: bool, repository: str, branch: str, expected_status_code: int
+) -> None:
+    """
+    Verify that the environment create and environment modify endpoints only accept remote git repository urls with
+    an allowed scheme or the scp-like syntax, and refuse branches that would be interpreted as a command line option.
+    """
+    result = await client_v2.project_create("test")
+    assert result.code == 200
+    project_id = result.result["data"]["id"]
+
+    if modify_existing_environment:
+        result = await client_v2.environment_create(project_id=project_id, name="dev")
+        assert result.code == 200
+        env_id = result.result["data"]["id"]
+        result = await client_v2.environment_modify(id=env_id, name="dev", repository=repository, branch=branch)
+    else:
+        result = await client_v2.environment_create(project_id=project_id, name="dev", repository=repository, branch=branch)
+    assert result.code == expected_status_code, result.result
+    if expected_status_code == 200:
+        assert result.result["data"]["repo_url"] == repository
+        assert result.result["data"]["repo_branch"] == branch
+
+
 async def test_project_list_environments_after_failed_removal(client):
     result = await client.create_project("env-test")
     project_id = result.result["project"]["id"]
@@ -505,7 +556,7 @@ async def test_environment_listener(server, client_v2, caplog):
     assert result.code == 200
 
     # modify branch and repo
-    result = await client_v2.environment_modify(id=env1_id, name="dev", repository="test")
+    result = await client_v2.environment_modify(id=env1_id, name="dev", repository="https://github.com/inmanta/test.git")
     assert result.code == 200
 
     result = await client_v2.environment_modify(id=env1_id, name="dev", branch="test")
