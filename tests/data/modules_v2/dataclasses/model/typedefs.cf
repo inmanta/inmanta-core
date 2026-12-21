@@ -1,0 +1,10 @@
+typedef name_t as string matching /^[a-z]+$/
+typedef small_t as int matching self < 10
+
+entity Interface extends std::Dataclass:
+    name_t name
+    small_t? slot
+    name_t[] tags
+end
+
+implement Interface using std::none

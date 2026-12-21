@@ -1489,6 +1489,10 @@ class ConstraintType(NamedType):
         assert self.basetype is not None
         return self.basetype.has_custom_to_python()
 
+    def is_attribute_type(self) -> bool:
+        assert self.basetype is not None
+        return self.basetype.is_attribute_type()
+
     def corresponds_to(self, type: Type) -> bool:
         if self is type:
             # To avoid comparing the expression, we evaluate on exact equality, as typedefs are uniquely defined
