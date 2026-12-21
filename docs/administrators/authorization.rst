@@ -155,6 +155,22 @@ The default policy makes the following assumptions about the content of the acce
 * Environment-scoped roles are defined in the ``urn:inmanta:roles`` claim of the access token. The value must be a dictionary that maps the ID of the environment to a list of roles the user has in that environment.
 * Global admins must have the claim ``urn:inmanta:is_admin`` in the access token with the value set to ``true``.
 
+A token created using the ``POST /api/v1/environment_auth`` or the ``POST /api/v2/environment_auth`` endpoint is scoped to
+an environment (``urn:inmanta:env`` claim) and carries the roles its creator has in that environment. When its creator is a
+global admin, it also carries the ``urn:inmanta:is_admin`` claim. The default policy only grants this token role-based or global admin access on
+that environment. Like any other token, it has read-only access on the endpoints that are not specific to an environment,
+like listing the projects or the users. It can never be used to make modifications using the endpoints that are not specific
+to an environment, like creating a project or a user, and can never be used to change the password of a user.
+
+The roles and the admin status are copied into the token when it is created. The token keeps them when its creator
+loses these roles or is deleted, and it never expires when it was created without an expiry and the signing configuration
+doesn't set one. Such a token can be revoked by looking up its ``jti`` using the ``GET /api/v2/environment_auth``
+endpoint and passing it to the ``DELETE /api/v2/environment_auth/<jti>`` endpoint.
+
+A custom access policy must take into account that an environment-scoped token can carry the ``urn:inmanta:is_admin``
+claim. To restrict such a token to its environment, the policy must check that the ``urn:inmanta:env`` claim, when
+present, matches the environment of the request, like the default policy does.
+
 
 Integration with database authentication
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
