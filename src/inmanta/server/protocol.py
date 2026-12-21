@@ -142,13 +142,9 @@ class Server(endpoints.Endpoint):
         """
         for method_name, properties_list in common.MethodProperties.methods.items():
             for properties in properties_list:
-                # All endpoints used by end-users must have an @auth annotation.
+                # All endpoints, except for the login and health endpoint, must have an @auth annotation.
                 has_auth_annotation = properties.authorization_metadata is not None
-                if (
-                    properties.is_external_interface()
-                    and not has_auth_annotation
-                    and properties.function not in {methods_v2.login, methods_v2.health}
-                ):
+                if not has_auth_annotation and properties.function not in {methods_v2.login, methods_v2.health}:
                     raise Exception(f"API endpoint {method_name} is missing an @auth annotation.")
 
     async def start(self) -> None:

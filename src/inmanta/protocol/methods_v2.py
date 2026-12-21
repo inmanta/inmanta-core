@@ -267,7 +267,6 @@ def environment_list(details: bool = False) -> list[Environment]:
     path="/environment/<id>",
     operation="GET",
     client_types=[ClientType.api],
-    arg_options={"id": ArgOption(getter=methods.add_env)},
     api_version=2,
 )
 def environment_get(id: uuid.UUID, details: bool = False) -> Environment:
@@ -474,6 +473,7 @@ def environment_setting_delete(tid: uuid.UUID, id: str) -> ReturnValue[None]:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.ENVIRONMENT_SETTING_WRITE, read_only=False, environment_param="tid")
 @typedmethod(
     path="/protected_environment_settings",
     operation="POST",
@@ -549,6 +549,7 @@ def get_scheduler_status(tid: uuid.UUID) -> SchedulerStatusReport:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.INTERNAL_API, read_only=True, environment_param="tid")
 @typedmethod(
     path="/scheduler/state",
     operation="GET",
@@ -566,6 +567,7 @@ def trigger_get_status(tid: uuid.UUID) -> SchedulerStatusReport:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.INTERNAL_API, read_only=False, environment_param="tid")
 @typedmethod(
     path="/scheduler/timers",
     operation="POST",
@@ -582,12 +584,12 @@ def notify_timer_update(tid: uuid.UUID) -> None:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.INTERNAL_API, read_only=False)
 @typedmethod(
     path="/executors/remove_venvs",
     operation="DELETE",
     server_agent=True,
     timeout=5,
-    arg_options=methods.AGENT_ENV_OPTS,
     client_types=[],
     reply=False,
     enforce_auth=False,
@@ -808,6 +810,7 @@ def get_resource_events(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.INTERNAL_API, read_only=True, environment_param="tid")
 @typedmethod(
     path="/resource/<rvid>/did_dependency_change",
     operation="GET",
@@ -1879,6 +1882,7 @@ def unassign_role(username: str, environment: uuid.UUID, role: str) -> None:
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.INTERNAL_API, read_only=False, environment_param="tid")
 @typedmethod(
     path="/discovered/<discovered_resource_id>",
     operation="POST",
@@ -1905,6 +1909,7 @@ def discovered_resource_create(
     """
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.INTERNAL_API, read_only=False, environment_param="tid")
 @typedmethod(
     path="/discovered/",
     operation="POST",

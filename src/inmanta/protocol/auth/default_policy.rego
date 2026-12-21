@@ -7,9 +7,26 @@ roles := ["read-only", "noc", "operator", "environment-admin", "environment-expe
 # to make the policy easier to read.
 endpoint_data := data.endpoints[input.request.endpoint_id]
 
-# The environment used in the request
-request_environment := input.request.parameters[endpoint_data.environment_param] if {
-    endpoint_data.environment_param != null
+# The names of the parameters in the request that can contain the environment.
+# The environment_param is a list if the environment can be provided using several parameters.
+environment_params := [endpoint_data.environment_param] if {
+    is_string(endpoint_data.environment_param)
+} else := endpoint_data.environment_param if {
+    is_array(endpoint_data.environment_param)
+} else := []
+
+# The environments provided in the request
+request_environments := {env |
+    some param in environment_params
+    env := input.request.parameters[param]
+    env != null
+}
+
+# The environment used in the request. Null if no environment was provided
+# or if the request contains different environments.
+request_environment := env if {
+    count(request_environments) == 1
+    some env in request_environments
 } else := null
 
 # An environment-scoped token is only valid for the environment it is scoped to.
@@ -37,12 +54,17 @@ allow if {
 # troubleshooting information and are therefore restricted to global admins only (see below).
 download_support_archive_label := "support.support-archive.read"
 
+# Label for the endpoints used for the communication between the internal components of the Inmanta server.
+# These endpoints are not intended to be called by end-users.
+internal_api_label := "internal_api"
+
 # Any authenticated user is allowed read-only access on the environment independent endpoints,
-# except for the endpoints that expose support archives.
+# except for the endpoints that expose support archives and the internal endpoints.
 allow if {
     endpoint_data.read_only
     endpoint_data.environment_param == null
     endpoint_data.auth_label != download_support_archive_label
+    endpoint_data.auth_label != internal_api_label
 }
 
 # Any authenticated user can use the file storage.

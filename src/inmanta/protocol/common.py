@@ -121,8 +121,8 @@ class ArgOption:
 
     def __init__(
         self,
-        getter: Callable[[Any, dict[str, str]], types.AsyncioCoroutine[Any]],
         # Type is Any to Any because it transforms from method to handler but in the current typing there is no link
+        getter: Callable[[Any], types.AsyncioCoroutine[Any]] | None = None,
         header: Optional[str] = None,
         reply_header: bool = True,
     ) -> None:
@@ -612,11 +612,15 @@ class MethodProperties(Generic[R]):
                 if auth_metadata is None:
                     continue
                 endpoint_id = f"{method_properties.operation} {method_properties.get_full_path()}"
-                environment_param = (
-                    method_properties._get_argument_name_for_policy_engine(auth_metadata.environment_param)
-                    if auth_metadata.environment_param
-                    else None
-                )
+                environment_param: str | list[str] | None
+                if auth_metadata.environment_param is None:
+                    environment_param = None
+                elif isinstance(auth_metadata.environment_param, str):
+                    environment_param = method_properties.get_api_argument_name(auth_metadata.environment_param)
+                else:
+                    environment_param = [
+                        method_properties.get_api_argument_name(param) for param in auth_metadata.environment_param
+                    ]
                 endpoints[endpoint_id] = {
                     "client_types": [c.value for c in method_properties.client_types],
                     "auth_label": auth_metadata.auth_label.value,
@@ -625,31 +629,19 @@ class MethodProperties(Generic[R]):
                 }
         return {"endpoints": endpoints}
 
-    def _get_argument_name_for_policy_engine(self, arg_name: str) -> str:
+    def get_api_argument_name(self, arg_name: str) -> str:
         """
-        Return the name for the given argument as it should be fed into the access policy.
+        Return the name of the given argument as it appears on the API, i.e. the name of the header
+        if the argument is mapped to a header, otherwise the name of the argument itself.
 
         :param arg_name: The name of the argument as mentioned in the method annotated with @method or @typedmethod.
         """
         if arg_name in self.arg_options and self.arg_options[arg_name].header:
-            # Make sure we use the name of the header if the parameter was set using a header.
-            # The data in the access policy needs to be structured like on the API, because
-            # that is the structure that end-users know.
             header_name = self.arg_options[arg_name].header
             assert header_name is not None  # Make mypy happy
             return header_name
         else:
             return arg_name
-
-    def is_external_interface(self) -> bool:
-        """
-        Returns False iff this endpoint is exclusively used by other software components
-        (agent, scheduler, compiler, etc.).
-        """
-        if self._agent_server or self._server_agent:
-            return False
-        machine_to_machine_client_types = {const.ClientType.agent, const.ClientType.compiler}
-        return len(set(self.client_types) - machine_to_machine_client_types) > 0
 
     @property
     def varkw(self) -> bool:
