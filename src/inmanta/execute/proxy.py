@@ -23,8 +23,7 @@ import enum
 from collections.abc import Iterator, Mapping, Sequence
 from copy import copy
 from dataclasses import is_dataclass
-from types import TracebackType
-from typing import TYPE_CHECKING, Callable, ContextManager, Optional, Self, Union
+from typing import TYPE_CHECKING, Callable, Optional, Self, Union
 
 from inmanta import ast, references
 from inmanta.ast import Location, NotFoundException, RuntimeException, UnexpectedReference
@@ -64,24 +63,21 @@ class DynamicUnwrapContext:
     type_resolver: TypeResolver
 
 
-@stable_api
-class ProxyMode(enum.Enum):
+class ReferenceProxyMode(enum.Enum):
     """
-    The mode to proxy values for. Export and template mode are more lax than plugin mode when it comes to references.
+    Proxy behavior for on-access references.
 
-    :cvar PLUGIN: Running a plugin: undeclared references are rejected on access.
-    :cvar EXPORT: Exporting the resources: references are allowed on access.
-    :cvar TEMPLATE: Rendering a template that carries the references it outputs through to its result, e.g. by returning
-        a reference to the rendered text: references are allowed on access. Set it with `proxy_mode`, and set
-        `ProxyMode.PLUGIN` again around the plugins the template calls (e.g. its filters).
+    :cvar ALLOW_DECLARED: Only the references the proxied value declares. The default, and the mode every plugin runs in.
+    :cvar ALLOW_ALL: All references are allowed, at any depth. Requires the caller to be reference-aware, e..g. the exporter.
     """
 
-    PLUGIN = enum.auto()
-    EXPORT = enum.auto()
-    TEMPLATE = enum.auto()
+    ALLOW_DECLARED = enum.auto()
+    ALLOW_ALL = enum.auto()
 
 
-global_proxy_mode: contextvars.ContextVar[ProxyMode] = contextvars.ContextVar("global_proxy_mode", default=ProxyMode.PLUGIN)
+global_proxy_mode: contextvars.ContextVar[ReferenceProxyMode] = contextvars.ContextVar(
+    "global_proxy_mode", default=ReferenceProxyMode.ALLOW_DECLARED
+)
 """
 This variable controls the behavior of all proxy objects
 
@@ -89,23 +85,8 @@ It is global variable for performance reasons. Dynamic proxies are extremely per
 """
 
 
-class ExportContext(ContextManager[None]):
-
-    def __enter__(self) -> None:
-        global_proxy_mode.set(ProxyMode.EXPORT)
-
-    def __exit__(
-        self, exc_type: type[BaseException] | None, exc_val: BaseException | None, traceback: TracebackType | None
-    ) -> None:
-        global_proxy_mode.set(ProxyMode.PLUGIN)
-
-
-exportcontext = ExportContext()
-
-
-@stable_api
 @contextlib.contextmanager
-def proxy_mode(mode: ProxyMode) -> Iterator[None]:
+def reference_proxy_mode(mode: ReferenceProxyMode) -> Iterator[None]:
     """
     Proxy values in the given mode within this block, then restore the previous mode.
     """
@@ -114,6 +95,19 @@ def proxy_mode(mode: ProxyMode) -> Iterator[None]:
         yield
     finally:
         global_proxy_mode.reset(token)
+
+
+@stable_api
+def allow_all_references() -> contextlib.AbstractContextManager[None]:
+    """
+    Allow all references on access through proxies within this block, at any depth. Everything that accesses proxy values
+    inside this block should be reference-aware.
+
+    The default plugin mode is reactivated when a plugin statement (inmanta.ast.Plugin) is called within this block. A function
+    call of a function that happens to be decorated with the plugin decorator, calls the Python function directly and does not
+    reactivate the default plugin mode.
+    """
+    return reference_proxy_mode(ReferenceProxyMode.ALLOW_ALL)
 
 
 class ProxyContext:
@@ -127,8 +121,8 @@ class ProxyContext:
     to reject reference values in such cases.
 
     The global_proxy_mode determines the overall behavior:
-    1. when in export or template mode, references are always allowed
-    2. when in plugin mode, reference access is controlled by allow_reference_values and validated
+    1. in ALLOW_ALL mode, references are always allowed
+    2. in ALLOW_DECLARED mode, reference access is controlled by allow_reference_values and validated
 
 
     :param validated: True iff the object to proxy has been validated at the plugin boundary.
@@ -169,7 +163,7 @@ class ProxyContext:
         )
 
     def should_allow_references(self) -> bool:
-        if global_proxy_mode.get() is not ProxyMode.PLUGIN:
+        if global_proxy_mode.get() is ReferenceProxyMode.ALLOW_ALL:
             return True
         return self.allow_reference_values if self.allow_reference_values is not None else self.validated
 

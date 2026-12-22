@@ -267,7 +267,7 @@ class Exporter:
         if name not in Exporter.__export_functions:
             raise Exception("Export function %s does not exist." % name)
 
-        with proxy.exportcontext:
+        with proxy.allow_all_references():
             types, function = Exporter.__export_functions[name]
             if len(types) > 0:
                 function(self, types=self._get_instance_proxies_of_types(types))

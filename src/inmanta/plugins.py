@@ -1154,7 +1154,9 @@ class Plugin(NamedType, WithComment, metaclass=PluginMeta):
         new_args = [new_arg(arg) for arg in args]
         new_kwargs = {k: new_arg(v) for k, v in kwargs.items()}
 
-        value = self.call(*new_args, **new_kwargs)
+        # Only allow the references the plugin declares, even when called from a block that allows them all (e.g. std::template)
+        with proxy.reference_proxy_mode(proxy.ReferenceProxyMode.ALLOW_DECLARED):
+            value = self.call(*new_args, **new_kwargs)
 
         value = DynamicProxy.unwrap(value)
 
@@ -1193,7 +1195,9 @@ class Plugin(NamedType, WithComment, metaclass=PluginMeta):
         self.check_requirements()
         args = processed_args.args
         kwargs = processed_args.kwargs
-        value = self.call(*args, **kwargs)
+        # Only allow the references the plugin declares, even when called from a block that allows them all (e.g. std::template)
+        with proxy.reference_proxy_mode(proxy.ReferenceProxyMode.ALLOW_DECLARED):
+            value = self.call(*args, **kwargs)
 
         value = DynamicProxy.unwrap(
             value,
