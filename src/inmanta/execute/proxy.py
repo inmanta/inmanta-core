@@ -106,6 +106,11 @@ def allow_all_references() -> contextlib.AbstractContextManager[None]:
     The default plugin mode is reactivated when a plugin is called via inmanta.plugins.Plugin within this block. A function
     call of a function that happens to be decorated with the plugin decorator, calls the Python function directly and does not
     reactivate the default plugin mode.
+    
+    Use as a context manager:
+    with allow_references():
+        # References are allowed
+        ...
     """
     return reference_proxy_mode(ReferenceProxyMode.ALLOW_ALL)
 
