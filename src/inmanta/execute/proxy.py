@@ -68,7 +68,7 @@ class ReferenceProxyMode(enum.Enum):
     Proxy behavior for on-access references.
 
     :cvar ALLOW_DECLARED: Only the references the proxied value declares. The default, and the mode every plugin runs in.
-    :cvar ALLOW_ALL: All references are allowed, at any depth. Requires the caller to be reference-aware, e..g. the exporter.
+    :cvar ALLOW_ALL: All references are allowed, at any depth. Requires the caller to be reference-aware, e.g. the exporter.
     """
 
     ALLOW_DECLARED = enum.auto()
@@ -103,7 +103,7 @@ def allow_all_references() -> contextlib.AbstractContextManager[None]:
     Allow all references on access through proxies within this block, at any depth. Everything that accesses proxy values
     inside this block should be reference-aware.
 
-    The default plugin mode is reactivated when a plugin statement (inmanta.ast.Plugin) is called within this block. A function
+    The default plugin mode is reactivated when a plugin is called via inmanta.plugins.Plugin within this block. A function
     call of a function that happens to be decorated with the plugin decorator, calls the Python function directly and does not
     reactivate the default plugin mode.
     """
