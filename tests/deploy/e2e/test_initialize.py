@@ -47,7 +47,7 @@ async def test_agent_disconnect(
     version = await clienthelper.get_version()
     await clienthelper.put_version_simple([utils.get_resource(version)], version)
 
-    result = await client.release_version(environment, version, False)
+    result = await client.release_version(environment, version)
     assert result.code == 200
 
     await asyncio.wait_for(server.stop(), timeout=15)

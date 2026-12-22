@@ -21,6 +21,8 @@ import logging
 import unittest.mock
 import uuid
 
+import pytest
+
 from inmanta import config as inmanta_config_mod
 from inmanta import const
 from inmanta.protocol import SessionEndpoint, common, handle, typedmethod, websocket
@@ -116,13 +118,19 @@ async def test_ws_2way(inmanta_config: object, server_config: object) -> None:
     try:
         await retry_limited(lambda: agent.session is not None and agent.session.active, TEST_TIMEOUT_S)
 
-        client_a2s = agent.session.get_typed_client()
-        result = await client_a2s.get_current_server_status()
+        client_a2s = agent.session.get_client()
+        result = await client_a2s.get_current_server_status().value()
         assert result == "server status"
 
-        client_s2a = rs._transport.get_session(*agent.session.session_key).get_typed_client()
-        result = await client_s2a.get_current_agent_status()
+        client_s2a = rs._transport.get_session(*agent.session.session_key).get_client()
+        result = await client_s2a.get_current_agent_status().value()
         assert result == "agent status"
+
+        # The deprecated typed client of a session still works
+        with pytest.warns(DeprecationWarning, match="TypedClient is deprecated") as record:
+            typed_client = agent.session.get_typed_client()
+        assert record[0].filename == __file__
+        assert await typed_client.get_current_server_status() == "server status"
     finally:
         await rs.stop()
         await agent.stop()
@@ -197,12 +205,12 @@ async def test_ws_reconnect_on_connection_failure(inmanta_config: object, server
         assert agent.session.active
 
         # Verify bidirectional RPC works
-        client_a2s = agent.session.get_typed_client()
-        result = await client_a2s.get_current_server_status()
+        client_a2s = agent.session.get_client()
+        result = await client_a2s.get_current_server_status().value()
         assert result == "server status"
 
-        client_s2a = rs._transport.get_session(*agent.session.session_key).get_typed_client()
-        result = await client_s2a.get_current_agent_status()
+        client_s2a = rs._transport.get_session(*agent.session.session_key).get_client()
+        result = await client_s2a.get_current_agent_status().value()
         assert result == "agent status"
     finally:
         await rs.stop()
@@ -246,8 +254,8 @@ async def test_ws_reject_duplicate_session_on_same_connection(inmanta_config: ob
         )
 
         # RPC works on the new session
-        client_a2s = agent.session.get_typed_client()
-        result = await client_a2s.get_current_server_status()
+        client_a2s = agent.session.get_client()
+        result = await client_a2s.get_current_server_status().value()
         assert result == "server status"
     finally:
         await rs.stop()
@@ -281,8 +289,8 @@ async def test_ws_client_handles_reject_session(inmanta_config: object, server_c
         )
 
         # Verify the new session works
-        client_a2s = agent.session.get_typed_client()
-        result = await client_a2s.get_current_server_status()
+        client_a2s = agent.session.get_client()
+        result = await client_a2s.get_current_server_status().value()
         assert result == "server status"
     finally:
         await rs.stop()
@@ -303,8 +311,8 @@ async def test_ws_concurrent_rpcs(inmanta_config: object, server_config: object)
 
         await retry_limited(lambda: agent.session is not None and agent.session.active, TEST_TIMEOUT_S)
 
-        client = agent.session.get_typed_client()
-        results = await asyncio.gather(*[client.get_current_server_status() for _ in range(10)])
+        client = agent.session.get_client()
+        results = await asyncio.gather(*[client.get_current_server_status().value() for _ in range(10)])
         assert all(r == "server status" for r in results)
     finally:
         await rs.stop()
@@ -325,14 +333,14 @@ async def test_ws_rpc_on_closed_session(inmanta_config: object, server_config: o
 
         await retry_limited(lambda: agent.session is not None and agent.session.active, TEST_TIMEOUT_S)
 
-        client = agent.session.get_typed_client()
+        client = agent.session.get_client()
 
         # Kill the server so the connection drops
         await rs.stop()
 
         # The RPC call should fail or raise, not hang indefinitely
         try:
-            result = await asyncio.wait_for(client.get_current_server_status(), timeout=TEST_TIMEOUT_S)
+            result = await asyncio.wait_for(client.get_current_server_status().value(), timeout=TEST_TIMEOUT_S)
             # If it returns, the result should indicate an error (not "server status")
             assert result != "server status"
         except Exception:
@@ -373,8 +381,8 @@ async def test_ws_server_shutdown_during_active_session(inmanta_config: object, 
             await retry_limited(lambda: agent.session is not None and agent.session.active, 30)
 
             # Verify RPC works on the new connection
-            client = agent.session.get_typed_client()
-            result = await client.get_current_server_status()
+            client = agent.session.get_client()
+            result = await client.get_current_server_status().value()
             assert result == "server status"
         finally:
             await rs2.stop()
@@ -594,9 +602,9 @@ async def test_ws_write_failure_resolves_future(inmanta_config: object, server_c
         agent._ws_client.protocol.stream.close()
 
         # Make an RPC call — the write should fail but the future should resolve quickly
-        client = agent.session.get_typed_client()
+        client = agent.session.get_client()
         try:
-            result = await asyncio.wait_for(client.get_current_server_status(), timeout=5)
+            result = await asyncio.wait_for(client.get_current_server_status().value(), timeout=5)
             # If we get a result, it should be an error (not the actual server status)
             assert result != "server status"
         except asyncio.TimeoutError:
@@ -756,9 +764,9 @@ async def test_ws_write_message_silent_drop_resolves_future(inmanta_config: obje
         await asyncio.sleep(0.1)
 
         # Make an RPC call — write_message should detect the closed WS and signal failure
-        client = agent.session.get_typed_client()
+        client = agent.session.get_client()
         try:
-            result = await asyncio.wait_for(client.get_current_server_status(), timeout=5)
+            result = await asyncio.wait_for(client.get_current_server_status().value(), timeout=5)
             assert result != "server status"
         except asyncio.TimeoutError:
             raise AssertionError("RPC future was not resolved after silent write_message drop — hung until timeout")
@@ -793,13 +801,13 @@ async def test_ws_rpc_with_auth(inmanta_config: object, server_config: object) -
         await retry_limited(lambda: agent.session is not None and agent.session.active, TEST_TIMEOUT_S)
 
         # Agent→server RPC should succeed (agent token is valid, method allows agent client type)
-        client_a2s = agent.session.get_typed_client()
-        result = await client_a2s.get_auth_server_status()
+        client_a2s = agent.session.get_client()
+        result = await client_a2s.get_auth_server_status().value()
         assert result == "auth server status"
 
         # Server→agent RPC should succeed (enforce_auth=False on agent endpoint)
-        client_s2a = rs._transport.get_session(*agent.session.session_key).get_typed_client()
-        result = await client_s2a.get_auth_agent_status()
+        client_s2a = rs._transport.get_session(*agent.session.session_key).get_client()
+        result = await client_s2a.get_auth_agent_status().value()
         assert result == "auth agent status"
     finally:
         await rs.stop()
@@ -889,9 +897,9 @@ async def test_ws_rpc_fails_without_token_in_headers(inmanta_config: object, ser
 
         # The agent has no token (it was started without auth), so RPC calls should fail with 401/403
         # Use the auth_server_status method which enforces auth
-        client_a2s = agent.session.get_typed_client()
+        client_a2s = agent.session.get_client()
         try:
-            result = await asyncio.wait_for(client_a2s.get_auth_server_status(), timeout=5)
+            result = await asyncio.wait_for(client_a2s.get_auth_server_status().value(), timeout=5)
             # If we get here, the call should have failed (not returned the actual status)
             assert result != "auth server status", "RPC should have been rejected without auth token"
         except Exception:

@@ -35,7 +35,7 @@ from tornado import concurrent
 
 import inmanta
 from inmanta import const, protocol, references, resources, tracing, util
-from inmanta.agent.cache import AgentCache
+from inmanta.agent.cache import AgentCache, get_retention_policy
 from inmanta.const import ParameterSource, ResourceState
 from inmanta.dto.diff import AttributeStateChange
 from inmanta.dto.discovery import DiscoveredResourceInput
@@ -44,7 +44,7 @@ from inmanta.protocol import Result
 from inmanta.stable_api import stable_api
 from inmanta.types import BaseModel, ResourceIdStr, SimpleTypes
 from inmanta.util import hash_file
-from inmanta.warnings import deprecated_module_attribute
+from inmanta.warnings import deprecated_module_attribute, warn_deprecated_parameter
 
 if typing.TYPE_CHECKING:
     import inmanta.agent.executor
@@ -80,6 +80,9 @@ class provider:  # noqa: N801
         The wrapping
         """
         Commander.add_provider(self._resource_type, function)
+        # Warn at import time, so a compile shows it: the constructor only runs in the executor.
+        if function.__init__ is not HandlerAPI.__init__ and "io" in inspect.signature(function.__init__).parameters:
+            warn_deprecated_parameter(f"the constructor of handler {function.__name__}", "io")
         return function
 
 
@@ -106,6 +109,10 @@ class ResourcePurged(Exception):
     If the :func:`~inmanta.agent.handler.CRUDHandler.read_resource` method raises this exception, the agent will
     mark the current state of the resource as purged.
     """
+
+
+# Default of a deprecated parameter, to tell that the caller did not pass it.
+_NOT_PASSED: object = object()
 
 
 class InvalidOperation(Exception):
@@ -178,11 +185,24 @@ def cache(
     :param evict_after_last_access: This cache item will be considered stale this number of seconds after
         it was last accessed.
     """
+    if timeout is not None:
+        warn_deprecated_parameter("cache", "timeout", "evict_after_creation")
+    if for_version is not None:
+        warn_deprecated_parameter("cache", "for_version", "evict_after_creation or evict_after_last_access")
+    if cacheNone is not None:
+        warn_deprecated_parameter("cache", "cacheNone", "cache_none")
 
     def actual(f: Callable[..., object]) -> T_FUNC:
         myignore = set(ignore)
         sig = inspect.signature(f)
         myargs = list(sig.parameters.keys())[1:]  # Starts at 1 because 0 is self.
+        # Resolve the deprecated parameters once, so the calls to the cache do not use them.
+        retention_evict_after_last_access, retention_evict_after_creation = get_retention_policy(
+            for_version=for_version,
+            timeout=timeout,
+            evict_after_last_access=evict_after_last_access,
+            evict_after_creation=evict_after_creation,
+        )
         if evict_after_creation > 0 and timeout and timeout > 0:
             LOGGER.warning(
                 "Both the `evict_after_creation` and the deprecated `timeout` parameter are set "
@@ -204,10 +224,11 @@ def cache(
             return self.cache.get_or_else(
                 key=f.__name__,
                 function=bound,
-                for_version=for_version,
-                timeout=timeout,
-                evict_after_last_access=evict_after_last_access,
-                evict_after_creation=evict_after_creation,
+                # Resolved above. Passed explicitly so an argument of f with the same name can not set them.
+                for_version=None,
+                timeout=None,
+                evict_after_last_access=retention_evict_after_last_access,
+                evict_after_creation=retention_evict_after_creation,
                 ignore=myignore,
                 cache_none=cacheNone if cacheNone is not None else cache_none,
                 call_on_delete=call_on_delete,
@@ -535,11 +556,13 @@ class HandlerAPI(ABC, Generic[TResource]):
     New handlers are registered with the :func:`~inmanta.agent.handler.provider` decorator.
     """
 
-    def __init__(self, agent: "inmanta.agent.executor.AgentInstance", io: object = None) -> None:
+    def __init__(self, agent: "inmanta.agent.executor.AgentInstance", io: object = _NOT_PASSED) -> None:
         """
         :param agent: The agent that is executing this handler.
-        :param io: Parameter for backwards compatibility. It is not used by the handler.
+        :param io: Deprecated, ignored.
         """
+        if io is not _NOT_PASSED:
+            warn_deprecated_parameter("the handler constructor", "io")
         self._agent = agent
         self._client: Optional[protocol.Client] = None
 

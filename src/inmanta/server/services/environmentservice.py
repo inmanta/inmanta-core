@@ -25,9 +25,8 @@ import os
 import re
 import shutil
 import uuid
-import warnings
 from collections import defaultdict
-from collections.abc import Set
+from collections.abc import Mapping, Set
 from concurrent import futures
 from re import Pattern
 from typing import TYPE_CHECKING, Optional, cast
@@ -36,7 +35,7 @@ import asyncpg
 from asyncpg import StringDataRightTruncationError
 
 from inmanta import config, const, data
-from inmanta.data import AUTOSTART_AGENT_DEPLOY_INTERVAL, AUTOSTART_AGENT_REPAIR_INTERVAL, Setting
+from inmanta.data import AUTOSTART_AGENT_DEPLOY_INTERVAL, AUTOSTART_AGENT_REPAIR_INTERVAL
 from inmanta.db.models import Token
 from inmanta.db.repository.token import TokenRepository
 from inmanta.dto import auth as dto_auth
@@ -585,9 +584,20 @@ class EnvironmentService(protocol.ServerSlice):
             inherited_creator = context.auth_token.get(const.INMANTA_CREATED_BY_URN)
             if isinstance(inherited_creator, str):
                 created_by = inherited_creator
-        custom_claims: dict[str, str] = {}
+        custom_claims: dict[str, str | bool | Mapping[str, list[str]]] = {}
         if created_by:
             custom_claims[const.INMANTA_CREATED_BY_URN] = created_by
+
+        # Carry over the roles and the admin status of the creator, so that the access policy can authorize
+        # the token. Only the roles for this environment are carried over, because the token is scoped to it.
+        if context.auth_token is not None:
+            roles_per_environment = context.auth_token.get(const.INMANTA_ROLES_URN)
+            if isinstance(roles_per_environment, Mapping):
+                roles_in_environment = roles_per_environment.get(str(env.id))
+                if isinstance(roles_in_environment, list):
+                    custom_claims[const.INMANTA_ROLES_URN] = {str(env.id): [str(role) for role in roles_in_environment]}
+            if context.auth_token.get(const.INMANTA_IS_ADMIN_URN) is True:
+                custom_claims[const.INMANTA_IS_ADMIN_URN] = True
 
         # Give the token a unique jti and register it so it can be listed and individually revoked
         # without rotating the signing key.
@@ -784,19 +794,3 @@ class EnvironmentService(protocol.ServerSlice):
                     await current_listener.environment_action_updated(updated_env, original_env)
             except Exception:
                 LOGGER.warning("Notifying listener of %s failed with the following exception", action.value, exc_info=True)
-
-    async def register_setting(self, setting: Setting) -> None:
-        """
-        Should only be called during pre-start
-        Adds a new setting to the environments from outside inmanta-core.
-        As example, inmanta-lsm can use this method to add settings that are only
-        relevant for inmanta-lsm but that are needed in the environment.
-        :param setting: the setting that should be added to the existing settings
-        """
-        warnings.warn(
-            "Registering environment settings via the inmanta.server.services.environmentservice.register_setting endpoint "
-            "is deprecated. Environment settings defined by an extension should be advertised via the "
-            "register_environment_settings method of the inmanta_ext.<extension_name>.extension.py file of an extension.",
-            category=DeprecationWarning,
-        )
-        data.Environment.register_setting(setting)

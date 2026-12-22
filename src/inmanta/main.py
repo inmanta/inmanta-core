@@ -539,7 +539,7 @@ def agent(ctx: click.Context) -> None:
 @click.pass_obj
 def agent_list(client: Client, environment: str) -> None:
     env_id = client.to_environment_id(environment)
-    agents = client.get_list("list_agents", key_name="agents", arguments=dict(tid=env_id))
+    agents = client.get_list("get_agents", key_name="data", arguments=dict(tid=env_id))
     data: list[list[str]] = []
     for agent in agents:
         data.append([agent["name"], agent["environment"], str(agent["paused"])])
@@ -718,9 +718,9 @@ def param_set(client: Client, environment: str, name: str, value: str) -> None:
 
     param = {"source": "user", "metadata": {}} if param_data is None else param_data
     param_return = client.get_dict(
-        "set_param",
-        "parameter",
-        dict(tid=tid, id=name, value=value, source=param["source"], resource_id="", metadata=param["metadata"]),
+        "set_parameter",
+        "data",
+        dict(tid=tid, name=name, value=value, source=param["source"], metadata=param["metadata"]),
     )
 
     print_table(
@@ -870,7 +870,9 @@ def create_token(client: Client, environment: str, api: str, compiler: str) -> N
     if compiler:
         client_types.append("compiler")
 
-    token = cast(str, client.do_request("create_token", key_name="token", arguments=dict(tid=tid, client_types=client_types)))
+    token = cast(
+        str, client.do_request("environment_create_token", key_name="data", arguments=dict(tid=tid, client_types=client_types))
+    )
 
     click.echo("Token: " + token)
 

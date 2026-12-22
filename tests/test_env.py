@@ -75,14 +75,14 @@ def test_basic_install(tmpdir, deactive_venv):
 
     assert not venv1.are_installed(["lorem"])
 
-    venv1.install_from_list(["lorem"])
+    venv1.install_for_config(inmanta.util.parse_requirements(["lorem"]), config=PipConfig(use_system_config=True))
     assert venv1.are_installed(["lorem"])
 
     assert not venv1.are_installed(["dummy-yummy"])
 
     venv1 = env.VirtualEnv(env_dir1)
     venv1.use_virtual_env()
-    venv1.install_from_list(["dummy-yummy"])
+    venv1.install_for_config(inmanta.util.parse_requirements(["dummy-yummy"]), config=PipConfig(use_system_config=True))
     assert venv1.are_installed(["dummy-yummy"])
 
 
@@ -97,7 +97,10 @@ def test_git_based_install(tmpdir: py.path.local, deactive_venv) -> None:
     assert not venv.are_installed([pkg_name])
 
     try:
-        venv.install_from_list([f"{pkg_name}@git+https://github.com/inmanta/{pkg_name}"])
+        venv.install_for_config(
+            inmanta.util.parse_requirements([f"{pkg_name}@git+https://github.com/inmanta/{pkg_name}"]),
+            config=PipConfig(use_system_config=True),
+        )
     except CalledProcessError as ep:
         print(ep.stdout)
         raise
@@ -133,7 +136,7 @@ def test_install_package_already_installed_in_parent_env(tmpdir, deactive_venv):
 
     # test installing a package that is already present in the parent venv
     assert "more-itertools" in parent_installed
-    venv.install_from_list(["more-itertools"])
+    venv.install_for_config(inmanta.util.parse_requirements(["more-itertools"]), config=PipConfig(use_system_config=True))
 
     # site_dir should only contain a sitecustomize.py file that sets up inheritance from the parent venv
     assert not _list_dir(site_dir, ignore=["inmanta-inherit-from-parent-venv.pth", "__pycache__"])

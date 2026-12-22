@@ -407,7 +407,12 @@ class Namespace(Namespaced):
                 raise MissingImportException(typ, self, parts, str(self.location.file))
         elif name in self.primitives:
             if name == "number":
-                warnings.warn(TypeDeprecationWarning("Type 'number' is deprecated, use 'float' or 'int' instead"))
+                warnings.warn(
+                    TypeDeprecationWarning(
+                        "Type 'number' is deprecated and will be removed in the next major version,"
+                        " use 'float' or 'int' instead"
+                    )
+                )
             return self.primitives[name]
         else:
             cns = self  # type: Optional[Namespace]
