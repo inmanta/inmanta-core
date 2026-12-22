@@ -1,5 +1,5 @@
 description: "Add the `inmanta.execute.proxy.allow_all_references` context manager, so a reference-aware plugin can allow references on access at any depth."
 change-type: minor
-destination-branches: [master]
+destination-branches: [master, iso9]
 sections:
   minor-improvement: "{{description}}"
