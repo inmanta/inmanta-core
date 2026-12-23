@@ -658,7 +658,7 @@ class Resource(metaclass=ResourceMeta):
         obj_id = resource_cls.object_to_id(model_object, entity_name, options["name"], options["agent"])
         obj = resource_cls(obj_id)
 
-        with proxy.exportcontext:
+        with proxy.allow_all_references():
             # map all fields
             reference_collector = ReferenceCollector(obj)
             fields: dict[str, object] = {

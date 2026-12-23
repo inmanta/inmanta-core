@@ -2,8 +2,8 @@ from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, Optional, Protocol
 
 from inmanta import plugins
-from inmanta.execute.proxy import DynamicProxy, SequenceProxy, DictProxy
-from inmanta.plugins import plugin, ModelType
+from inmanta.execute.proxy import DynamicProxy, SequenceProxy, DictProxy, allow_all_references
+from inmanta.plugins import Context, CheckedArgs, plugin, ModelType
 from inmanta.references import Reference
 from inmanta_plugins.refs import dc
 
@@ -203,6 +203,29 @@ def read_entity_list_value_or_ref(instance: ListContainer) -> None:
         ...
     for i in range(len(instance.value)):
         with_refs[i]
+
+
+@plugin
+def read_entity_list_value_allowing_all_references(context: Context, instance: ListContainer, in_context: bool) -> None:
+    """
+    Reads the list where all references are allowed, then calls read_entity_list_value on it, which only allows the
+    references it declares again.
+
+    :param in_context: Call the plugin the way the compiler does, rather than as a plain call.
+    """
+    with allow_all_references():
+        assert any(isinstance(x, Reference) for x in instance.value)
+        read_list = context.get_compiler().get_plugins()["refs::plugins::read_entity_list_value"]
+        # rejects the reference
+        if in_context:
+            read_list.call_in_context(
+                CheckedArgs(args=[instance], kwargs={}, unknowns=False),
+                resolver=context.resolver,
+                queue=context.queue,
+                location=context.owner.location,
+            )
+        else:
+            read_list(instance)
 
 
 @plugin
