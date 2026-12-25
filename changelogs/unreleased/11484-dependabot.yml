@@ -1,0 +1,5 @@
+change-type: patch
+description: Bump strawberry-graphql from 0.349.0 to 0.350.0
+destination-branches:
+- iso9
+sections: {}
