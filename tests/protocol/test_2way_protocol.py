@@ -45,11 +45,13 @@ def get_status_x(tid: uuid.UUID):
     pass
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
 @method(path="/status/<id>", operation="GET", server_agent=True, enforce_auth=False, timeout=10)
 def get_agent_status_x(id: str):
     pass
 
 
+@auth(auth_label=const.CoreAuthorizationLabel.TEST, read_only=True)
 @method(path="/notify/<id>", operation="GET", server_agent=True, enforce_auth=False, timeout=10, reply=False)
 def get_agent_push(id: str):
     pass
@@ -109,7 +111,7 @@ class Agent(protocol.SessionEndpoint):
         self.disconnect += 1
 
 
-async def get_environment(env: uuid.UUID, metadata: dict) -> data.Environment:
+async def get_environment(env: uuid.UUID) -> data.Environment:
     return data.Environment(from_postgres=True, id=env, name="test", project=env, repo_url="xx", repo_branch="xx")
 
 

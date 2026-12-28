@@ -42,9 +42,9 @@ Metadata API endpoints
 Every API endpoint on the server is annotated with the following authorization-related metadata:
 
 * **client_types**: The client types for which the API endpoint is intended (api, agent or compiler).
-* **auth_label**: API endpoints that manipulate/inspect similar data are grouped together by applying the same label to them. This property indicates the label of the endpoint. The labels can be used to define shorter and better structured access policies.
+* **auth_label**: API endpoints that manipulate/inspect similar data are grouped together by applying the same label to them. This property indicates the label of the endpoint. The labels can be used to define shorter and better structured access policies. The endpoints used for the communication between the internal components of the Inmanta server have the label ``internal_api``. These endpoints are not intended to be called by end-users.
 * **read_only**: A boolean value that indicates whether the API endpoint is read-only or not.
-* **environment_param**: The parameter in the API request that contains the ID of the environment on which the API call is executed. Or null, if the API endpoint is environment independent.
+* **environment_param**: The parameter in the API request that contains the ID of the environment on which the API call is executed. A list of parameters, if the ID of the environment can be provided using any of these parameters (e.g. using a header or a query parameter). Or null, if the API endpoint is environment independent.
 
 All the above-mentioned information is made available in the access policy using the ``data.endpoints`` variable. The snippet below provides an example about what the endpoints dictionary looks like:
 
@@ -63,6 +63,12 @@ All the above-mentioned information is made available in the access policy using
                 "auth_label": "instance.write",
                 "read_only": false,
                 "environment_param": "X-Inmanta-tid",
+            },
+            "GET /lsm/v1/service_catalog_docs": {
+                "client_types": ["api"],
+                "auth_label": "lsm.docs.read",
+                "read_only": true,
+                "environment_param": ["X-Inmanta-tid", "environment"],
             },
             ...
         }

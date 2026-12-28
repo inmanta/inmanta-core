@@ -519,6 +519,7 @@ class CoreAuthorizationLabel(AuthorizationLabel):
     FILE_READ = "file.read"
     FILE_WRITE = "file.write"
     GRAPHQL_READ = "graphql.read"
+    INTERNAL_API = "internal_api"
     METRICS_READ = "metrics.read"
     NOTIFICATION_READ = "notification.read"
     NOTIFICATION_WRITE = "notification.write"

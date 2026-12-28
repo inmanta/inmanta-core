@@ -73,6 +73,7 @@ def method[C: Callable](
     envelope: bool = False,
     envelope_key: str = const.ENVELOPE_KEY,
     enforce_auth: bool = True,
+    allow_env_scoped_tokens: bool = False,
     deprecated: Optional[str] = None,
     deprecated_arguments: Sequence[str] = (),
 ) -> Callable[[C], C]:
@@ -103,6 +104,9 @@ def method[C: Callable](
     :param envelope_key: The envelope key to use.
     :param enforce_auth: When set to true authentication is enforced on this endpoint. When set to false, authentication is not
                          enforced, even if auth is enabled.
+    :param allow_env_scoped_tokens: If the API endpoint is not scoped to a specific environment and the legacy authorization
+                                    provider is used, indicates whether the API call should be allowed for environment-scoped
+                                    tokens.
     :param deprecated: Set to deprecate the method: the sentence that tells what to use instead. It is marked as deprecated
         in the OpenAPI definition, the server logs a warning for each call and the Python client raises a DeprecationWarning.
     :param deprecated_arguments: The names of the arguments of the method that are deprecated and ignored. They are reported
@@ -127,6 +131,7 @@ def method[C: Callable](
             False,
             envelope_key,
             enforce_auth=enforce_auth,
+            allow_env_scoped_tokens=allow_env_scoped_tokens,
             deprecated=deprecated,
             deprecated_arguments=deprecated_arguments,
         )

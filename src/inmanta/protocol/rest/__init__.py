@@ -122,9 +122,8 @@ class CallArguments:
         self._argspec: inspect.FullArgSpec = inspect.getfullargspec(self._properties.function)
 
         self._call_args: JsonType = {}
-        self._policy_engine_call_args: JsonType = {}
+        self._api_call_args: JsonType = {}
         self._headers: dict[str, str] = {}
-        self._metadata: dict[str, object] = {}
         self._auth_token: Optional[auth.claim_type] = None
         self._auth_username: Optional[str] = None
 
@@ -153,15 +152,15 @@ class CallArguments:
         return self._call_args
 
     @property
-    def policy_engine_call_args(self) -> dict[str, object]:
+    def api_call_args(self) -> dict[str, object]:
         """
-        The call arguments formatted according to what the policy engine needs as input,
-        i.e. the name of every parameter is the name of the parameter or header on the API.
+        The call arguments as they appear on the API, i.e. the name of every parameter is the name
+        of the parameter or header on the API. The getters of the arguments are not applied.
         """
         if not self._processed:
             raise Exception("Process call first before accessing property")
 
-        return self._policy_engine_call_args
+        return self._api_call_args
 
     @property
     def auth_username(self) -> Optional[str]:
@@ -176,13 +175,6 @@ class CallArguments:
             raise Exception("Process call first before accessing property")
 
         return self._headers
-
-    @property
-    def metadata(self) -> dict[str, object]:
-        if not self._processed:
-            raise Exception("Process call first before accessing property")
-
-        return self._metadata
 
     def _is_header_param(self, arg: str) -> bool:
         """
@@ -240,11 +232,14 @@ class CallArguments:
         """
         Run any available getters on value
         """
-        if arg not in self._properties.arg_options or self._properties.arg_options[arg].getter is None:
+        if arg not in self._properties.arg_options:
+            return value
+        getter = self._properties.arg_options[arg].getter
+        if getter is None:
             return value
 
         try:
-            value = await self._properties.arg_options[arg].getter(value, self._metadata)
+            value = await getter(value)
             return value
         except Exception as e:
             LOGGER.exception("Failed to use getter for arg %s", arg)
@@ -377,15 +372,15 @@ class CallArguments:
                 "request contains fields %s that are not declared in method and no kwargs argument is provided." % all_fields
             )
 
-        # Populate self._policy_engine_call_args. Only the top-level keys are renamed below, so a shallow copy suffices.
-        self._policy_engine_call_args = dict(call_args)
+        # Populate self._api_call_args. Only the top-level keys are renamed below, so a shallow copy suffices.
+        self._api_call_args = dict(call_args)
         for arg_name, arg_opt in self._properties.arg_options.items():
-            if arg_opt.header and arg_name in self._policy_engine_call_args:
+            if arg_opt.header and arg_name in self._api_call_args:
                 # Make sure we use the name of the header if the parameter was set using a header.
                 # The data in the access policy needs to be structured like on the API, because
                 # that is the structure that end-users know.
-                self._policy_engine_call_args[arg_opt.header] = self._policy_engine_call_args[arg_name]
-                del self._policy_engine_call_args[arg_name]
+                self._api_call_args[arg_opt.header] = self._api_call_args[arg_name]
+                del self._api_call_args[arg_name]
 
         for arg, value in call_args.items():
             # run getters

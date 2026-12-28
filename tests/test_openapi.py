@@ -69,8 +69,8 @@ def api_methods_fixture(clean_reset):
         pass
 
     arg_options = {
-        "header": ArgOption(header="header-val", reply_header=True, getter=lambda x, y: "test"),
-        "non_header": ArgOption(getter=lambda x, y: "test"),
+        "header": ArgOption(header="header-val", reply_header=True, getter=lambda x: "test"),
+        "non_header": ArgOption(getter=lambda x: "test"),
     }
 
     @auth(auth_label=CoreAuthorizationLabel.TEST, read_only=True)
@@ -134,8 +134,8 @@ def api_methods_fixture(clean_reset):
         return ""
 
     arg_options_partial_doc = {
-        "tid_doc": ArgOption(header="header-doc", reply_header=True, getter=lambda x, y: "test"),
-        "tid_no_doc": ArgOption(header="header-no-doc", reply_header=True, getter=lambda x, y: "test"),
+        "tid_doc": ArgOption(header="header-doc", reply_header=True, getter=lambda x: "test"),
+        "tid_no_doc": ArgOption(header="header-no-doc", reply_header=True, getter=lambda x: "test"),
     }
 
     @auth(auth_label=CoreAuthorizationLabel.TEST, read_only=True)

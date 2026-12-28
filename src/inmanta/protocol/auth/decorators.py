@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 
 def auth[F: Callable](
-    auth_label: const.AuthorizationLabel, *, read_only: bool, environment_param: str | None = None
+    auth_label: const.AuthorizationLabel, *, read_only: bool, environment_param: str | tuple[str, ...] | None = None
 ) -> Callable[[F], F]:
     """
     A decorator used to add authorization-related metadata to an API endpoint.
@@ -40,7 +40,10 @@ def auth[F: Callable](
     :param read_only: True iff the API endpoint performs a read-only operation.
     :param environment_param: The parameter in the API endpoint that indicates
                               the environment on which the endpoint is acting.
-                              Or None if it's an environment-agnostic endpoint.
+                              A tuple of parameters if the environment can be
+                              provided using any of these parameters (e.g. a
+                              header and a query parameter). Or None if it's an
+                              environment-agnostic endpoint.
     """
 
     def wrapper(fnc: F) -> F:
@@ -49,10 +52,6 @@ def auth[F: Callable](
                 f"@method/@typedmethod decorator not found on method {fnc.__name__}."
                 " Make sure the @auth decorator is always set above the @method/@typedmethod decorator."
             )
-        if environment_param is not None:
-            signature = inspect.signature(fnc)
-            if environment_param not in signature.parameters:
-                raise Exception(f"environment_param {environment_param} is not a parameter of the API endpoint {fnc.__name__}")
         for method_properties in fnc.__method_properties__:
             method_properties.authorization_metadata = AuthorizationMetadata(
                 method_properties, auth_label, read_only=read_only, environment_param=environment_param
@@ -73,9 +72,34 @@ class AuthorizationMetadata:
         auth_label: const.AuthorizationLabel,
         *,
         read_only: bool,
-        environment_param: str | None,
+        environment_param: str | tuple[str, ...] | None,
     ) -> None:
         self.method_properties = method_properties
         self.auth_label = auth_label
         self.read_only = read_only
         self.environment_param = environment_param
+        self._validate_environment_param()
+
+    def _validate_environment_param(self) -> None:
+        """
+        Raise an exception if the environment_param doesn't refer to parameters of the API endpoint.
+        """
+        function = self.method_properties.function
+        if self.environment_param == ():
+            raise Exception(f"environment_param of the API endpoint {function.__name__} must not be an empty tuple")
+        signature = inspect.signature(function)
+        for param in self.get_environment_params():
+            if param not in signature.parameters:
+                raise Exception(f"environment_param {param} is not a parameter of the API endpoint {function.__name__}")
+
+    def get_environment_params(self) -> tuple[str, ...]:
+        """
+        Return the names of the parameters of the API endpoint that indicate the environment on which
+        the endpoint is acting, as mentioned in the method annotated with @method or @typedmethod.
+        Returns an empty tuple for an environment-agnostic endpoint.
+        """
+        if self.environment_param is None:
+            return ()
+        if isinstance(self.environment_param, str):
+            return (self.environment_param,)
+        return self.environment_param
