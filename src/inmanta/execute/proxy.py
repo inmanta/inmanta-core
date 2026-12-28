@@ -16,14 +16,14 @@ limitations under the License.
 Contact: code@inmanta.com
 """
 
+import contextlib
 import contextvars
 import dataclasses
 import enum
 from collections.abc import Iterator, Mapping, Sequence
 from copy import copy
 from dataclasses import is_dataclass
-from types import TracebackType
-from typing import TYPE_CHECKING, Callable, ContextManager, Optional, Self, Union
+from typing import TYPE_CHECKING, Callable, Optional, Self, Union
 
 from inmanta import ast, references
 from inmanta.ast import Location, NotFoundException, RuntimeException, UnexpectedReference
@@ -63,16 +63,21 @@ class DynamicUnwrapContext:
     type_resolver: TypeResolver
 
 
-class ProxyMode(enum.Enum):
+class ReferenceProxyMode(enum.Enum):
     """
-    The mode to proxy values for. Export mode is more lax than plugin mode when it comes to references.
+    Proxy behavior for on-access references.
+
+    :cvar ALLOW_DECLARED: Only the references the proxied value declares. The default, and the mode every plugin runs in.
+    :cvar ALLOW_ALL: All references are allowed, at any depth. Requires the caller to be reference-aware, e.g. the exporter.
     """
 
-    PLUGIN = enum.auto()
-    EXPORT = enum.auto()
+    ALLOW_DECLARED = enum.auto()
+    ALLOW_ALL = enum.auto()
 
 
-global_proxy_mode: contextvars.ContextVar[ProxyMode] = contextvars.ContextVar("global_proxy_mode", default=ProxyMode.PLUGIN)
+global_proxy_mode: contextvars.ContextVar[ReferenceProxyMode] = contextvars.ContextVar(
+    "global_proxy_mode", default=ReferenceProxyMode.ALLOW_DECLARED
+)
 """
 This variable controls the behavior of all proxy objects
 
@@ -80,18 +85,34 @@ It is global variable for performance reasons. Dynamic proxies are extremely per
 """
 
 
-class ExportContext(ContextManager[None]):
+@contextlib.contextmanager
+def reference_proxy_mode(mode: ReferenceProxyMode) -> Iterator[None]:
+    """
+    Proxy values in the given mode within this block, then restore the previous mode.
+    """
+    token = global_proxy_mode.set(mode)
+    try:
+        yield
+    finally:
+        global_proxy_mode.reset(token)
 
-    def __enter__(self) -> None:
-        global_proxy_mode.set(ProxyMode.EXPORT)
 
-    def __exit__(
-        self, exc_type: type[BaseException] | None, exc_val: BaseException | None, traceback: TracebackType | None
-    ) -> None:
-        global_proxy_mode.set(ProxyMode.PLUGIN)
+@stable_api
+def allow_all_references() -> contextlib.AbstractContextManager[None]:
+    """
+    Allow all references on access through proxies within this block, at any depth. Everything that accesses proxy values
+    inside this block should be reference-aware.
 
-
-exportcontext = ExportContext()
+    The default plugin mode is reactivated when a plugin is called via inmanta.plugins.Plugin within this block. A function
+    call of a function that happens to be decorated with the plugin decorator, calls the Python function directly and does not
+    reactivate the default plugin mode.
+    
+    Use as a context manager:
+    with allow_references():
+        # References are allowed
+        ...
+    """
+    return reference_proxy_mode(ReferenceProxyMode.ALLOW_ALL)
 
 
 class ProxyContext:
@@ -105,8 +126,8 @@ class ProxyContext:
     to reject reference values in such cases.
 
     The global_proxy_mode determines the overall behavior:
-    1. when in export mode, references are always allowed
-    2. when in plugin mode, reference access is controlled by allow_reference_values and validated
+    1. in ALLOW_ALL mode, references are always allowed
+    2. in ALLOW_DECLARED mode, reference access is controlled by allow_reference_values and validated
 
 
     :param validated: True iff the object to proxy has been validated at the plugin boundary.
@@ -147,7 +168,7 @@ class ProxyContext:
         )
 
     def should_allow_references(self) -> bool:
-        if global_proxy_mode.get() is ProxyMode.EXPORT:
+        if global_proxy_mode.get() is ReferenceProxyMode.ALLOW_ALL:
             return True
         return self.allow_reference_values if self.allow_reference_values is not None else self.validated
 

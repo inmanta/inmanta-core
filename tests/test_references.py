@@ -981,6 +981,17 @@ def test_references_in_plugins(snippetcompiler: "SnippetCompilationTest", module
             refs::ListContainer(value=['Hello', refs::create_string_reference('hello')])
         )
         """)
+    ## inside list attribute: allowed where all references are allowed, rejected again in a plugin called there
+    for in_context in ("true", "false"):
+        with raises_wrapped(
+            UnexpectedReference, match=r"Encountered unexpected reference .* Encountered at instance\.value\[1\]"
+        ):
+            run_snippet(f"""\
+                refs::plugins::read_entity_list_value_allowing_all_references(
+                    refs::ListContainer(value=['Hello', refs::create_string_reference('hello')]),
+                    in_context={in_context},
+                )
+                """)
     ## inside list attribute: allowed on instance level but not on nested list level
     with raises_wrapped(UnexpectedReference, match=r"Encountered unexpected reference .* Encountered at instance\.value\[1\]"):
         run_snippet("""\
