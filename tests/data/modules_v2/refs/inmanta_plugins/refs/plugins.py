@@ -2,7 +2,7 @@ from collections.abc import Mapping, Sequence
 from typing import Annotated, Any, Optional, Protocol
 
 from inmanta import plugins
-from inmanta.execute.proxy import DynamicProxy, SequenceProxy, DictProxy
+from inmanta.execute.proxy import DynamicProxy, SequenceProxy, DictProxy, ProxyMode, proxy_mode
 from inmanta.plugins import plugin, ModelType
 from inmanta.references import Reference
 from inmanta_plugins.refs import dc
@@ -203,6 +203,18 @@ def read_entity_list_value_or_ref(instance: ListContainer) -> None:
         ...
     for i in range(len(instance.value)):
         with_refs[i]
+
+
+@plugin
+def read_entity_list_value_in_template_mode(instance: ListContainer) -> None:
+    """
+    Reads the list in template mode, where references are allowed at any level, then in plugin mode again.
+    """
+    with proxy_mode(ProxyMode.TEMPLATE):
+        assert any(isinstance(x, Reference) for x in instance.value)
+        with proxy_mode(ProxyMode.PLUGIN):
+            # rejects the reference
+            list(instance.value)
 
 
 @plugin
