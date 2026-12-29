@@ -122,7 +122,7 @@ def test_attribute_mapping_export(snippetcompiler):
         exp::Test(name="c", agent="x", send_event=true, receive_events=false)
         """,
         autostd=True,
-        project_requires=[module.InmantaModuleRequirement.parse("std>=6.1")],
+        project_requires=[module.InmantaModuleRequirement.parse("std>=10")],
     )
 
     _version, json_value = snippetcompiler.do_export()
@@ -142,7 +142,7 @@ def test_attribute_mapping_export(snippetcompiler):
         "a": {
             "mapped": "mapped_value_a",
             const.RESOURCE_ATTRIBUTE_SEND_EVENTS: True,
-            const.RESOURCE_ATTRIBUTE_RECEIVE_EVENTS: True,
+            const.RESOURCE_ATTRIBUTE_RECEIVE_EVENTS: False,
         },
         "b": {
             "mapped": "mapped_value_b",
