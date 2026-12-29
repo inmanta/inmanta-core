@@ -1,0 +1,5 @@
+change-type: patch
+description: Bump types-pyyaml from 6.0.12.20261223 to 6.0.12.20261229
+destination-branches:
+- master
+sections: {}
