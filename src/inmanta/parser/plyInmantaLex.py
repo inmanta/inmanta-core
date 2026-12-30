@@ -203,13 +203,13 @@ def t_MLS(t: lex.LexToken) -> lex.LexToken:
 
 
 def t_FLOAT(t: lex.LexToken) -> lex.LexToken:  # noqa: N802
-    r"[-]?[0-9]*[.][0-9]+"
+    r"[0-9]*[.][0-9]+"
     t.value = float(t.value)
     return t
 
 
 def t_INT(t: lex.LexToken) -> lex.LexToken:  # noqa: N802
-    r"[-]?[0-9]+"
+    r"[0-9]+"
     t.value = int(t.value)
     return t
 

@@ -895,6 +895,14 @@ def p_constant(p: YaccProduction) -> None:
     attach_lnr(p)
 
 
+def p_constant_negative(p: YaccProduction) -> None:
+    """constant : MINUS_OP INT
+    | MINUS_OP FLOAT
+    """
+    p[0] = Literal(-p[2])
+    attach_lnr(p)
+
+
 def p_constant_none(p: YaccProduction) -> None:
     """constant : NULL"""
     p[0] = make_none(p, 1)
