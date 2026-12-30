@@ -1,0 +1,5 @@
+change-type: patch
+description: Bump texttable from 1.7.6 to 1.7.8
+destination-branches:
+- master
+sections: {}
